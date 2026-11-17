@@ -2,10 +2,16 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import api from '../api';
 import DialogModal, { type DialogModalProps } from '../components/DialogModal';
 import ProtectedImage from '../components/ProtectedImage';
+import { useSettings } from '../components/SettingsContext';
+import {
+    getHouseholdPrimaryAlley,
+    householdMatchesAlley,
+    mergeAlleyOptions,
+    normalizeFormPurok,
+} from '../utils/alleyHelpers';
 import { extractApiError } from '../utils/errorHelpers';
 import { PH_MOBILE_LENGTH, sanitizePhoneInput, validatePhMobile } from '../utils/phoneHelpers';
 import {
-    ALLEY_OPTIONS,
     CIVIL_STATUS_OPTIONS,
     EMPLOYMENT_STATUS_OPTIONS,
     INHABITANT_TYPE_OPTIONS,
@@ -18,6 +24,8 @@ interface HouseholdOption {
     id: number;
     formatted_id: string;
     address: string;
+    purok?: string;
+    primary_alley?: string;
     alleys?: string[];
     alley_summary?: string;
     member_count?: number;
@@ -65,6 +73,7 @@ interface UserProfileResponse {
     pending_id_picture?: string | null;
     household_details?: HouseholdDetails | null;
     available_households?: HouseholdOption[];
+    available_alleys?: string[];
 
     inhabitant_type?: string;
     first_name?: string;
@@ -145,7 +154,7 @@ const DEFAULT_FORM: FormState = {
     is_registered_voter: false,
     contact_number: '',
     email_address: '',
-    purok: 'Alley 1',
+    purok: '',
     occupation: '',
     employment_status: 'Not in Labor Force',
     highest_education: '',
@@ -179,7 +188,7 @@ function profileToForm(p: UserProfileResponse): FormState {
         is_registered_voter: Boolean(p.is_registered_voter),
         contact_number: p.contact_number || '',
         email_address: p.email_address || '',
-        purok: p.purok || 'Alley 1',
+        purok: normalizeFormPurok(p.purok),
         occupation: p.occupation || '',
         employment_status: p.employment_status || 'Not in Labor Force',
         highest_education: p.highest_education || '',
@@ -281,20 +290,36 @@ export default function Profile() {
         return () => document.removeEventListener('mousedown', handleClickOutside);
     }, []);
 
+    const { activeAlleyNames } = useSettings();
+
+    const alleyOptions = useMemo(
+        () => mergeAlleyOptions(
+            activeAlleyNames,
+            [...(profile?.available_alleys || []), formData.purok]
+        ),
+        [activeAlleyNames, profile?.available_alleys, formData.purok]
+    );
+
     const sortedAvailableHouseholds = useMemo(() => {
         const list = profile?.available_households || [];
         return sortByLabelNaturally(list, h => `${h.address} ${h.formatted_id}`);
     }, [profile?.available_households]);
 
+    const householdsInSelectedAlley = useMemo(() => {
+        const activeAlley = normalizeFormPurok(formData.purok);
+        if (!activeAlley) return sortedAvailableHouseholds;
+        return sortedAvailableHouseholds.filter(h => householdMatchesAlley(h, activeAlley));
+    }, [sortedAvailableHouseholds, formData.purok]);
+
     const filteredHouseholds = useMemo(() => {
         const q = householdFilter.trim().toLowerCase();
-        if (!q) return sortedAvailableHouseholds;
+        if (!q) return householdsInSelectedAlley;
         const tokens = q.split(/\s+/).filter(Boolean);
-        return sortedAvailableHouseholds.filter(h => {
-            const combined = `${h.formatted_id} ${h.alley_summary || ''} ${(h.alleys || []).join(' ')} ${h.address}`.toLowerCase();
+        return householdsInSelectedAlley.filter(h => {
+            const combined = `${h.formatted_id} ${h.purok || ''} ${h.alley_summary || ''} ${(h.alleys || []).join(' ')} ${h.address}`.toLowerCase();
             return tokens.every(token => combined.includes(token));
         });
-    }, [sortedAvailableHouseholds, householdFilter]);
+    }, [householdsInSelectedAlley, householdFilter]);
 
     const selectedHouseholdObj = useMemo(() => {
         if (!formData.household) return null;
@@ -311,6 +336,16 @@ export default function Profile() {
         const nextValue = name === 'contact_number' ? sanitizePhoneInput(value) : value;
         setFormData(prev => {
             const next = { ...prev, [name]: nextValue };
+            if (name === 'purok') {
+                const normalizedAlley = normalizeFormPurok(nextValue);
+                next.purok = normalizedAlley;
+                if (normalizedAlley && prev.household) {
+                    const currentHh = sortedAvailableHouseholds.find(h => String(h.id) === String(prev.household));
+                    if (currentHh && !householdMatchesAlley(currentHh, normalizedAlley)) {
+                        next.household = '';
+                    }
+                }
+            }
             if (name === 'birth_date' && nextValue) {
                 const today = new Date();
                 const birthDate = new Date(nextValue);
@@ -800,7 +835,8 @@ export default function Profile() {
                     <div>
                         <label className={labelClass}>Alley (Purok) *</label>
                         <select name="purok" value={formData.purok} onChange={handleFieldChange} required className={inputClass}>
-                            {ALLEY_OPTIONS.map(alley => (
+                            <option value="">-- Select Alley (or pick Household below) --</option>
+                            {alleyOptions.map(alley => (
                                 <option key={alley} value={alley}>{alley}</option>
                             ))}
                         </select>
@@ -820,26 +856,24 @@ export default function Profile() {
                                 <label className="text-xs font-bold text-gray-600 uppercase">Link to Mapped Household (Optional)</label>
                                 <div className="flex items-center gap-2">
                                     {formData.purok && (
-                                        <button
-                                            type="button"
-                                            onClick={() => {
-                                                const nextFilter = householdFilter.toLowerCase() === formData.purok.toLowerCase() ? '' : formData.purok;
-                                                setHouseholdFilter(nextFilter);
-                                                setHouseholdDropdownOpen(true);
-                                            }}
-                                            className={`text-[11px] font-semibold px-2.5 py-0.5 rounded-full border transition-colors ${
-                                                householdFilter.toLowerCase() === formData.purok.toLowerCase()
-                                                    ? 'bg-green-600 text-white border-green-600'
-                                                    : 'bg-white text-green-700 border-green-300 hover:bg-green-50'
-                                            }`}
-                                        >
-                                            {householdFilter.toLowerCase() === formData.purok.toLowerCase()
-                                                ? `Filtering by ${formData.purok} ×`
-                                                : `Match my ${formData.purok}`}
-                                        </button>
+                                        <>
+                                            <span className="text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-green-100 text-green-800 border border-green-200">
+                                                Filtered by {formData.purok}
+                                            </span>
+                                            <button
+                                                type="button"
+                                                onClick={() => {
+                                                    setFormData(prev => ({ ...prev, purok: '' }));
+                                                    setHouseholdDropdownOpen(true);
+                                                }}
+                                                className="text-[11px] font-semibold text-green-700 hover:underline"
+                                            >
+                                                Show all Alleys
+                                            </button>
+                                        </>
                                     )}
                                     <span className="text-[11px] text-gray-500 font-medium">
-                                        {filteredHouseholds.length} of {sortedAvailableHouseholds.length} households
+                                        {filteredHouseholds.length} of {householdsInSelectedAlley.length} {formData.purok ? `in ${formData.purok}` : 'households'}
                                     </span>
                                 </div>
                             </div>
@@ -921,7 +955,12 @@ export default function Profile() {
                                                         key={hh.id}
                                                         type="button"
                                                         onClick={() => {
-                                                            setFormData(prev => ({ ...prev, household: String(hh.id) }));
+                                                            const hhAlley = getHouseholdPrimaryAlley(hh);
+                                                            setFormData(prev => ({
+                                                                ...prev,
+                                                                household: String(hh.id),
+                                                                purok: hhAlley || prev.purok,
+                                                            }));
                                                             setHouseholdDropdownOpen(false);
                                                         }}
                                                         className={`w-full text-left px-3 py-2 text-sm transition-colors flex items-start justify-between gap-2 ${

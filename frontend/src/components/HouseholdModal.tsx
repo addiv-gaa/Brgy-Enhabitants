@@ -1,28 +1,74 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useState } from 'react';
+import api from '../api';
+import { useSettings } from './SettingsContext';
+import { extractApiError } from '../utils/errorHelpers';
+import { mergeAlleyOptions, normalizeFormPurok } from '../utils/alleyHelpers';
 import { DWELLING_TYPE_OPTIONS, HOUSING_STATUS_OPTIONS } from '../utils/residentOptions';
 
 // Notice: No people data here anymore! Just the physical structure.
 export interface HouseholdSaveData {
     address: string;
+    purok: string;
     housing_status: string;
     dwelling_type: string;
 }
 
 interface HouseholdModalProps {
     mode: 'add' | 'edit';
-    household: any | null; // The existing feature data
+    household: {
+        properties?: {
+            address?: string;
+            purok?: string;
+            housing_status?: string;
+            dwelling_type?: string;
+        };
+        geometry: { coordinates: [number, number] };
+    } | null; // The existing feature data
     coords: { lat: number, lng: number } | null;
     onClose: () => void;
     onSave: (data: Partial<HouseholdSaveData>) => void;
 }
 
 export default function HouseholdModal({ mode, household, coords, onClose, onSave }: HouseholdModalProps) {
-    
+    const { activeAlleyNames, refreshAlleys } = useSettings();
+    const initialPurok = normalizeFormPurok(household?.properties?.purok);
+    const [selectedPurok, setSelectedPurok] = useState<string>(initialPurok);
+    const [extraAlleys, setExtraAlleys] = useState<string[]>([]);
+    const [showAddAlley, setShowAddAlley] = useState(false);
+    const [newAlleyName, setNewAlleyName] = useState('');
+    const [addingAlley, setAddingAlley] = useState(false);
+    const [alleyError, setAlleyError] = useState<string | null>(null);
+
+    const alleyOptions = mergeAlleyOptions(activeAlleyNames, [...extraAlleys, initialPurok]);
+
     // Prevent background scrolling
     useEffect(() => {
         document.body.style.overflow = 'hidden';
         return () => { document.body.style.overflow = 'unset'; };
     }, []);
+
+    const handleAddNewAlley = async () => {
+        const cleaned = normalizeFormPurok(newAlleyName);
+        if (!cleaned) {
+            setAlleyError('Please enter a valid Alley name.');
+            return;
+        }
+        setAddingAlley(true);
+        setAlleyError(null);
+        try {
+            const res = await api.post('/api/alleys/', { name: cleaned, is_active: true });
+            const createdName = res.data?.name || cleaned;
+            setExtraAlleys(prev => [...prev, createdName]);
+            setSelectedPurok(createdName);
+            await refreshAlleys();
+            setNewAlleyName('');
+            setShowAddAlley(false);
+        } catch (err: unknown) {
+            setAlleyError(extractApiError(err, 'Could not add new Alley.'));
+        } finally {
+            setAddingAlley(false);
+        }
+    };
 
     const handleSubmit = (e: React.FormEvent<HTMLFormElement>) => {
         e.preventDefault();
@@ -30,6 +76,7 @@ export default function HouseholdModal({ mode, household, coords, onClose, onSav
         
         onSave({
             address: formData.get('address') as string,
+            purok: selectedPurok,
             housing_status: formData.get('housing_status') as string,
             dwelling_type: formData.get('dwelling_type') as string,
         });
@@ -58,6 +105,54 @@ export default function HouseholdModal({ mode, household, coords, onClose, onSav
                                 {mode === 'edit' && household ? `${household.geometry.coordinates[1].toFixed(6)}, ${household.geometry.coordinates[0].toFixed(6)}` : ''}
                             </span>
                         </div>
+                    </div>
+
+                    <div>
+                        <div className="flex items-center justify-between gap-2 mb-1">
+                            <label className="block text-sm font-medium text-gray-700">Alley / Purok *</label>
+                            <button
+                                type="button"
+                                onClick={() => { setShowAddAlley(prev => !prev); setAlleyError(null); }}
+                                className="text-xs font-semibold text-green-700 hover:text-green-800 hover:underline"
+                            >
+                                {showAddAlley ? 'Cancel' : '+ Add New Alley'}
+                            </button>
+                        </div>
+                        <select
+                            name="purok"
+                            required
+                            value={selectedPurok}
+                            onChange={(e) => setSelectedPurok(e.target.value)}
+                            className="w-full border border-gray-300 rounded-lg p-2.5 text-sm bg-white focus:ring-green-500 focus:border-green-500"
+                        >
+                            <option value="">-- Select Alley / Purok --</option>
+                            {alleyOptions.map(alley => (
+                                <option key={alley} value={alley}>{alley}</option>
+                            ))}
+                        </select>
+                        {showAddAlley && (
+                            <div className="mt-2 p-2.5 bg-green-50 border border-green-200 rounded-lg space-y-2">
+                                <div className="flex gap-2">
+                                    <input
+                                        type="text"
+                                        maxLength={50}
+                                        value={newAlleyName}
+                                        onChange={(e) => setNewAlleyName(e.target.value)}
+                                        placeholder="e.g. Alley 13"
+                                        className="flex-1 border border-green-300 rounded-md px-2.5 py-1.5 text-xs bg-white focus:outline-none focus:ring-1 focus:ring-green-500"
+                                    />
+                                    <button
+                                        type="button"
+                                        onClick={handleAddNewAlley}
+                                        disabled={addingAlley}
+                                        className="px-3 py-1.5 bg-green-600 text-white text-xs font-semibold rounded-md hover:bg-green-700 disabled:opacity-50"
+                                    >
+                                        {addingAlley ? 'Adding...' : 'Add'}
+                                    </button>
+                                </div>
+                                {alleyError && <p className="text-xs text-red-600">{alleyError}</p>}
+                            </div>
+                        )}
                     </div>
 
                     <div>

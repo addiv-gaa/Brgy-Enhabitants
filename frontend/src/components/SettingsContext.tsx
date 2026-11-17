@@ -1,5 +1,8 @@
-import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback, useMemo } from 'react';
 import api from '../api';
+import { type AlleyItem } from '../utils/alleyHelpers';
+import { ALLEY_OPTIONS } from '../utils/residentOptions';
+import { sortStringsNaturally } from '../utils/sortHelpers';
 
 const API_URL = import.meta.env.VITE_API_URL;
 
@@ -44,6 +47,9 @@ interface SettingsContextType {
     loading: boolean;
     refreshSettings: () => Promise<BarangaySettings | null>;
     getSealUrl: (path?: string | null) => string;
+    alleys: AlleyItem[];
+    activeAlleyNames: string[];
+    refreshAlleys: () => Promise<AlleyItem[]>;
 }
 
 const defaultSettings: BarangaySettings = {
@@ -69,10 +75,14 @@ export const SettingsContext = createContext<SettingsContextType>({
     loading: true,
     refreshSettings: async () => null,
     getSealUrl: () => '/b4-logo.jpg',
+    alleys: [],
+    activeAlleyNames: ALLEY_OPTIONS,
+    refreshAlleys: async () => [],
 });
 
 export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
     const [settings, setSettings] = useState<BarangaySettings | null>(defaultSettings);
+    const [alleys, setAlleys] = useState<AlleyItem[]>([]);
     const [loading, setLoading] = useState<boolean>(true);
 
     const getSealUrl = useCallback((path?: string | null): string => {
@@ -83,6 +93,19 @@ export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         if (seal.startsWith('http')) return seal;
         return `${API_URL}${seal.startsWith('/') ? seal : `/${seal}`}`;
     }, [settings?.barangay_seal]);
+
+    const fetchAlleys = useCallback(async (): Promise<AlleyItem[]> => {
+        try {
+            const res = await api.get('/api/alleys/');
+            if (res.status >= 200 && res.status < 300 && Array.isArray(res.data)) {
+                setAlleys(res.data);
+                return res.data;
+            }
+        } catch (error) {
+            console.error("Error loading alleys:", error);
+        }
+        return [];
+    }, []);
 
     const fetchSettings = useCallback(async (): Promise<BarangaySettings | null> => {
         try {
@@ -101,10 +124,26 @@ export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
     useEffect(() => {
         fetchSettings();
-    }, [fetchSettings]);
+        fetchAlleys();
+    }, [fetchSettings, fetchAlleys]);
+
+    const activeAlleyNames = useMemo(() => {
+        const names = alleys.filter(a => a.is_active).map(a => a.name);
+        return names.length > 0 ? sortStringsNaturally(names) : ALLEY_OPTIONS;
+    }, [alleys]);
 
     return (
-        <SettingsContext.Provider value={{ settings, loading, refreshSettings: fetchSettings, getSealUrl }}>
+        <SettingsContext.Provider
+            value={{
+                settings,
+                loading,
+                refreshSettings: fetchSettings,
+                getSealUrl,
+                alleys,
+                activeAlleyNames,
+                refreshAlleys: fetchAlleys,
+            }}
+        >
             {children}
         </SettingsContext.Provider>
     );

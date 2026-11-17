@@ -2,6 +2,9 @@ import api from '../api';
 import { useState, useEffect, useContext } from "react";
 import { AuthContext } from "../components/AuthContext";
 import { useSettings } from "../components/SettingsContext";
+import { extractApiError } from "../utils/errorHelpers";
+import { type AlleyItem, normalizeFormPurok } from "../utils/alleyHelpers";
+import { sortByLabelNaturally } from "../utils/sortHelpers";
 import { Database, Camera, Upload, Copy, Check, Image as ImageIcon, Clock, AlertTriangle, Plus, Pencil, Trash2, Search, HelpCircle, X, CheckCircle, XCircle, Shield } from 'lucide-react';
 
 const API_URL = import.meta.env.VITE_API_URL;
@@ -132,6 +135,14 @@ export default function AdminHub() {
     const [isSavingFaq, setIsSavingFaq] = useState(false);
     const [isDeletingFaq, setIsDeletingFaq] = useState(false);
 
+    // Alleys / Puroks Management States
+    const { refreshAlleys } = useSettings();
+    const [managedAlleys, setManagedAlleys] = useState<AlleyItem[]>([]);
+    const [newAlleyInput, setNewAlleyInput] = useState('');
+    const [isSavingAlley, setIsSavingAlley] = useState(false);
+    const [editingAlleyId, setEditingAlleyId] = useState<number | null>(null);
+    const [editingAlleyName, setEditingAlleyName] = useState('');
+
     const [settingsForm, setSettingsForm] = useState<SystemSettings>({
         barangay_name: "", 
         captain_name: "", 
@@ -228,10 +239,11 @@ export default function AdminHub() {
     const fetchData = async () => {
         setIsLoading(true);
         try {
-            const [staffRes, settingsRes, faqsRes] = await Promise.all([
+            const [staffRes, settingsRes, faqsRes, alleysRes] = await Promise.all([
                 api.get(`/api/admin/staff-management/`),
                 api.get(`/api/system/settings/`),
-                api.get(`/api/faqs/`)
+                api.get(`/api/faqs/`),
+                api.get(`/api/alleys/?include_inactive=1`),
             ]);
 
             if ((staffRes.status >= 200 && staffRes.status < 300)) setStaffList(staffRes.data);
@@ -246,6 +258,9 @@ export default function AdminHub() {
             }
             if ((faqsRes.status >= 200 && faqsRes.status < 300)) {
                 setFaqs(faqsRes.data.results || faqsRes.data);
+            }
+            if ((alleysRes.status >= 200 && alleysRes.status < 300) && Array.isArray(alleysRes.data)) {
+                setManagedAlleys(sortByLabelNaturally(alleysRes.data, (a: AlleyItem) => a.name));
             }
         } catch (error) {
             console.error("Error fetching admin data:", error);
@@ -797,6 +812,7 @@ export default function AdminHub() {
                                             <option value="Event">Calendar Events</option>
                                             <option value="OfficialDocument">Documents & Records</option>
                                             <option value="Household">Geomapping & Households</option>
+                                            <option value="Alley">Alleys / Puroks</option>
                                             <option value="SessionLog">Login Sessions</option>
                                         </select>
                                     </div>
@@ -1119,6 +1135,151 @@ export default function AdminHub() {
                                             </button>
                                         </div>
                                     </form>
+
+                                    {/* Barangay Alleys / Puroks Management */}
+                                    <div className="mt-10 pt-10 border-t-2 border-gray-100 border-dashed">
+                                        <div className="bg-gray-50/70 border border-gray-200 rounded-xl p-6 space-y-5">
+                                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                                                <div>
+                                                    <h4 className="text-base font-bold text-gray-900">Barangay Alleys / Puroks</h4>
+                                                    <p className="text-xs text-gray-500 mt-0.5">
+                                                        Curated list used by all Resident Registration, Admin Resident, and GeoMapping dropdowns.
+                                                    </p>
+                                                </div>
+                                                <div className="flex gap-2">
+                                                    <input
+                                                        type="text"
+                                                        maxLength={50}
+                                                        value={newAlleyInput}
+                                                        onChange={(e) => setNewAlleyInput(e.target.value)}
+                                                        placeholder="e.g. Alley 13"
+                                                        className="border border-gray-300 rounded-lg px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-green-500"
+                                                    />
+                                                    <button
+                                                        type="button"
+                                                        disabled={isSavingAlley}
+                                                        onClick={async () => {
+                                                            const cleaned = normalizeFormPurok(newAlleyInput);
+                                                            if (!cleaned) {
+                                                                setActionFeedback({ title: 'Invalid Alley Name', message: 'Please enter a valid Alley name.', type: 'warning' });
+                                                                return;
+                                                            }
+                                                            setIsSavingAlley(true);
+                                                            try {
+                                                                await api.post('/api/alleys/', { name: cleaned, is_active: true });
+                                                                const res = await api.get('/api/alleys/?include_inactive=1');
+                                                                if (Array.isArray(res.data)) {
+                                                                    setManagedAlleys(sortByLabelNaturally(res.data, (a: AlleyItem) => a.name));
+                                                                }
+                                                                await refreshAlleys();
+                                                                setNewAlleyInput('');
+                                                                setActionFeedback({ title: 'Alley Added', message: `"${cleaned}" is now available in all Alley dropdowns.`, type: 'success' });
+                                                            } catch (err: unknown) {
+                                                                setActionFeedback({ title: 'Unable to Add Alley', message: extractApiError(err, 'Failed to create Alley.'), type: 'error' });
+                                                            } finally {
+                                                                setIsSavingAlley(false);
+                                                            }
+                                                        }}
+                                                        className="px-4 py-2 bg-green-600 text-white text-xs font-bold rounded-lg hover:bg-green-700 disabled:opacity-50 shrink-0"
+                                                    >
+                                                        {isSavingAlley ? 'Adding...' : '+ Add Alley'}
+                                                    </button>
+                                                </div>
+                                            </div>
+
+                                            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                                                {managedAlleys.map((alley) => (
+                                                    <div
+                                                        key={alley.id}
+                                                        className={`flex items-center justify-between gap-2 p-3 rounded-lg border bg-white ${
+                                                            alley.is_active ? 'border-gray-200' : 'border-gray-200 opacity-65'
+                                                        }`}
+                                                    >
+                                                        {editingAlleyId === alley.id ? (
+                                                            <div className="flex items-center gap-1.5 flex-1 min-w-0">
+                                                                <input
+                                                                    type="text"
+                                                                    maxLength={50}
+                                                                    value={editingAlleyName}
+                                                                    onChange={(e) => setEditingAlleyName(e.target.value)}
+                                                                    className="flex-1 min-w-0 border border-green-300 rounded px-2 py-1 text-xs"
+                                                                />
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={async () => {
+                                                                        const cleaned = normalizeFormPurok(editingAlleyName);
+                                                                        if (!cleaned) return;
+                                                                        try {
+                                                                            await api.patch(`/api/alleys/${alley.id}/`, { name: cleaned });
+                                                                            const res = await api.get('/api/alleys/?include_inactive=1');
+                                                                            if (Array.isArray(res.data)) {
+                                                                                setManagedAlleys(sortByLabelNaturally(res.data, (a: AlleyItem) => a.name));
+                                                                            }
+                                                                            await refreshAlleys();
+                                                                            setEditingAlleyId(null);
+                                                                            setActionFeedback({ title: 'Alley Updated', message: `Updated to "${cleaned}" across linked records.`, type: 'success' });
+                                                                        } catch (err: unknown) {
+                                                                            setActionFeedback({ title: 'Rename Failed', message: extractApiError(err, 'Could not rename Alley.'), type: 'error' });
+                                                                        }
+                                                                    }}
+                                                                    className="px-2 py-1 bg-green-600 text-white text-[11px] font-bold rounded hover:bg-green-700"
+                                                                >
+                                                                    Save
+                                                                </button>
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={() => setEditingAlleyId(null)}
+                                                                    className="px-1.5 py-1 text-gray-500 text-[11px] hover:text-gray-800"
+                                                                >
+                                                                    Cancel
+                                                                </button>
+                                                            </div>
+                                                        ) : (
+                                                            <>
+                                                                <div className="flex items-center gap-2 min-w-0">
+                                                                    <span className="font-semibold text-sm text-gray-800 truncate">{alley.name}</span>
+                                                                    <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded uppercase ${
+                                                                        alley.is_active ? 'bg-emerald-50 text-emerald-700' : 'bg-gray-100 text-gray-500'
+                                                                    }`}>
+                                                                        {alley.is_active ? 'Active' : 'Inactive'}
+                                                                    </span>
+                                                                </div>
+                                                                <div className="flex items-center gap-1 shrink-0">
+                                                                    <button
+                                                                        type="button"
+                                                                        onClick={() => { setEditingAlleyId(alley.id); setEditingAlleyName(alley.name); }}
+                                                                        className="px-2 py-1 text-[11px] font-semibold text-blue-600 hover:bg-blue-50 rounded"
+                                                                    >
+                                                                        Rename
+                                                                    </button>
+                                                                    <button
+                                                                        type="button"
+                                                                        onClick={async () => {
+                                                                            try {
+                                                                                await api.patch(`/api/alleys/${alley.id}/`, { is_active: !alley.is_active });
+                                                                                const res = await api.get('/api/alleys/?include_inactive=1');
+                                                                                if (Array.isArray(res.data)) {
+                                                                                    setManagedAlleys(sortByLabelNaturally(res.data, (a: AlleyItem) => a.name));
+                                                                                }
+                                                                                await refreshAlleys();
+                                                                            } catch (err: unknown) {
+                                                                                setActionFeedback({ title: 'Update Failed', message: extractApiError(err, 'Could not update Alley status.'), type: 'error' });
+                                                                            }
+                                                                        }}
+                                                                        className={`px-2 py-1 text-[11px] font-semibold rounded ${
+                                                                            alley.is_active ? 'text-amber-700 hover:bg-amber-50' : 'text-emerald-700 hover:bg-emerald-50'
+                                                                        }`}
+                                                                    >
+                                                                        {alley.is_active ? 'Deactivate' : 'Activate'}
+                                                                    </button>
+                                                                </div>
+                                                            </>
+                                                        )}
+                                                    </div>
+                                                ))}
+                                            </div>
+                                        </div>
+                                    </div>
                                     
                                     {/* Database Tools */}
                                     <div className="mt-12 pt-12 border-t-2 border-gray-100 border-dashed">

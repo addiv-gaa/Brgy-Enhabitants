@@ -1,6 +1,7 @@
 import { useState, useEffect, useContext } from 'react';
 import { AlertTriangle, Save, Home, UserMinus } from 'lucide-react';
 import { AuthContext } from '../components/AuthContext';
+import { useSettings } from '../components/SettingsContext';
 import api from '../api';
 import { MapContainer, TileLayer, Marker, useMapEvents, LayersControl } from 'react-leaflet';
 import * as L from 'leaflet';
@@ -10,6 +11,7 @@ import AssignResidentModal from '../components/AssignResidentModal';
 import ResidentModal, { type ResidentProperties } from '../components/ResidentModal';
 import DialogModal, { type DialogModalProps } from '../components/DialogModal';
 import { extractApiError } from '../utils/errorHelpers';
+import { mergeAlleyOptions, normalizeFormPurok } from '../utils/alleyHelpers';
 
 // --- Types ---
 interface ResidentMini {
@@ -32,6 +34,7 @@ interface ResidentMini {
 interface HouseholdProperties {
     id?: number; 
     address: string;
+    purok?: string;
     housing_status: string;
     dwelling_type: string;
     head_of_household: string;
@@ -85,6 +88,7 @@ const createCustomIcon = (props: HouseholdProperties, isSelected = false) => {
 
 export default function MappingPage() {
     const [households, setHouseholds] = useState<GeoJSONFeature[]>([]);
+    const [allHouseholds, setAllHouseholds] = useState<GeoJSONFeature[]>([]);
     const [selectedHousehold, setSelectedHousehold] = useState<GeoJSONFeature | null>(null);
     const [isAddMode, setIsAddMode] = useState(false);
     const [isModalOpen, setIsModalOpen] = useState(false);
@@ -94,6 +98,8 @@ export default function MappingPage() {
     const [isAssignModalOpen, setIsAssignModalOpen] = useState(false);
     
     // Filters
+    const { activeAlleyNames } = useSettings();
+    const [filterAlley, setFilterAlley] = useState('');
     const [filterSenior, setFilterSenior] = useState(false);
     const [filterPWD, setFilterPWD] = useState(false);
     const [filter4Ps, setFilter4Ps] = useState(false);
@@ -142,10 +148,14 @@ export default function MappingPage() {
             const response = await api.get(url);
             
             if (response.data) {
-                setHouseholds(response.data.features || []);
+                const features = response.data.features || [];
+                setHouseholds(features);
+                if (!query.trim()) {
+                    setAllHouseholds(features);
+                }
                 
                 if (selectedHousehold) {
-                    const updatedSelected = (response.data.features || []).find(
+                    const updatedSelected = features.find(
                         (f: GeoJSONFeature) => f.id === selectedHousehold.id
                     );
                     if (updatedSelected) setSelectedHousehold(updatedSelected);
@@ -279,7 +289,13 @@ export default function MappingPage() {
         return null;
     };
 
+    const alleyFilterOptions = mergeAlleyOptions(
+        activeAlleyNames,
+        allHouseholds.map(h => h.properties.purok)
+    );
+
     const filteredHouseholds = households.filter((h) => {
+        if (filterAlley && normalizeFormPurok(h.properties.purok).toLowerCase() !== filterAlley.toLowerCase()) return false;
         if (filterSenior && !h.properties.is_senior_citizen) return false;
         if (filterPWD && !h.properties.is_pwd) return false;
         if (filter4Ps && !h.properties.is_4ps_beneficiary) return false;
@@ -328,6 +344,16 @@ export default function MappingPage() {
                         
                         <div className="flex flex-wrap items-center gap-3 bg-white p-3 rounded-lg border border-gray-200 shadow-sm">
                             <span className="text-sm font-bold text-gray-700 mr-2">Filters:</span>
+                            <select
+                                value={filterAlley}
+                                onChange={e => setFilterAlley(e.target.value)}
+                                className="border border-gray-300 rounded-md px-2.5 py-1.5 text-sm bg-white text-gray-700 focus:ring-2 focus:ring-green-500"
+                            >
+                                <option value="">All Alleys</option>
+                                {alleyFilterOptions.map(alley => (
+                                    <option key={alley} value={alley}>{alley}</option>
+                                ))}
+                            </select>
                             <label className="flex items-center gap-2 text-sm cursor-pointer hover:bg-gray-50 p-1.5 rounded pr-3 border border-transparent hover:border-gray-200 transition-colors">
                                 <input type="checkbox" checked={filterSenior} onChange={e => setFilterSenior(e.target.checked)} className="rounded text-orange-500 focus:ring-orange-500"/> 
                                 Senior Citizens
@@ -450,6 +476,13 @@ export default function MappingPage() {
                                             <div>
                                                 <h2 className="text-xl font-bold text-gray-900">{selectedHousehold.properties.head_of_household}</h2>
                                                 <p className="text-gray-500 text-sm mt-0.5">{selectedHousehold.properties.address}</p>
+                                                <span className={`inline-block mt-1.5 px-2 py-0.5 rounded text-[11px] font-bold ${
+                                                    selectedHousehold.properties.purok
+                                                        ? 'bg-emerald-100 text-emerald-800 border border-emerald-200'
+                                                        : 'bg-gray-100 text-gray-500 border border-gray-200'
+                                                }`}>
+                                                    {selectedHousehold.properties.purok || 'Alley Unassigned'}
+                                                </span>
                                             </div>
                                         </div>
                                         
@@ -588,6 +621,7 @@ export default function MappingPage() {
             {isAssignModalOpen && selectedHousehold && (
                 <AssignResidentModal 
                     householdId={selectedHousehold.id || selectedHousehold.properties.id as number}
+                    householdPurok={selectedHousehold.properties.purok || ''}
                     onClose={() => setIsAssignModalOpen(false)}
                     onAssignSuccess={() => {
                         setIsAssignModalOpen(false);
@@ -697,9 +731,10 @@ export default function MappingPage() {
                     key={editingResident.id ?? 'edit'}
                     mode="edit"
                     resident={editingResident}
-                    households={households.map(h => ({
+                    households={(allHouseholds.length > 0 ? allHouseholds : households).map(h => ({
                         id: h.id || h.properties.id || 0,
-                        address: h.properties.address || 'Unknown'
+                        address: h.properties.address || 'Unknown',
+                        purok: h.properties.purok || '',
                     }))}
                     onClose={() => {
                         setIsResidentEditOpen(false);

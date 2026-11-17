@@ -15,11 +15,12 @@ interface ResidentSearchData {
 
 interface AssignResidentModalProps {
     householdId: number;
+    householdPurok?: string;
     onClose: () => void;
     onAssignSuccess: () => void;
 }
 
-export default function AssignResidentModal({ householdId, onClose, onAssignSuccess }: AssignResidentModalProps) {
+export default function AssignResidentModal({ householdId, householdPurok, onClose, onAssignSuccess }: AssignResidentModalProps) {
     const [searchQuery, setSearchQuery] = useState('');
     const [searchResults, setSearchResults] = useState<ResidentSearchData[]>([]);
     const [isAssigning, setIsAssigning] = useState<number | null>(null);
@@ -65,10 +66,14 @@ export default function AssignResidentModal({ householdId, onClose, onAssignSucc
         setAssignError(null);
         const rel = relationships[residentId] || 'Other';
         try {
-            const response = await api.patch(`/api/residents/${residentId}/`, {
+            const payload: Record<string, unknown> = {
                 household: householdId,
                 relationship_to_head: rel,
-            });
+            };
+            if (householdPurok && householdPurok.trim() && householdPurok.trim().toLowerCase() !== 'unassigned') {
+                payload.purok = householdPurok.trim();
+            }
+            const response = await api.patch(`/api/residents/${residentId}/`, payload);
 
             if (response.status >= 200 && response.status < 300) {
                 onAssignSuccess();
@@ -89,7 +94,10 @@ export default function AssignResidentModal({ householdId, onClose, onAssignSucc
                 <div className="p-4 sm:p-6 border-b border-gray-100 flex justify-between items-center bg-white shrink-0">
                     <div>
                         <h2 className="text-lg sm:text-xl font-bold text-gray-900">Link Existing Resident</h2>
-                        <p className="text-xs text-gray-500 mt-0.5">Household HH-{String(householdId).padStart(5, '0')}</p>
+                        <p className="text-xs text-gray-500 mt-0.5">
+                            Household HH-{String(householdId).padStart(5, '0')}
+                            {householdPurok ? ` • Alley synced to ${householdPurok}` : ''}
+                        </p>
                     </div>
                     <button onClick={onClose} className="text-gray-400 hover:text-gray-600 text-2xl leading-none">&times;</button>
                 </div>

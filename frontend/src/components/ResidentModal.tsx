@@ -1,5 +1,12 @@
 import React, { useMemo, useState } from 'react';
 import ProtectedImage from './ProtectedImage';
+import { useSettings } from './SettingsContext';
+import {
+    getHouseholdPrimaryAlley,
+    householdMatchesAlley,
+    mergeAlleyOptions,
+    normalizeFormPurok,
+} from '../utils/alleyHelpers';
 import { PH_MOBILE_LENGTH, sanitizePhoneInput, validatePhMobile } from '../utils/phoneHelpers';
 import {
     CIVIL_STATUS_OPTIONS,
@@ -58,10 +65,16 @@ export interface ResidentProperties {
     pending_updates?: Record<string, unknown>;
 }
 
+export interface ResidentHouseholdOption {
+    id: number;
+    address: string;
+    purok?: string | null;
+}
+
 interface ModalProps {
     mode: 'edit' | 'view';
     resident: ResidentProperties | null;
-    households: { id: number; address: string }[];
+    households: ResidentHouseholdOption[];
     onClose: () => void;
     onSave: (data: Partial<ResidentProperties>) => void;
 }
@@ -129,16 +142,27 @@ const PENDING_FIELD_LABELS: Record<string, string> = {
 };
 
 export default function ResidentModal({ mode, resident, households, onClose, onSave }: ModalProps) {
+    const { activeAlleyNames } = useSettings();
     const [formData, setFormData] = useState<ResidentProperties>(() =>
-        resident ? { ...DEFAULT_FORM_STATE, ...resident } : DEFAULT_FORM_STATE
+        resident
+            ? { ...DEFAULT_FORM_STATE, ...resident, purok: normalizeFormPurok(resident.purok) }
+            : DEFAULT_FORM_STATE
     );
     const [phoneError, setPhoneError] = useState<string | null>(null);
     const isViewOnly = mode === 'view';
 
-    const sortedHouseholds = useMemo(
-        () => sortByLabelNaturally(households, h => `${h.address} HH-${String(h.id).padStart(5, '0')}`),
-        [households]
+    const alleyOptions = useMemo(
+        () => mergeAlleyOptions(activeAlleyNames, [formData.purok]),
+        [activeAlleyNames, formData.purok]
     );
+
+    const sortedHouseholds = useMemo(() => {
+        const sorted = sortByLabelNaturally(households, h => `${h.address} HH-${String(h.id).padStart(5, '0')}`);
+        if (!normalizeFormPurok(formData.purok)) {
+            return sorted;
+        }
+        return sorted.filter(h => householdMatchesAlley(h, formData.purok));
+    }, [households, formData.purok]);
 
     const handleChange = (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => {
         const { name, value, type } = e.target;
@@ -156,6 +180,24 @@ export default function ResidentModal({ mode, resident, households, onClose, onS
                     ...prev,
                     [name]: name === 'household' ? (nextValue ? Number(nextValue) : null) : nextValue,
                 };
+
+                // Two-way sync between Alley (purok) and Link to Household
+                if (name === 'purok') {
+                    const normalizedAlley = normalizeFormPurok(nextValue);
+                    newData.purok = normalizedAlley;
+                    if (normalizedAlley && prev.household) {
+                        const selectedHh = households.find(h => h.id === prev.household);
+                        if (selectedHh && !householdMatchesAlley(selectedHh, normalizedAlley)) {
+                            newData.household = null;
+                        }
+                    }
+                } else if (name === 'household' && nextValue) {
+                    const selectedHh = households.find(h => h.id === Number(nextValue));
+                    const hhAlley = getHouseholdPrimaryAlley(selectedHh);
+                    if (hhAlley) {
+                        newData.purok = hhAlley;
+                    }
+                }
 
                 // Automatically check Senior Citizen if birthdate makes them 60+
                 if (name === 'birth_date' && nextValue) {
@@ -425,10 +467,17 @@ export default function ResidentModal({ mode, resident, households, onClose, onS
                         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                             <div>
                                 <label className={labelClass}>Alley *</label>
-                                <input type="text" name="purok" value={formData.purok} onChange={handleChange} required disabled={isViewOnly} className={inputClass} />
+                                <select name="purok" value={formData.purok} onChange={handleChange} required disabled={isViewOnly} className={inputClass}>
+                                    <option value="">-- Select Alley --</option>
+                                    {alleyOptions.map(alley => (
+                                        <option key={alley} value={alley}>{alley}</option>
+                                    ))}
+                                </select>
                             </div>
                             <div>
-                                <label className={labelClass}>Link to Household (Optional)</label>
+                                <label className={labelClass}>
+                                    Link to Household {formData.purok ? `(${formData.purok})` : '(Optional)'}
+                                </label>
                                 <select name="household" value={formData.household || ''} onChange={handleChange} disabled={isViewOnly} className={inputClass}>
                                     <option value="">-- No Household --</option>
                                     {sortedHouseholds.map(h => (

@@ -1,11 +1,12 @@
 import api from '../api';
 import React, { useState, useEffect, useRef, useContext, useCallback } from 'react';
 import { AuthContext } from '../components/AuthContext';
-import ResidentModal, { type ResidentProperties } from '../components/ResidentModal';
+import ResidentModal, { type ResidentHouseholdOption, type ResidentProperties } from '../components/ResidentModal';
 import DialogModal, { type DialogModalProps } from '../components/DialogModal';
+import { useSettings } from '../components/SettingsContext';
 import { extractApiError } from '../utils/errorHelpers';
-import { ALLEY_OPTIONS, CIVIL_STATUS_OPTIONS, SEX_OPTIONS } from '../utils/residentOptions';
-import { sortStringsNaturally } from '../utils/sortHelpers';
+import { mergeAlleyOptions } from '../utils/alleyHelpers';
+import { CIVIL_STATUS_OPTIONS, SEX_OPTIONS } from '../utils/residentOptions';
 
 export interface ResidentData {
     id: number;
@@ -68,7 +69,8 @@ export default function ResidentPage() {
     const isCaptain = userRole === 'CAPTAIN';
 
     const [residents, setResidents] = useState<ResidentData[]>([]);
-    const [householdOptions, setHouseholdOptions] = useState<{ id: number; address: string }[]>([]);
+    const { activeAlleyNames } = useSettings();
+    const [householdOptions, setHouseholdOptions] = useState<ResidentHouseholdOption[]>([]);
 
     // Search & Filter State
     const [searchQuery, setSearchQuery] = useState('');
@@ -207,10 +209,11 @@ export default function ResidentPage() {
             try {
                 const response = await api.get('/api/households/');
                 if (!cancelled && response.status >= 200 && response.status < 300) {
-                    const data = response.data as { features?: { id: number; properties: { address: string } }[] };
+                    const data = response.data as { features?: { id: number; properties: { address: string; purok?: string } }[] };
                     const formatted = (data.features || []).map((f) => ({
                         id: f.id,
                         address: f.properties.address,
+                        purok: f.properties.purok || '',
                     }));
                     setHouseholdOptions(formatted);
                 }
@@ -530,8 +533,9 @@ export default function ResidentPage() {
         }
     };
 
-    const uniquePuroks = sortStringsNaturally(
-        Array.from(new Set([...ALLEY_OPTIONS, ...residents.map(r => r.purok)])).filter(Boolean)
+    const uniquePuroks = mergeAlleyOptions(
+        activeAlleyNames,
+        residents.map(r => r.purok)
     );
 
     const handleFilterChange = (e: React.ChangeEvent<HTMLSelectElement | HTMLInputElement>) => {
