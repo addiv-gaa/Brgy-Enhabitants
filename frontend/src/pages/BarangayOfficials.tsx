@@ -1,9 +1,10 @@
 import React, { useState, useEffect, useContext, useRef, useCallback, useMemo } from 'react';
 import { AuthContext } from '../components/AuthContext';
-import { User, Plus, Pencil, Trash2, X, Image as ImageIcon, Upload, Users, Layers, AlertCircle, ChevronLeft, ChevronRight } from 'lucide-react';
+import PhoneCountryInput from '../components/PhoneCountryInput';
+import { User, Plus, Pencil, Trash2, X, Image as ImageIcon, Upload, Users, Layers, AlertCircle, ChevronLeft, ChevronRight, Phone, Award } from 'lucide-react';
 import api from '../api';
 import { extractApiError } from '../utils/errorHelpers';
-import { PH_MOBILE_LENGTH, sanitizePhoneInput, validatePhMobile } from '../utils/phoneHelpers';
+import { validateContactNumber } from '../utils/phoneHelpers';
 import { sortByLabelNaturally } from '../utils/sortHelpers';
 
 const API_URL = import.meta.env.VITE_API_URL;
@@ -44,6 +45,27 @@ export interface BarangayOfficial {
     order: number;
     is_active: boolean;
 }
+
+const isOfficialInTab = (o: BarangayOfficial, tabId: number): boolean => (
+    o.tab === tabId
+    || (o.committee_tabs ?? []).includes(tabId)
+    || (o.committee_memberships ?? []).some(m => m.tab === tabId)
+);
+
+const getEffectiveMembership = (o: BarangayOfficial, tabId: number | 'all'): CommitteeMembership | undefined => {
+    if (tabId === 'all' || tabId === o.tab) return undefined;
+    return (o.committee_memberships ?? []).find(m => m.tab === tabId);
+};
+
+const getEffectiveOrder = (o: BarangayOfficial, tabId: number | 'all'): number => {
+    const membership = getEffectiveMembership(o, tabId);
+    return membership ? membership.order : o.order;
+};
+
+const getEffectivePosition = (o: BarangayOfficial, tabId: number | 'all'): string => {
+    const membership = getEffectiveMembership(o, tabId);
+    return membership?.position?.trim() ? membership.position : o.position;
+};
 
 export default function BarangayOfficials() {
     const auth = useContext(AuthContext);
@@ -140,7 +162,19 @@ export default function BarangayOfficials() {
     const [imageFile, setImageFile] = useState<File | null>(null);
     const [imagePreview, setImagePreview] = useState<string | null>(null);
     const [officialToDelete, setOfficialToDelete] = useState<BarangayOfficial | null>(null);
+    const [selectedOfficial, setSelectedOfficial] = useState<BarangayOfficial | null>(null);
     const [isDeleting, setIsDeleting] = useState(false);
+
+    useEffect(() => {
+        if (!selectedOfficial) return;
+        const onKeyDown = (e: KeyboardEvent) => {
+            if (e.key === 'Escape') {
+                setSelectedOfficial(null);
+            }
+        };
+        window.addEventListener('keydown', onKeyDown);
+        return () => window.removeEventListener('keydown', onKeyDown);
+    }, [selectedOfficial]);
     const [isConfirmingSave, setIsConfirmingSave] = useState(false);
     const [isSaving, setIsSaving] = useState(false);
 
@@ -251,7 +285,7 @@ export default function BarangayOfficials() {
                 savedTab = res.data;
             }
 
-            const updatedTabs = await fetchTabs();
+            await fetchTabs();
             await fetchOfficials();
             setActiveTabId(savedTab.id);
             closeTabModal();
@@ -398,7 +432,7 @@ export default function BarangayOfficials() {
         e.preventDefault();
         const phoneChanged = !editingOfficial || formData.contact_number !== (editingOfficial.contact_number || '');
         if (phoneChanged) {
-            const phoneErr = validatePhMobile(formData.contact_number, false);
+            const phoneErr = validateContactNumber(formData.contact_number, false);
             if (phoneErr) {
                 setFormError(phoneErr);
                 return;
@@ -442,35 +476,29 @@ export default function BarangayOfficials() {
         }
     };
 
-    const isOfficialInTab = (o: BarangayOfficial, tabId: number): boolean => (
-        o.tab === tabId
-        || (o.committee_tabs ?? []).includes(tabId)
-        || (o.committee_memberships ?? []).some(m => m.tab === tabId)
-    );
-
-    const getEffectiveMembership = (o: BarangayOfficial, tabId: number | 'all'): CommitteeMembership | undefined => {
-        if (tabId === 'all' || tabId === o.tab) return undefined;
-        return (o.committee_memberships ?? []).find(m => m.tab === tabId);
-    };
-
-    const getEffectiveOrder = (o: BarangayOfficial, tabId: number | 'all'): number => {
-        const membership = getEffectiveMembership(o, tabId);
-        return membership ? membership.order : o.order;
-    };
-
-    const getEffectivePosition = (o: BarangayOfficial, tabId: number | 'all'): string => {
-        const membership = getEffectiveMembership(o, tabId);
-        return membership?.position?.trim() ? membership.position : o.position;
-    };
-
-    const renderCard = (o: BarangayOfficial) => {
+    const renderCard = (o: BarangayOfficial, isTopLeader = false) => {
         const committeeLabels = (o.committee_tab_names && o.committee_tab_names.length > 0)
             ? o.committee_tab_names.map(ct => ct.name)
             : (o.committee ? [o.committee] : []);
         const displayPosition = getEffectivePosition(o, activeTabId);
 
         return (
-            <div key={o.id} className="h-full bg-white rounded-xl border border-gray-200 p-3.5 sm:p-5 flex items-center shadow-sm relative group transition-all hover:shadow-md hover:border-green-200">
+            <div
+                key={o.id}
+                role="button"
+                tabIndex={0}
+                onClick={() => setSelectedOfficial(o)}
+                onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        setSelectedOfficial(o);
+                    }
+                }}
+                aria-label={`View profile details for ${o.name}`}
+                className={`h-full bg-white rounded-xl border border-gray-200 border-t-4 ${
+                    isTopLeader ? 'border-t-green-600 shadow-sm' : 'border-t-emerald-400 shadow-xs'
+                } p-3.5 sm:p-5 flex items-center relative group cursor-pointer transition-all hover:shadow-md hover:border-green-300 focus:outline-none focus:ring-2 focus:ring-green-500`}
+            >
                 <div className="w-14 h-14 sm:w-16 sm:h-16 rounded-full bg-gray-100 flex items-center justify-center mr-3.5 sm:mr-5 overflow-hidden shrink-0 border-2 border-gray-100 shadow-inner">
                     {o.image ? (
                         <img src={getImageUrl(o.image) || ''} alt={o.name} className="w-full h-full object-cover" />
@@ -479,7 +507,7 @@ export default function BarangayOfficials() {
                     )}
                 </div>
                 <div className="flex-1 min-w-0">
-                    <h4 className="font-bold text-gray-900 text-lg truncate">{o.name}</h4>
+                    <h4 className="font-bold text-gray-900 text-lg truncate group-hover:text-green-800 transition-colors">{o.name}</h4>
                     <p className="text-sm font-semibold text-green-700">{displayPosition}</p>
                     {(committeeLabels.length > 0 || o.contact_number) && (
                         <div className="mt-1.5 text-xs text-gray-500 space-y-1">
@@ -499,14 +527,33 @@ export default function BarangayOfficials() {
                             {o.contact_number && <p>{o.contact_number}</p>}
                         </div>
                     )}
+                    <p className="mt-1.5 text-[11px] font-medium text-green-700 opacity-0 group-hover:opacity-100 transition-opacity">
+                        Click to view details &rarr;
+                    </p>
                 </div>
                 
                 {canEdit && (
                     <div className="absolute top-2 right-2 sm:top-3 sm:right-3 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity bg-white/90 backdrop-blur-sm rounded-md shadow-sm border border-gray-200 p-1 flex gap-1">
-                        <button onClick={() => openModal(o)} className="p-1.5 text-blue-600 hover:bg-blue-50 rounded transition-colors" title="Edit">
+                        <button
+                            type="button"
+                            onClick={(e) => {
+                                e.stopPropagation();
+                                openModal(o);
+                            }}
+                            className="p-1.5 text-blue-600 hover:bg-blue-50 rounded transition-colors"
+                            title="Edit"
+                        >
                             <Pencil className="w-3.5 h-3.5" />
                         </button>
-                        <button onClick={() => setOfficialToDelete(o)} className="p-1.5 text-red-600 hover:bg-red-50 rounded transition-colors" title="Delete">
+                        <button
+                            type="button"
+                            onClick={(e) => {
+                                e.stopPropagation();
+                                setOfficialToDelete(o);
+                            }}
+                            className="p-1.5 text-red-600 hover:bg-red-50 rounded transition-colors"
+                            title="Delete"
+                        >
                             <Trash2 className="w-3.5 h-3.5" />
                         </button>
                     </div>
@@ -520,6 +567,30 @@ export default function BarangayOfficials() {
         ? [...officials]
         : officials.filter(o => isOfficialInTab(o, activeTabId))
     ).sort((a, b) => (getEffectiveOrder(a, activeTabId) - getEffectiveOrder(b, activeTabId)) || (a.id - b.id));
+
+    const orgTiers = useMemo(() => {
+        const tiers: { key: string; isTopTier: boolean; officials: BarangayOfficial[] }[] = [];
+        const topOfficials = displayedOfficials.filter(o => getEffectiveOrder(o, activeTabId) <= 1);
+        if (topOfficials.length > 0) {
+            tiers.push({ key: 'top', isTopTier: true, officials: topOfficials });
+        }
+        const lowerRanks = Array.from(
+            new Set(
+                displayedOfficials
+                    .filter(o => getEffectiveOrder(o, activeTabId) > 1)
+                    .map(o => getEffectiveOrder(o, activeTabId))
+            )
+        ).sort((a, b) => a - b);
+
+        lowerRanks.forEach(rank => {
+            tiers.push({
+                key: `rank-${rank}`,
+                isTopTier: false,
+                officials: displayedOfficials.filter(o => getEffectiveOrder(o, activeTabId) === rank),
+            });
+        });
+        return tiers;
+    }, [displayedOfficials, activeTabId]);
 
     const activeTab = tabs.find(t => t.id === activeTabId);
 
@@ -669,49 +740,108 @@ export default function BarangayOfficials() {
                         )}
                     </div>
                 ) : (
-                    <div className="flex flex-col gap-10">
-                        {/* F-019: TOP TIER / HEAD OF COUNCIL OR COMMITTEE (Effective Order 0 or 1) */}
-                        {displayedOfficials.filter(o => getEffectiveOrder(o, activeTabId) <= 1).length > 0 && (
-                            <div className="flex flex-wrap justify-center gap-4">
-                                {displayedOfficials
-                                    .filter(o => getEffectiveOrder(o, activeTabId) <= 1)
-                                    .map(o => (
-                                        <div key={o.id} className="w-full max-w-md">
-                                            {renderCard(o)}
-                                        </div>
-                                    ))}
-                            </div>
-                        )}
+                    <div className="flex flex-col items-stretch">
+                        {orgTiers.map((tier, tierIdx) => {
+                            const hasParentTier = tierIdx > 0;
+                            const hasChildTier = tierIdx < orgTiers.length - 1;
+                            const isPeerGroup = tier.officials.length > 3;
 
-                        {/* F-019: EACH DISTINCT HIERARCHY RANK (> 1) GETS ITS OWN ROW */}
-                        {Array.from(
-                            new Set(
-                                displayedOfficials
-                                    .filter(o => getEffectiveOrder(o, activeTabId) > 1)
-                                    .map(o => getEffectiveOrder(o, activeTabId))
-                            )
-                        )
-                            .sort((a, b) => a - b)
-                            .map(rank => {
-                                const rankOfficials = displayedOfficials.filter(o => getEffectiveOrder(o, activeTabId) === rank);
-                                return (
-                                    <div key={rank}>
-                                        <div className="flex justify-center mb-6 mt-2">
-                                            <div className="h-px bg-gray-200 w-full max-w-2xl"></div>
-                                        </div>
-                                        <div className="flex flex-wrap justify-center gap-4">
-                                            {rankOfficials.map(o => (
-                                                <div
-                                                    key={o.id}
-                                                    className="w-full md:w-[calc(50%-0.5rem)] lg:w-[calc((100%-2rem)/3)]"
-                                                >
-                                                    {renderCard(o)}
+                            return (
+                                <React.Fragment key={tier.key}>
+                                    {isPeerGroup ? (
+                                        <div className="relative flex flex-col items-center">
+                                            {hasParentTier && (
+                                                <>
+                                                    <div className="hidden lg:block w-0.5 h-6 bg-emerald-400/80" />
+                                                    <div className="hidden lg:block w-2.5 h-2.5 rounded-full bg-emerald-500 border-2 border-white shadow-xs -mb-1.5 relative z-10" />
+                                                </>
+                                            )}
+                                            <div className="w-full rounded-2xl border border-emerald-200/80 bg-white/75 p-4 sm:p-5 shadow-xs">
+                                                <div className="flex flex-wrap justify-center gap-4">
+                                                    {tier.officials.map(o => (
+                                                        <div
+                                                            key={o.id}
+                                                            className="w-full md:w-[calc(50%-0.5rem)] lg:w-[calc((100%-2rem)/3)]"
+                                                        >
+                                                            {renderCard(o, tier.isTopTier)}
+                                                        </div>
+                                                    ))}
                                                 </div>
-                                            ))}
+                                            </div>
+                                            {hasChildTier && (
+                                                <>
+                                                    <div className="hidden lg:block w-2.5 h-2.5 rounded-full bg-emerald-500 border-2 border-white shadow-xs -mt-1.5 relative z-10" />
+                                                    <div className="hidden lg:block w-0.5 h-6 bg-emerald-400/80" />
+                                                </>
+                                            )}
                                         </div>
-                                    </div>
-                                );
-                            })}
+                                    ) : (
+                                        <div className="flex flex-wrap justify-center gap-4">
+                                            {tier.officials.map((o, cardIdx) => {
+                                                const count = tier.officials.length;
+                                                const widthClass = tier.isTopTier && count === 1
+                                                    ? 'w-full max-w-md'
+                                                    : 'w-full md:w-[calc(50%-0.5rem)] lg:w-[calc((100%-2rem)/3)]';
+                                                const padTop = hasParentTier ? 'lg:pt-6' : '';
+                                                const padBottom = hasChildTier ? 'lg:pb-6' : '';
+
+                                                return (
+                                                    <div
+                                                        key={o.id}
+                                                        className={`relative ${widthClass} ${padTop} ${padBottom}`}
+                                                    >
+                                                        {hasParentTier && (
+                                                            <>
+                                                                <div className="hidden lg:block absolute top-0 left-1/2 -translate-x-1/2 w-0.5 h-6 bg-emerald-400/80" />
+                                                                {count > 1 && (
+                                                                    <div
+                                                                        className={`hidden lg:block absolute top-0 h-0.5 bg-emerald-400/80 ${
+                                                                            cardIdx === 0
+                                                                                ? 'left-1/2 -right-2'
+                                                                                : cardIdx === count - 1
+                                                                                ? '-left-2 right-1/2'
+                                                                                : '-left-2 -right-2'
+                                                                        }`}
+                                                                    />
+                                                                )}
+                                                            </>
+                                                        )}
+
+                                                        {renderCard(o, tier.isTopTier)}
+
+                                                        {hasChildTier && (
+                                                            <>
+                                                                <div className="hidden lg:block absolute bottom-0 left-1/2 -translate-x-1/2 w-0.5 h-6 bg-emerald-400/80" />
+                                                                {count > 1 && (
+                                                                    <div
+                                                                        className={`hidden lg:block absolute bottom-0 h-0.5 bg-emerald-400/80 ${
+                                                                            cardIdx === 0
+                                                                                ? 'left-1/2 -right-2'
+                                                                                : cardIdx === count - 1
+                                                                                ? '-left-2 right-1/2'
+                                                                                : '-left-2 -right-2'
+                                                                        }`}
+                                                                    />
+                                                                )}
+                                                            </>
+                                                        )}
+                                                    </div>
+                                                );
+                                            })}
+                                        </div>
+                                    )}
+
+                                    {hasChildTier && (
+                                        <>
+                                            {/* Vertical trunk bridge uniting adjacent tier rails on desktop */}
+                                            <div className="hidden lg:block w-0.5 h-4 bg-emerald-400/80 mx-auto" />
+                                            {/* Clean single-axis vertical connector for mobile & tablet (<1024px) */}
+                                            <div className="lg:hidden w-0.5 h-6 bg-emerald-400/80 mx-auto" />
+                                        </>
+                                    )}
+                                </React.Fragment>
+                            );
+                        })}
                     </div>
                 )}
             </div>
@@ -1032,24 +1162,15 @@ export default function BarangayOfficials() {
                                     </div>
                                     <div className="col-span-2">
                                         <label className="block text-xs font-bold text-gray-700 mb-1.5">Contact Number (Optional)</label>
-                                        <input 
-                                            type="tel"
-                                            value={formData.contact_number} 
-                                            onChange={e => {
+                                        <PhoneCountryInput
+                                            value={formData.contact_number}
+                                            onChange={(nextVal) => {
                                                 setFormError(null);
-                                                setFormData({ ...formData, contact_number: sanitizePhoneInput(e.target.value) });
+                                                setFormData({ ...formData, contact_number: nextVal });
                                             }}
-                                            inputMode="numeric"
-                                            minLength={(!editingOfficial || formData.contact_number !== (editingOfficial.contact_number || '')) && formData.contact_number ? PH_MOBILE_LENGTH : undefined}
-                                            maxLength={PH_MOBILE_LENGTH}
-                                            pattern={(!editingOfficial || formData.contact_number !== (editingOfficial.contact_number || '')) && formData.contact_number ? '09[0-9]{9}' : undefined}
-                                            className="w-full border border-gray-300 rounded-lg p-2.5 text-sm focus:ring-green-500 focus:border-green-500" 
-                                            placeholder="e.g. 09171234567"
-                                            title="Enter an 11-digit mobile number starting with 09 (e.g., 09171234567)"
+                                            inputClassName="w-full border border-gray-300 rounded-lg p-2.5 text-sm focus:ring-green-500 focus:border-green-500"
+                                            onClearError={() => setFormError(null)}
                                         />
-                                        <p className="text-[10px] text-gray-500 mt-1">
-                                            If entered, must be 11 numeric digits starting with 09 ({formData.contact_number.length}/{PH_MOBILE_LENGTH})
-                                        </p>
                                     </div>
                                 </div>
                             </form>
@@ -1131,6 +1252,171 @@ export default function BarangayOfficials() {
                     </div>
                 </div>
             )}
+            {/* FOCUSED OFFICIAL DETAIL MODAL */}
+            {selectedOfficial && (() => {
+                const detailPosition = getEffectivePosition(selectedOfficial, activeTabId);
+                const detailRank = getEffectiveOrder(selectedOfficial, activeTabId);
+                const primaryTabName = selectedOfficial.tab_name
+                    || tabs.find(t => t.id === selectedOfficial.tab)?.name
+                    || 'General Council';
+
+                const committeeAssignmentsList: { name: string; position: string; order: number | null }[] =
+                    selectedOfficial.committee_memberships && selectedOfficial.committee_memberships.length > 0
+                        ? sortByLabelNaturally(
+                              selectedOfficial.committee_memberships.map(m => ({
+                                  name: m.tab_name || tabs.find(t => t.id === m.tab)?.name || `Committee #${m.tab}`,
+                                  position: m.position?.trim() || selectedOfficial.position,
+                                  order: m.order,
+                              })),
+                              item => item.name
+                          )
+                        : selectedOfficial.committee_tab_names && selectedOfficial.committee_tab_names.length > 0
+                        ? selectedOfficial.committee_tab_names.map(ct => ({
+                              name: ct.name,
+                              position: selectedOfficial.position,
+                              order: null,
+                          }))
+                        : selectedOfficial.committee
+                        ? [{ name: selectedOfficial.committee, position: selectedOfficial.position, order: null }]
+                        : [];
+
+                return (
+                    <div
+                        className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4"
+                        onClick={() => setSelectedOfficial(null)}
+                    >
+                        <div
+                            className="bg-white rounded-2xl shadow-2xl w-full max-w-lg overflow-hidden border border-gray-100 flex flex-col max-h-[90vh]"
+                            onClick={(e) => e.stopPropagation()}
+                        >
+                            <div className="bg-gradient-to-r from-green-700 to-emerald-600 px-6 py-5 text-white relative">
+                                <button
+                                    type="button"
+                                    onClick={() => setSelectedOfficial(null)}
+                                    aria-label="Close official details"
+                                    className="absolute top-4 right-4 text-white/80 hover:text-white hover:bg-white/15 rounded-lg p-1.5 transition-colors"
+                                >
+                                    <X className="w-5 h-5" />
+                                </button>
+                                <div className="flex flex-col sm:flex-row items-center gap-4">
+                                    <div className="w-24 h-24 sm:w-28 sm:h-28 rounded-full bg-white/15 border-4 border-white/80 shadow-lg overflow-hidden shrink-0 flex items-center justify-center">
+                                        {selectedOfficial.image ? (
+                                            <img
+                                                src={getImageUrl(selectedOfficial.image) || ''}
+                                                alt={selectedOfficial.name}
+                                                className="w-full h-full object-cover"
+                                            />
+                                        ) : (
+                                            <User className="w-12 h-12 text-white/80" />
+                                        )}
+                                    </div>
+                                    <div className="text-center sm:text-left min-w-0">
+                                        <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-white/20 text-[11px] font-semibold uppercase tracking-wide mb-1.5">
+                                            <Award className="w-3 h-3" />
+                                            {detailRank <= 1 ? 'Head / Leadership' : `Hierarchy Rank ${detailRank}`}
+                                        </span>
+                                        <h3 className="text-xl sm:text-2xl font-bold leading-tight break-words">
+                                            {selectedOfficial.name}
+                                        </h3>
+                                        <p className="text-sm sm:text-base font-medium text-emerald-100 mt-0.5">
+                                            {detailPosition}
+                                        </p>
+                                        {activeTabId !== 'all' && detailPosition !== selectedOfficial.position && (
+                                            <p className="text-xs text-emerald-50/90 mt-0.5">
+                                                Primary Position: {selectedOfficial.position}
+                                            </p>
+                                        )}
+                                    </div>
+                                </div>
+                            </div>
+
+                            <div className="p-6 overflow-y-auto space-y-5">
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                                    <div className="rounded-xl border border-gray-200 bg-gray-50 p-3.5">
+                                        <p className="text-[11px] font-bold uppercase tracking-wider text-gray-500 mb-1">
+                                            Primary Council / Tab
+                                        </p>
+                                        <p className="text-sm font-semibold text-gray-900">{primaryTabName}</p>
+                                        <p className="text-xs text-gray-500 mt-0.5">
+                                            Main Rank: {selectedOfficial.order <= 1 ? 'Top / Head' : `Rank ${selectedOfficial.order}`}
+                                        </p>
+                                    </div>
+                                    <div className="rounded-xl border border-gray-200 bg-gray-50 p-3.5">
+                                        <p className="text-[11px] font-bold uppercase tracking-wider text-gray-500 mb-1">
+                                            Contact Number
+                                        </p>
+                                        {selectedOfficial.contact_number ? (
+                                            <a
+                                                href={`tel:${selectedOfficial.contact_number}`}
+                                                className="inline-flex items-center gap-1.5 text-sm font-semibold text-green-700 hover:text-green-800 hover:underline break-all"
+                                            >
+                                                <Phone className="w-4 h-4 shrink-0" />
+                                                {selectedOfficial.contact_number}
+                                            </a>
+                                        ) : (
+                                            <p className="text-sm text-gray-400 italic">Not provided</p>
+                                        )}
+                                    </div>
+                                </div>
+
+                                <div>
+                                    <p className="text-xs font-bold uppercase tracking-wider text-gray-500 mb-2">
+                                        Committees &amp; Assignments
+                                    </p>
+                                    {committeeAssignmentsList.length > 0 ? (
+                                        <div className="space-y-2">
+                                            {committeeAssignmentsList.map((item) => (
+                                                <div
+                                                    key={item.name}
+                                                    className="flex items-center justify-between gap-3 rounded-xl border border-emerald-200 bg-emerald-50/70 px-3.5 py-2.5"
+                                                >
+                                                    <div className="min-w-0">
+                                                        <p className="text-sm font-semibold text-emerald-950 truncate">{item.name}</p>
+                                                        <p className="text-xs text-emerald-800">{item.position}</p>
+                                                    </div>
+                                                    {item.order !== null && (
+                                                        <span className="shrink-0 px-2 py-0.5 rounded-full bg-white border border-emerald-200 text-[11px] font-bold text-emerald-800">
+                                                            {item.order <= 1 ? 'Head (1)' : `Rank ${item.order}`}
+                                                        </span>
+                                                    )}
+                                                </div>
+                                            ))}
+                                        </div>
+                                    ) : (
+                                        <p className="text-sm text-gray-500 italic bg-gray-50 border border-gray-200 rounded-xl p-3">
+                                            No committee assignments recorded.
+                                        </p>
+                                    )}
+                                </div>
+                            </div>
+
+                            <div className="px-6 py-4 border-t border-gray-100 bg-gray-50 flex justify-end gap-3 shrink-0">
+                                {canEdit && (
+                                    <button
+                                        type="button"
+                                        onClick={() => {
+                                            const target = selectedOfficial;
+                                            setSelectedOfficial(null);
+                                            openModal(target);
+                                        }}
+                                        className="px-4 py-2 text-sm font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg transition-colors flex items-center gap-1.5"
+                                    >
+                                        <Pencil className="w-3.5 h-3.5" />
+                                        Edit Official
+                                    </button>
+                                )}
+                                <button
+                                    type="button"
+                                    onClick={() => setSelectedOfficial(null)}
+                                    className="px-4 py-2 text-sm font-semibold text-gray-700 bg-white border border-gray-300 hover:bg-gray-100 rounded-lg transition-colors"
+                                >
+                                    Close
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                );
+            })()}
         </div>
     );
 }

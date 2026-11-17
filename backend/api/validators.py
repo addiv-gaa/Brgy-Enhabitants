@@ -171,7 +171,8 @@ def validate_single_household_head(household, relationship_to_head, exclude_pk=N
             })
 
 
-PH_MOBILE_REGEX = re.compile(r'^09\d{9}$')
+E164_PHONE_REGEX = re.compile(r'^\+[1-9]\d{6,14}$')
+PH_E164_REGEX = re.compile(r'^\+639\d{9}$')
 
 
 def natural_sort_key(value):
@@ -186,21 +187,38 @@ def natural_sort_key(value):
     )
 
 
-def validate_ph_mobile_number(value, *, required=False, field_name='contact_number'):
+def validate_contact_number(value, *, required=False, field_name='contact_number'):
     """
-    Validates strict 11-digit Philippine mobile numbers starting with '09' (09XXXXXXXXX).
-    Returns the cleaned 11-digit string (or '' when optional and blank).
+    Validates international E.164 phone numbers with an explicit country code
+    (e.g., +639171234567 for Philippines or +14155552671 for international).
+    Returns the normalized E.164 string (or '' when optional and blank).
     """
-    cleaned = normalize_whitespace(value)
+    cleaned = re.sub(r'[\s\-()]+', '', normalize_whitespace(value))
     if not cleaned:
         if required:
             raise serializers.ValidationError({
-                field_name: 'Please enter an 11-digit mobile number starting with 09 (e.g., 09171234567).'
+                field_name: 'Please enter a country code and contact number (e.g., +639171234567).'
             })
         return ''
 
-    if not PH_MOBILE_REGEX.fullmatch(cleaned):
+    if not cleaned.startswith('+'):
         raise serializers.ValidationError({
-            field_name: 'Mobile number must be exactly 11 numeric digits starting with 09 (e.g., 09171234567).'
+            field_name: "Contact number must include a country code starting with '+' (e.g., +639171234567)."
+        })
+
+    if cleaned.startswith('+63'):
+        if cleaned.startswith('+630'):
+            raise serializers.ValidationError({
+                field_name: 'For +63 (Philippines), enter the 10-digit mobile number starting with 9 without the leading 0 (e.g., +639171234567).'
+            })
+        if not PH_E164_REGEX.fullmatch(cleaned):
+            raise serializers.ValidationError({
+                field_name: 'Philippine numbers with +63 must be followed by a 10-digit mobile number starting with 9 (e.g., +639171234567).'
+            })
+        return cleaned
+
+    if not E164_PHONE_REGEX.fullmatch(cleaned):
+        raise serializers.ValidationError({
+            field_name: 'Contact number must be a valid international E.164 number starting with + and 7 to 15 digits (e.g., +639171234567).'
         })
     return cleaned

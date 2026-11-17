@@ -1,8 +1,13 @@
 import { useNavigate, useLocation } from "react-router-dom";
-import { useState, useEffect, useContext } from "react";
+import { useState, useContext } from "react";
 import { AuthContext } from "./AuthContext";
 import { useSettings } from "./SettingsContext";
-import { MENU_CONFIG } from "./sidebar";
+import {
+    MENU_CONFIG,
+    getResidentServicesMenu,
+    isStaffOrAdminRole,
+    type UserRoleLike,
+} from "../utils/menuConfig";
 
 const PageHeader = ({ toggleSidebar }: { toggleSidebar?: () => void }) => {
     const [isConfirmingLogout, setIsConfirmingLogout] = useState(false);
@@ -10,34 +15,18 @@ const PageHeader = ({ toggleSidebar }: { toggleSidebar?: () => void }) => {
     const location = useLocation();
     const auth = useContext(AuthContext);
     const { settings } = useSettings();
-    const [userRole, setUserRole] = useState<string>("Resident");
 
-    useEffect(() => {
-        let extractedRole = "";
-        if (auth?.user) {
-            const contextUser = auth.user as any;
-            extractedRole = contextUser.role || contextUser.roles || "";
-        }
-
-        if (Array.isArray(extractedRole)) {
-            setUserRole(extractedRole[0] || "Resident");
-        } else if (typeof extractedRole === 'string') {
-            setUserRole(extractedRole || "Resident");
-        }
-    }, [auth]);
-
-    // Format role for display (e.g., "Resident", "Barangay Staff")
-    const displayRole = userRole.toLowerCase() === 'resident' ? 'Resident' : 'Barangay Staff';
+    const isStaffOrAdmin = isStaffOrAdminRole((auth?.user as UserRoleLike | undefined) || null);
 
     const ProfileClicked = () => navigate('/profile');
 
     // Find the current page title based on the path
-    let currentTitle = "Dashboard";
+    let currentTitle = isStaffOrAdmin ? "Dashboard" : "About";
     const currentPath = location.pathname;
     
     // Flatten all menu items to easily find the matching one
     const allMenuItems = [
-        ...MENU_CONFIG.residentServices,
+        ...getResidentServicesMenu(isStaffOrAdmin),
         ...MENU_CONFIG.staffAdministration
     ];
     

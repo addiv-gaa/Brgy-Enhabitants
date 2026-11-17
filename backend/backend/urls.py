@@ -22,6 +22,8 @@ from api.views import (
     
     # User Profile & Approvals
     UserProfileView,
+    UserHouseholdMembersView,
+    UserHouseholdMemberDetailView,
     
     # Profile Corrections
 
@@ -80,6 +82,8 @@ urlpatterns = [
     
     # --- Profile & Identity ---
     path('api/user/profile/', UserProfileView.as_view(), name='user-profile'),
+    path('api/user/profile/household-members/', UserHouseholdMembersView.as_view(), name='user-household-members'),
+    path('api/user/profile/household-members/<int:member_id>/', UserHouseholdMemberDetailView.as_view(), name='user-household-member-detail'),
                     
     # --- Profile Corrections ---
             

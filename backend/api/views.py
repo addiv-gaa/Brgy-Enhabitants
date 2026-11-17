@@ -26,10 +26,13 @@ from .validators import find_duplicate_resident, natural_sort_key, normalize_whi
 from .resident_lifecycle import (
     approve_queue_resident,
     build_user_profile_payload,
+    cancel_household_member_submission,
+    create_household_member_submission,
     deny_queue_resident,
     get_user_role,
     patch_verified_resident_profile,
     reset_or_cancel_profile_request,
+    resubmit_household_member_submission,
     submit_resident_profile,
     validate_queue_resident,
 )
@@ -627,6 +630,50 @@ class UserProfileView(APIView):
         from rest_framework import serializers as drf_serializers
         try:
             payload = reset_or_cancel_profile_request(request.user)
+            return Response(payload, status=status.HTTP_200_OK)
+        except drf_serializers.ValidationError as exc:
+            return Response(exc.detail, status=status.HTTP_400_BAD_REQUEST)
+
+
+class UserHouseholdMembersView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        from rest_framework import serializers as drf_serializers
+        try:
+            payload = create_household_member_submission(
+                user=request.user,
+                data=request.data,
+                uploaded_file=request.FILES.get('id_picture'),
+            )
+            return Response(payload, status=status.HTTP_201_CREATED)
+        except drf_serializers.ValidationError as exc:
+            return Response(exc.detail, status=status.HTTP_400_BAD_REQUEST)
+
+
+class UserHouseholdMemberDetailView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def patch(self, request, member_id):
+        from rest_framework import serializers as drf_serializers
+        try:
+            payload = resubmit_household_member_submission(
+                user=request.user,
+                member_id=member_id,
+                data=request.data,
+                uploaded_file=request.FILES.get('id_picture'),
+            )
+            return Response(payload, status=status.HTTP_200_OK)
+        except drf_serializers.ValidationError as exc:
+            return Response(exc.detail, status=status.HTTP_400_BAD_REQUEST)
+
+    def delete(self, request, member_id):
+        from rest_framework import serializers as drf_serializers
+        try:
+            payload = cancel_household_member_submission(
+                user=request.user,
+                member_id=member_id,
+            )
             return Response(payload, status=status.HTTP_200_OK)
         except drf_serializers.ValidationError as exc:
             return Response(exc.detail, status=status.HTTP_400_BAD_REQUEST)
@@ -2349,19 +2396,12 @@ class ProtectedMediaView(APIView):
             except Exception:
                 role = ''
 
-            is_owner = False
             normalized_target = safe_path.replace('\\', '/')
-            linked_res = Resident.objects.filter(user=request.user).first()
-            if linked_res:
-                for img_field in (linked_res.id_picture, linked_res.pending_id_picture):
-                    if img_field and img_field.name and img_field.name.replace('\\', '/') == normalized_target:
-                        is_owner = True
-                        break
-            if not is_owner:
-                claim_res = Resident.objects.filter(pending_user=request.user).first()
-                if claim_res and claim_res.pending_id_picture and claim_res.pending_id_picture.name:
-                    if claim_res.pending_id_picture.name.replace('\\', '/') == normalized_target:
-                        is_owner = True
+            is_owner = Resident.objects.filter(
+                (Q(user=request.user) & (Q(id_picture=normalized_target) | Q(pending_id_picture=normalized_target)))
+                | (Q(pending_user=request.user) & Q(pending_id_picture=normalized_target))
+                | (Q(submitted_by=request.user, user__isnull=True, approval_type='NEW') & Q(id_picture=normalized_target))
+            ).exists()
 
             if not (is_owner or request.user.is_superuser or request.user.is_staff or role in ['ADMIN', 'STAFF', 'CAPTAIN', 'SECRETARY']):
                 return Response(

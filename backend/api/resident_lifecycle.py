@@ -1,19 +1,21 @@
 import datetime
 import os
+from django.core.files.storage import default_storage
 from django.db import transaction
 from django.db.models import Prefetch
 from django.utils import timezone
 from rest_framework import serializers
+from rest_framework.exceptions import NotFound, PermissionDenied
 
 from .models import Alley, Household, Resident
-from .serializers import ResidentProfileSerializer, build_household_details
+from .serializers import HouseholdMemberSubmissionSerializer, ResidentProfileSerializer, build_household_details
 from .validators import (
     find_duplicate_resident,
     format_household_id,
     format_resident_id,
     natural_sort_key,
     normalize_whitespace,
-    validate_ph_mobile_number,
+    validate_contact_number,
     validate_single_household_head,
 )
 
@@ -214,6 +216,18 @@ def build_user_profile_payload(user):
             data['request_validated_by_username'] = data.get('validated_by_username')
         data['available_households'] = households
         data['available_alleys'] = alleys
+        if linked_res.is_approved:
+            head_submissions = Resident.objects.filter(
+                submitted_by=user,
+                user__isnull=True,
+                is_approved=False,
+                approval_type='NEW',
+            ).select_related('validated_by').order_by('-updated_at', '-id')
+            if linked_res.relationship_to_head == 'Head' or head_submissions.exists():
+                data['household_member_submissions'] = HouseholdMemberSubmissionSerializer(
+                    head_submissions,
+                    many=True,
+                ).data
         return data
 
     if pending_claim:
@@ -296,10 +310,142 @@ def build_user_profile_payload(user):
     }
 
 
-def _collect_submission_fields(data, user, birth_date_obj):
-    household = _extract_household(data.get('household'))
-    relationship_to_head = normalize_whitespace(data.get('relationship_to_head') or 'Other') or 'Other'
+HOUSEHOLD_MEMBER_RELATIONSHIP_MAP = {
+    'spouse': 'Spouse',
+    'child': 'Child',
+    'parent': 'Parent',
+    'sibling': 'Sibling',
+    'other': 'Other',
+}
+
+
+def _schedule_file_delete(file_field_name):
+    if file_field_name:
+        transaction.on_commit(lambda name=file_field_name: default_storage.delete(name))
+
+
+def _resolve_household_alley(head_res):
+    hh_purok = normalize_whitespace(getattr(head_res.household, 'purok', ''))
+    if hh_purok.lower() == 'unassigned':
+        hh_purok = ''
+    head_purok = normalize_whitespace(head_res.purok)
+    if head_purok.lower() == 'unassigned':
+        head_purok = ''
+    return hh_purok or head_purok or 'Unassigned'
+
+
+def _require_verified_household_head(user):
+    head_res = Resident.objects.select_related('household').filter(user=user).first()
+    if not head_res or not head_res.is_approved or head_res.relationship_to_head != 'Head':
+        raise PermissionDenied('Only verified Heads of Household can manage household member submissions.')
+    if head_res.household_id is None:
+        raise serializers.ValidationError({
+            'error': 'Your verified Head of Household profile must be linked to a mapped Household before adding household members.'
+        })
+    return head_res
+
+
+def _validate_household_member_input(data):
+    first_name = normalize_whitespace(data.get('first_name'))
+    last_name = normalize_whitespace(data.get('last_name'))
+    birth_date_obj = parse_birth_date(data.get('birth_date'))
+    if not first_name or not last_name or not birth_date_obj:
+        raise serializers.ValidationError({
+            'error': 'First Name, Last Name, and Birth Date are required.'
+        })
+    if birth_date_obj > datetime.date.today():
+        raise serializers.ValidationError({'birth_date': 'Birth date cannot be in the future.'})
+
+    sex_val = normalize_whitespace(data.get('sex') or 'Male').capitalize()
+    if sex_val not in ('Male', 'Female'):
+        raise serializers.ValidationError({'sex': 'Sex must be Male or Female.'})
+
+    raw_rel = normalize_whitespace(data.get('relationship_to_head'))
+    if not raw_rel:
+        raise serializers.ValidationError({
+            'relationship_to_head': 'Relationship to Head of Household is required.'
+        })
+    if raw_rel.lower() == 'head':
+        raise serializers.ValidationError({
+            'relationship_to_head': 'Added household members cannot be assigned as Head of Household.'
+        })
+    canonical_rel = HOUSEHOLD_MEMBER_RELATIONSHIP_MAP.get(raw_rel.lower())
+    if not canonical_rel:
+        raise serializers.ValidationError({
+            'relationship_to_head': 'Relationship must be one of: Spouse, Child, Parent, Sibling, or Other.'
+        })
+
+    return first_name, last_name, birth_date_obj, sex_val, canonical_rel
+
+
+def _raise_household_member_duplicate_error(match, user, head_res):
+    res_code = format_resident_id(match.id)
+    full_name = f"{match.first_name} {match.last_name}".strip()
+
+    if match.is_approved:
+        if match.household_id == head_res.household_id:
+            raise serializers.ValidationError({
+                'error': f"{full_name} ({res_code}) is already registered in your household."
+            })
+        raise serializers.ValidationError({
+            'error': (
+                f"Duplicate record detected: {full_name} ({res_code}) already exists in the barangay census. "
+                f"Please coordinate with Barangay Staff if they belong to your household."
+            )
+        })
+
+    if match.request_status == 'REJECTED':
+        if match.submitted_by_id == user.id and match.approval_type == 'NEW' and match.user_id is None:
+            raise serializers.ValidationError({
+                'error': (
+                    f"{full_name} ({res_code}) already has a returned submission under your account. "
+                    f"Use Edit & Resubmit or Withdraw on that draft instead of creating a duplicate."
+                )
+            })
+        raise serializers.ValidationError({
+            'error': (
+                f"Duplicate record detected: {full_name} ({res_code}) has an unapproved submission on record. "
+                f"Please coordinate with Barangay Staff."
+            )
+        })
+
+    if match.household_id == head_res.household_id:
+        raise serializers.ValidationError({
+            'error': f"{full_name} ({res_code}) already has a pending verification submission under your household."
+        })
+    raise serializers.ValidationError({
+        'error': (
+            f"Duplicate record detected: {full_name} ({res_code}) already has a pending submission awaiting verification. "
+            f"Please coordinate with Barangay Staff."
+        )
+    })
+
+
+def _collect_submission_fields(
+    data,
+    birth_date_obj,
+    *,
+    fallback_email='',
+    require_phone=True,
+    forced_household=None,
+    forced_purok=None,
+    forced_sex=None,
+    forced_relationship=None,
+):
+    household = forced_household if forced_household is not None else _extract_household(data.get('household'))
+    relationship_to_head = (
+        forced_relationship
+        if forced_relationship is not None
+        else (normalize_whitespace(data.get('relationship_to_head') or 'Other') or 'Other')
+    )
+    sex_val = (
+        forced_sex
+        if forced_sex is not None
+        else (normalize_whitespace(data.get('sex') or 'Male').capitalize() or 'Male')
+    )
+    purok_val = forced_purok if forced_purok is not None else normalize_whitespace(data.get('purok'))
     is_senior = compute_is_senior(birth_date_obj, parse_bool(data.get('is_senior_citizen')))
+    emp_status = normalize_whitespace(data.get('employment_status') or 'Not in Labor Force') or 'Not in Labor Force'
 
     return {
         'inhabitant_type': normalize_whitespace(data.get('inhabitant_type') or 'NON-MIGRANT') or 'NON-MIGRANT',
@@ -311,13 +457,13 @@ def _collect_submission_fields(data, user, birth_date_obj):
         'birth_place': normalize_whitespace(data.get('birth_place')),
         'civil_status': normalize_whitespace(data.get('civil_status') or 'Single') or 'Single',
         'citizenship': normalize_whitespace(data.get('citizenship') or 'Filipino') or 'Filipino',
-        'sex': normalize_whitespace(data.get('sex') or 'Male').capitalize() or 'Male',
+        'sex': sex_val,
         'is_registered_voter': parse_bool(data.get('is_registered_voter')),
-        'contact_number': validate_ph_mobile_number(data.get('contact_number'), required=True, field_name='contact_number'),
-        'email_address': normalize_whitespace(data.get('email_address') or user.email),
-        'purok': normalize_whitespace(data.get('purok')),
-        'occupation': normalize_whitespace(data.get('occupation')),
-        'employment_status': normalize_whitespace(data.get('employment_status') or 'Not in Labor Force') or 'Not in Labor Force',
+        'contact_number': validate_contact_number(data.get('contact_number'), required=require_phone, field_name='contact_number'),
+        'email_address': normalize_whitespace(data.get('email_address') or fallback_email),
+        'purok': purok_val,
+        'employment_status': emp_status,
+        'occupation': '' if emp_status == 'Unemployed' else normalize_whitespace(data.get('occupation')),
         'highest_education': normalize_whitespace(data.get('highest_education')),
         'mothers_first_name': normalize_whitespace(data.get('mothers_first_name')),
         'mothers_middle_name': normalize_whitespace(data.get('mothers_middle_name')),
@@ -391,7 +537,12 @@ def submit_resident_profile(user, data, uploaded_file):
     if uploaded_file:
         validate_uploaded_id_image(uploaded_file)
 
-    fields = _collect_submission_fields(data, user, birth_date_obj)
+    fields = _collect_submission_fields(
+        data,
+        birth_date_obj,
+        fallback_email=user.email,
+        require_phone=True,
+    )
     household_id = fields['household']
     exclude_pk = existing_linked.pk if existing_linked else None
 
@@ -418,6 +569,21 @@ def submit_resident_profile(user, data, uploaded_file):
                     f'Duplicate account blocked: {match.first_name} {match.last_name} '
                     f'({format_resident_id(match.id)}) is already linked to an active resident account. '
                     f'Please log in using that account or coordinate with the Barangay Hall.'
+                )
+            })
+        if not match.is_approved and match.user_id is None:
+            res_code = format_resident_id(match.id)
+            if match.approval_type == 'NEW':
+                raise serializers.ValidationError({
+                    'error': (
+                        f'This resident submission ({res_code}) is currently awaiting household head revision '
+                        f'or verification. Wait until it is approved before claiming your account.'
+                    )
+                })
+            raise serializers.ValidationError({
+                'error': (
+                    f'This resident record ({res_code}) is currently pending Barangay verification. '
+                    f'Wait until it is approved before claiming your account.'
                 )
             })
         if match.pending_user_id and match.pending_user_id != user.id:
@@ -518,7 +684,7 @@ def patch_verified_resident_profile(user, data, uploaded_file=None):
     if not request_update:
         updated = False
         if 'contact_number' in data and data.get('contact_number') is not None:
-            resident.contact_number = validate_ph_mobile_number(
+            resident.contact_number = validate_contact_number(
                 data.get('contact_number'),
                 required=True,
                 field_name='contact_number',
@@ -552,9 +718,13 @@ def patch_verified_resident_profile(user, data, uploaded_file=None):
         if field in BOOLEAN_FIELDS:
             updates[field] = parse_bool(raw_val)
         elif field == 'contact_number':
-            updates[field] = validate_ph_mobile_number(raw_val, required=True, field_name='contact_number')
+            updates[field] = validate_contact_number(raw_val, required=True, field_name='contact_number')
         else:
             updates[field] = normalize_whitespace(raw_val)
+
+    effective_emp = updates.get('employment_status', resident.employment_status)
+    if effective_emp == 'Unemployed':
+        updates['occupation'] = ''
 
     if 'household' in data:
         updates['household'] = proposed_household.id if proposed_household else None
@@ -610,6 +780,179 @@ def reset_or_cancel_profile_request(user):
     raise serializers.ValidationError({'error': 'No cancellable submission or claim found.'})
 
 
+@transaction.atomic
+def create_household_member_submission(user, data, uploaded_file=None):
+    """
+    Allows a verified Head of Household linked to a mapped Household to submit a
+    family/household member record (user=None, submitted_by=user) into the Admin
+    Validation -> Captain Approval workflow.
+    """
+    head_res = _require_verified_household_head(user)
+    first_name, last_name, birth_date_obj, sex_val, canonical_rel = _validate_household_member_input(data)
+    if uploaded_file:
+        validate_uploaded_id_image(uploaded_file)
+
+    forced_purok = _resolve_household_alley(head_res)
+    fields = _collect_submission_fields(
+        data,
+        birth_date_obj,
+        fallback_email='',
+        require_phone=False,
+        forced_household=head_res.household,
+        forced_purok=forced_purok,
+        forced_sex=sex_val,
+        forced_relationship=canonical_rel,
+    )
+
+    match = find_duplicate_resident(
+        first_name=fields['first_name'],
+        middle_name=fields['middle_name'],
+        last_name=fields['last_name'],
+        suffix=fields['suffix'],
+        birth_date=birth_date_obj,
+    )
+    if match:
+        _raise_household_member_duplicate_error(match, user, head_res)
+
+    create_kwargs = dict(fields)
+    create_kwargs['birth_date'] = birth_date_obj
+    create_kwargs['household_id'] = create_kwargs.pop('household')
+
+    member = Resident(
+        user=None,
+        submitted_by=user,
+        is_approved=False,
+        is_validated=False,
+        request_status='PENDING_VALIDATION',
+        approval_type='NEW',
+        **create_kwargs,
+    )
+    if uploaded_file:
+        member.id_picture = uploaded_file
+    member._change_reason = f"Household member submitted by Head {user.username}"
+    member.save()
+    return build_user_profile_payload(user)
+
+
+@transaction.atomic
+def resubmit_household_member_submission(user, member_id, data, uploaded_file=None):
+    """
+    Allows a verified linked Head of Household to edit and resubmit their own
+    REJECTED household-member submission (including name/birthdate/sex corrections).
+    """
+    head_res = _require_verified_household_head(user)
+    member = (
+        Resident.objects.select_for_update()
+        .filter(
+            pk=member_id,
+            submitted_by=user,
+            user__isnull=True,
+            is_approved=False,
+            approval_type='NEW',
+        )
+        .first()
+    )
+    if not member:
+        raise NotFound('Household member submission not found.')
+    if member.request_status != 'REJECTED':
+        raise serializers.ValidationError({
+            'error': 'Only returned (REJECTED) household member submissions can be edited and resubmitted.'
+        })
+
+    first_name, last_name, birth_date_obj, sex_val, canonical_rel = _validate_household_member_input(data)
+    if uploaded_file:
+        validate_uploaded_id_image(uploaded_file)
+
+    forced_purok = _resolve_household_alley(head_res)
+    fields = _collect_submission_fields(
+        data,
+        birth_date_obj,
+        fallback_email='',
+        require_phone=False,
+        forced_household=head_res.household,
+        forced_purok=forced_purok,
+        forced_sex=sex_val,
+        forced_relationship=canonical_rel,
+    )
+
+    match = find_duplicate_resident(
+        first_name=fields['first_name'],
+        middle_name=fields['middle_name'],
+        last_name=fields['last_name'],
+        suffix=fields['suffix'],
+        birth_date=birth_date_obj,
+        exclude_pk=member.pk,
+    )
+    if match:
+        _raise_household_member_duplicate_error(match, user, head_res)
+
+    update_kwargs = dict(fields)
+    update_kwargs['birth_date'] = birth_date_obj
+    update_kwargs['household_id'] = update_kwargs.pop('household')
+    for k, v in update_kwargs.items():
+        setattr(member, k, v)
+
+    old_file_to_delete = ''
+    existing_img_name = member.id_picture.name if member.id_picture else ''
+    if uploaded_file:
+        member.id_picture = uploaded_file
+        old_file_to_delete = existing_img_name
+    elif parse_bool(data.get('clear_id_picture')):
+        member.id_picture = None
+        old_file_to_delete = existing_img_name
+
+    member.is_approved = False
+    member.is_validated = False
+    member.validated_by = None
+    member.validated_at = None
+    member.approved_by = None
+    member.approved_at = None
+    member.request_status = 'PENDING_VALIDATION'
+    member.approval_type = 'NEW'
+    member.rejection_reason = None
+    member._change_reason = f"Household member resubmitted by Head {user.username}"
+    member.save()
+
+    if old_file_to_delete and old_file_to_delete != (member.id_picture.name if member.id_picture else ''):
+        _schedule_file_delete(old_file_to_delete)
+
+    return build_user_profile_payload(user)
+
+
+@transaction.atomic
+def cancel_household_member_submission(user, member_id):
+    """
+    Allows an approved submitter (even if temporarily unlinked or demoted) to withdraw
+    their unapproved household-member submission while in PENDING_VALIDATION or REJECTED state.
+    """
+    if not Resident.objects.filter(user=user, is_approved=True).exists():
+        raise PermissionDenied('Only verified residents can withdraw submitted drafts.')
+
+    member = (
+        Resident.objects.select_for_update()
+        .filter(
+            pk=member_id,
+            submitted_by=user,
+            user__isnull=True,
+            is_approved=False,
+            approval_type='NEW',
+        )
+        .first()
+    )
+    if not member:
+        raise NotFound('Household member submission not found.')
+    if member.request_status not in ('PENDING_VALIDATION', 'REJECTED'):
+        raise serializers.ValidationError({
+            'error': 'Cannot withdraw a submission that has already been validated by Admin.'
+        })
+
+    old_img_name = member.id_picture.name if member.id_picture else ''
+    member._change_reason = f"Household member submission withdrawn by {user.username}"
+    member.delete()
+    _schedule_file_delete(old_img_name)
+    return build_user_profile_payload(user)
+
+
 def apply_pending_updates_to_resident(resident):
     """Applies staged pending_updates and pending_id_picture onto the Resident model."""
     updates = resident.pending_updates or {}
@@ -635,6 +978,9 @@ def apply_pending_updates_to_resident(resident):
         if not (is_claim and updates['household'] is None):
             resident.household = proposed_hh
 
+    if resident.employment_status == 'Unemployed':
+        resident.occupation = ''
+
     resident.is_senior_citizen = compute_is_senior(resident.birth_date, resident.is_senior_citizen)
 
     if resident.pending_id_picture:
@@ -642,12 +988,44 @@ def apply_pending_updates_to_resident(resident):
         resident.pending_id_picture = None
 
 
+def _sync_and_verify_head_draft(resident):
+    """
+    For unapproved Head-submitted NEW family-member drafts (user_id is None, submitted_by set),
+    ensures the submitting user is still a verified linked Head of Household and syncs
+    household + alley cleanly before validation/approval.
+    """
+    if (
+        not resident.is_approved
+        and resident.approval_type == 'NEW'
+        and resident.user_id is None
+        and resident.submitted_by_id is not None
+    ):
+        head_res = Resident.objects.select_related('household').filter(user_id=resident.submitted_by_id).first()
+        if (
+            not head_res
+            or not head_res.is_approved
+            or head_res.relationship_to_head != 'Head'
+            or not head_res.household_id
+        ):
+            raise serializers.ValidationError({
+                'error': (
+                    f"{format_resident_id(resident.id)} cannot be validated or approved because the submitting "
+                    f"resident is no longer a verified Head of Household linked to a mapped Household."
+                )
+            })
+        resident.household = head_res.household
+        resident.purok = _resolve_household_alley(head_res)
+
+
+@transaction.atomic
 def validate_queue_resident(resident, admin_user):
     """Step 1: Admin validates a record and moves it to the Captain's Approval Queue."""
+    resident = Resident.objects.select_for_update().get(pk=resident.pk)
     if resident.request_status != 'PENDING_VALIDATION':
         raise serializers.ValidationError({
             'error': f'{format_resident_id(resident.id)} is not awaiting validation.'
         })
+    _sync_and_verify_head_draft(resident)
     resident.is_validated = True
     resident.validated_by = admin_user
     resident.validated_at = timezone.now()
@@ -657,8 +1035,10 @@ def validate_queue_resident(resident, admin_user):
     resident.save()
 
 
+@transaction.atomic
 def approve_queue_resident(resident, captain_user):
     """Step 2: Captain approves an Admin-validated record or account claim/update."""
+    resident = Resident.objects.select_for_update().get(pk=resident.pk)
     if resident.request_status != 'PENDING_APPROVAL' or not resident.is_validated:
         raise serializers.ValidationError({
             'error': f'{format_resident_id(resident.id)} must be validated by an Admin before Captain approval.'
@@ -681,6 +1061,7 @@ def approve_queue_resident(resident, captain_user):
     elif req_type == 'UPDATE':
         apply_pending_updates_to_resident(resident)
     else:
+        _sync_and_verify_head_draft(resident)
         validate_single_household_head(resident.household, resident.relationship_to_head, exclude_pk=resident.pk)
 
     resident.pending_updates = {}
@@ -697,14 +1078,14 @@ def approve_queue_resident(resident, captain_user):
 def deny_queue_resident(resident, reason, actor_user, stage_label):
     """
     Denies/returns a record in either the Validation Queue or Approval Queue.
-    - Resident-account workflows (NEW with user, CLAIM, UPDATE) preserve REJECTED status + reason
-      so the resident can inspect feedback on /profile and resubmit or cancel.
+    - Resident-account workflows (NEW with user or Head submitted_by, CLAIM, UPDATE) preserve REJECTED status + reason
+      so the resident or Household Head can inspect feedback on /profile and resubmit or cancel.
     - Unlinked Excel IMPORT rows (no user account) are removed cleanly from the queue.
     """
     clean_reason = normalize_whitespace(reason) or f"Returned during {stage_label} by {actor_user.username}."
     req_type = resident.approval_type
 
-    if req_type in ('CLAIM', 'UPDATE') or (req_type == 'NEW' and resident.user_id is not None):
+    if req_type in ('CLAIM', 'UPDATE') or (req_type == 'NEW' and (resident.user_id is not None or resident.submitted_by_id is not None)):
         if req_type == 'NEW' and not resident.is_approved:
             resident.is_validated = False
         resident.request_status = 'REJECTED'

@@ -4,7 +4,7 @@ import os
 import re
 import shutil
 import tempfile
-from datetime import date
+from datetime import date, timedelta
 from unittest.mock import patch
 
 import openpyxl
@@ -74,7 +74,7 @@ class ResidentLifecycleAndDeduplicationTests(APITestCase):
             'civil_status': 'Single',
             'citizenship': 'Filipino',
             'purok': 'Alley 1',
-            'contact_number': '09171234567',
+            'contact_number': '+639171234567',
             'occupation': 'Technician',
             'employment_status': 'Employed',
             'relationship_to_head': 'Head',
@@ -179,7 +179,7 @@ class ResidentLifecycleAndDeduplicationTests(APITestCase):
                 purok='Alley 2',
                 household='',
                 relationship_to_head='Head',
-                contact_number='09180000001',
+                contact_number='+639180000001',
             ),
             format='multipart',
         )
@@ -219,7 +219,7 @@ class ResidentLifecycleAndDeduplicationTests(APITestCase):
         self.assertIsNone(existing.pending_user)
         self.assertEqual(existing.validated_by_id, self.admin_user.id)
         self.assertEqual(existing.approved_by_id, self.captain_user.id)
-        self.assertEqual(existing.contact_number, '09180000001')
+        self.assertEqual(existing.contact_number, '+639180000001')
         self.assertEqual(Resident.objects.filter(is_approved=True).count(), 1)
 
     def test_denial_preserves_reason_own_media_and_resubmission(self):
@@ -537,10 +537,20 @@ class ResidentLifecycleAndDeduplicationTests(APITestCase):
             self.assertEqual(fail_resp.status_code, status.HTTP_503_SERVICE_UNAVAILABLE)
             self.assertFalse(User.objects.filter(username='smtp_fail_user').exists())
 
-    def test_ph_mobile_number_strict_validation_and_legacy_tolerance(self):
-        # 1. Profile registration rejects short / non-09 / non-numeric mobile numbers
+    def test_international_e164_phone_validation_and_legacy_tolerance(self):
+        # 1. Profile registration rejects missing country code, +63 with leading 0, malformed, or blank phone
         self.client.force_authenticate(user=self.resident_user)
-        for bad_phone in ('09171234', '9206896304', '08171234567', '0917123456a', ''):
+        for bad_phone in (
+            '09171234567',
+            '9206896304',
+            '+6309171234567',
+            '+639171234',
+            '+638171234567',
+            '+63917123456a',
+            '+0123456789',
+            '+123',
+            '',
+        ):
             bad_resp = self.client.post(
                 '/api/user/profile/',
                 self._base_profile_payload(contact_number=bad_phone),
@@ -548,24 +558,29 @@ class ResidentLifecycleAndDeduplicationTests(APITestCase):
             )
             self.assertEqual(bad_resp.status_code, status.HTTP_400_BAD_REQUEST, msg=f"Expected 400 for {bad_phone!r}")
 
-        # 2. Direct contact PATCH on verified resident enforces 11-digit 09XXXXXXXXX
+        # 2. Direct contact PATCH on verified resident enforces country code and accepts PH & international E.164
         verified = Resident.objects.create(
             user=self.resident_user,
             first_name='Pedro',
             last_name='Penduko',
             birth_date=date(1992, 3, 10),
             purok='Alley 1',
-            contact_number='09171234567',
+            contact_number='+639171234567',
             is_approved=True,
             is_validated=True,
             request_status='NONE',
         )
-        short_patch = self.client.patch('/api/user/profile/', {'contact_number': '0917123'}, format='json')
-        self.assertEqual(short_patch.status_code, status.HTTP_400_BAD_REQUEST)
-        good_patch = self.client.patch('/api/user/profile/', {'contact_number': '09181234567'}, format='json')
-        self.assertEqual(good_patch.status_code, status.HTTP_200_OK)
+        no_cc_patch = self.client.patch('/api/user/profile/', {'contact_number': '09181234567'}, format='json')
+        self.assertEqual(no_cc_patch.status_code, status.HTTP_400_BAD_REQUEST)
+        good_ph_patch = self.client.patch('/api/user/profile/', {'contact_number': '+639181234567'}, format='json')
+        self.assertEqual(good_ph_patch.status_code, status.HTTP_200_OK)
         verified.refresh_from_db()
-        self.assertEqual(verified.contact_number, '09181234567')
+        self.assertEqual(verified.contact_number, '+639181234567')
+
+        good_intl_patch = self.client.patch('/api/user/profile/', {'contact_number': '+14155552671'}, format='json')
+        self.assertEqual(good_intl_patch.status_code, status.HTTP_200_OK)
+        verified.refresh_from_db()
+        self.assertEqual(verified.contact_number, '+14155552671')
 
         # 3. Staff ResidentSerializer rejects edited bad phones, tolerates untouched legacy strings
         legacy_res = Resident.objects.create(
@@ -585,25 +600,25 @@ class ResidentLifecycleAndDeduplicationTests(APITestCase):
             format='json',
         )
         self.assertEqual(ok_legacy.status_code, status.HTTP_200_OK)
-        # Changing contact_number to another invalid phone fails with 400
+        # Changing contact_number to another invalid phone without country code fails with 400
         bad_staff_edit = self.client.patch(
             f'/api/residents/{legacy_res.id}/',
-            {'contact_number': '091712'},
+            {'contact_number': '09179998888'},
             format='json',
         )
         self.assertEqual(bad_staff_edit.status_code, status.HTTP_400_BAD_REQUEST)
         good_staff_edit = self.client.patch(
             f'/api/residents/{legacy_res.id}/',
-            {'contact_number': '09179998888'},
+            {'contact_number': '+639179998888'},
             format='json',
         )
         self.assertEqual(good_staff_edit.status_code, status.HTTP_200_OK)
 
-        # 4. Barangay Officials: empty allowed (optional), invalid rejected, 11-digit 09 accepted
+        # 4. Barangay Officials: empty allowed (optional), missing + rejected, E.164 accepted, untouched legacy tolerated
         council_tab = OfficialTab.objects.create(name='Barangay Council', order=1)
         bad_off = self.client.post(
             '/api/barangay-officials/',
-            {'tab': council_tab.id, 'name': 'Kagawad Test', 'position': 'Kagawad', 'contact_number': '0917123'},
+            {'tab': council_tab.id, 'name': 'Kagawad Test', 'position': 'Kagawad', 'contact_number': '09171234567'},
             format='multipart',
         )
         self.assertEqual(bad_off.status_code, status.HTTP_400_BAD_REQUEST)
@@ -613,6 +628,85 @@ class ResidentLifecycleAndDeduplicationTests(APITestCase):
             format='multipart',
         )
         self.assertEqual(blank_off.status_code, status.HTTP_201_CREATED)
+
+        legacy_off = BarangayOfficial.objects.create(
+            tab=council_tab,
+            name='Hon. Legacy Official',
+            position='Kagawad',
+            contact_number='09171234567',
+            order=2,
+        )
+        ok_off_patch = self.client.patch(
+            f'/api/barangay-officials/{legacy_off.id}/',
+            {'position': 'Barangay Kagawad', 'contact_number': '09171234567'},
+            format='multipart',
+        )
+        self.assertEqual(ok_off_patch.status_code, status.HTTP_200_OK)
+        intl_off_patch = self.client.patch(
+            f'/api/barangay-officials/{legacy_off.id}/',
+            {'contact_number': '+6581234567'},
+            format='multipart',
+        )
+        self.assertEqual(intl_off_patch.status_code, status.HTTP_200_OK)
+
+    def test_unemployed_employment_status_clears_occupation_across_lifecycles(self):
+        # 1. Registration with Unemployed clears any supplied occupation
+        self.client.force_authenticate(user=self.resident_user)
+        reg_resp = self.client.post(
+            '/api/user/profile/',
+            self._base_profile_payload(
+                employment_status='Unemployed',
+                occupation='Technician',
+            ),
+            format='multipart',
+        )
+        self.assertEqual(reg_resp.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(reg_resp.data['occupation'], '')
+
+        res_id = reg_resp.data['id']
+        # 2. Staff partial PATCH changing Employed + Nurse -> Unemployed (without occupation key) clears occupation
+        self.client.force_authenticate(user=self.admin_user)
+        self.assertEqual(
+            self.client.patch(
+                f'/api/residents/{res_id}/',
+                {'employment_status': 'Employed', 'occupation': 'Nurse'},
+                format='json',
+            ).status_code,
+            status.HTTP_200_OK,
+        )
+        clear_resp = self.client.patch(
+            f'/api/residents/{res_id}/',
+            {'employment_status': 'Unemployed'},
+            format='json',
+        )
+        self.assertEqual(clear_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(clear_resp.data['occupation'], '')
+
+        # 3. Verified resident submits partial update request changing back from Employed/Nurse -> Unemployed
+        res_obj = Resident.objects.get(id=res_id)
+        res_obj.employment_status = 'Employed'
+        res_obj.occupation = 'Nurse'
+        res_obj.is_approved = True
+        res_obj.is_validated = True
+        res_obj.request_status = 'NONE'
+        res_obj.save()
+
+        self.client.force_authenticate(user=self.resident_user)
+        upd_resp = self.client.patch(
+            '/api/user/profile/',
+            {'request_update': 'true', 'employment_status': 'Unemployed'},
+            format='multipart',
+        )
+        self.assertEqual(upd_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(upd_resp.data['pending_updates'].get('occupation'), '')
+
+        self.client.force_authenticate(user=self.admin_user)
+        self.assertEqual(self.client.patch('/api/residents/bulk-validate/', {'ids': [res_id]}, format='json').status_code, 200)
+        self.client.force_authenticate(user=self.captain_user)
+        self.assertEqual(self.client.patch('/api/residents/bulk-approve/', {'ids': [res_id]}, format='json').status_code, 200)
+        res_obj.refresh_from_db()
+        self.assertEqual(res_obj.employment_status, 'Unemployed')
+        self.assertEqual(res_obj.occupation, '')
 
     def test_barangay_official_committee_tabs_auto_sync_and_clear(self):
         self.client.force_authenticate(user=self.admin_user)
@@ -627,7 +721,7 @@ class ResidentLifecycleAndDeduplicationTests(APITestCase):
                 'tab': str(council_tab.id),
                 'name': 'Hon. Allan Pedraza',
                 'position': 'Kagawad',
-                'contact_number': '09171112233',
+                'contact_number': '+639171112233',
                 'order': '2',
                 'committee_tabs_submitted': '1',
                 'committee_tabs': [str(peace_tab.id), str(bcpc_tab.id)],
@@ -662,7 +756,7 @@ class ResidentLifecycleAndDeduplicationTests(APITestCase):
                 'tab': str(council_tab.id),
                 'name': 'Hon. Allan Pedraza',
                 'position': 'Kagawad',
-                'contact_number': '09171112233',
+                'contact_number': '+639171112233',
                 'order': '2',
                 'committee_tabs_submitted': '1',
             },
@@ -690,7 +784,7 @@ class ResidentLifecycleAndDeduplicationTests(APITestCase):
                 'tab': str(council_tab.id),
                 'name': 'Hon. Cristopher Torres',
                 'position': 'Sangguniang Barangay Member',
-                'contact_number': '09172223344',
+                'contact_number': '+639172223344',
                 'order': '2',
                 'committee_tabs_submitted': '1',
                 'committee_assignments': json.dumps(assignments),
@@ -714,7 +808,7 @@ class ResidentLifecycleAndDeduplicationTests(APITestCase):
                 'tab': str(council_tab.id),
                 'name': 'Hon. Cristopher Torres',
                 'position': 'Sangguniang Barangay Member',
-                'contact_number': '09172223344',
+                'contact_number': '+639172223344',
                 'order': '2',
                 'committee_assignments': json.dumps([{'tab': peace_tab.id, 'order': -1, 'position': ''}]),
             },
@@ -729,7 +823,7 @@ class ResidentLifecycleAndDeduplicationTests(APITestCase):
                 'tab': str(council_tab.id),
                 'name': 'Hon. Cristopher Torres',
                 'position': 'Sangguniang Barangay Member',
-                'contact_number': '09172223344',
+                'contact_number': '+639172223344',
                 'order': '2',
                 'committee_assignments': json.dumps([{'tab': peace_tab.id, 'order': 0, 'position': 'Chair'}]),
             },
@@ -925,4 +1019,429 @@ class ResidentLifecycleAndDeduplicationTests(APITestCase):
         self.assertEqual(hh_by_id[hh_id]['purok'], 'Alley 5')
         self.assertEqual(hh_by_id[hh_id]['primary_alley'], 'Alley 5')
         self.assertIn('Alley 5', hh_by_id[hh_id]['alleys'])
+
+    def test_head_of_household_member_submission_permissions_validation_and_media(self):
+        # Set up households: household (purok='Unassigned') -> resolves to Head's valid purok 'Alley 2'
+        hh_unassigned = Household.objects.create(
+            address='Lot 9 Phase 1',
+            purok='Unassigned',
+            location=Point(120.881, 14.381),
+        )
+        head_res = Resident.objects.create(
+            user=self.resident_user,
+            first_name='Juan',
+            last_name='Head',
+            birth_date=date(1985, 4, 10),
+            purok='Alley 2',
+            household=hh_unassigned,
+            relationship_to_head='Head',
+            is_approved=True,
+            is_validated=True,
+            request_status='NONE',
+        )
+        spouse_res = Resident.objects.create(
+            user=self.other_resident_user,
+            first_name='Maria',
+            last_name='Spouse',
+            birth_date=date(1987, 6, 15),
+            purok='Alley 2',
+            household=hh_unassigned,
+            relationship_to_head='Spouse',
+            is_approved=True,
+            is_validated=True,
+            request_status='NONE',
+        )
+
+        unapproved_user = User.objects.create_user(username='unapproved_u', email='unapp@test.local', password='Password123!')
+        UserProfile.objects.create(user=unapproved_user, role='RESIDENT')
+
+        # 1. Non-Head approved resident and unapproved user get 403; unlinked Head gets 400
+        for forbidden_user in (self.other_resident_user, unapproved_user):
+            self.client.force_authenticate(user=forbidden_user)
+            resp = self.client.post(
+                '/api/user/profile/household-members/',
+                {'first_name': 'Baby', 'last_name': 'Test', 'birth_date': '2022-01-01', 'relationship_to_head': 'Child'},
+                format='multipart',
+            )
+            self.assertEqual(resp.status_code, status.HTTP_403_FORBIDDEN)
+
+        unlinked_head_user = User.objects.create_user(username='unlinked_head', email='uh@test.local', password='Password123!')
+        UserProfile.objects.create(user=unlinked_head_user, role='RESIDENT')
+        Resident.objects.create(
+            user=unlinked_head_user,
+            first_name='Lito',
+            last_name='Solo',
+            birth_date=date(1980, 1, 1),
+            purok='Alley 1',
+            household=None,
+            relationship_to_head='Head',
+            is_approved=True,
+            is_validated=True,
+        )
+        self.client.force_authenticate(user=unlinked_head_user)
+        unlinked_resp = self.client.post(
+            '/api/user/profile/household-members/',
+            {'first_name': 'Baby', 'last_name': 'Solo', 'birth_date': '2022-01-01', 'relationship_to_head': 'Child'},
+            format='multipart',
+        )
+        self.assertEqual(unlinked_resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # 2. Input validation as verified linked Head
+        self.client.force_authenticate(user=self.resident_user)
+        future_date = (date.today() + timedelta(days=5)).strftime('%Y-%m-%d')
+        for bad_payload in (
+            {'first_name': 'Child', 'last_name': 'Head', 'birth_date': '2018-02-02', 'relationship_to_head': 'head'},
+            {'first_name': 'Child', 'last_name': 'Head', 'birth_date': '2018-02-02', 'relationship_to_head': ''},
+            {'first_name': 'Child', 'last_name': 'Head', 'birth_date': '2018-02-02', 'relationship_to_head': 'Cousin'},
+            {'first_name': 'Child', 'last_name': 'Head', 'birth_date': future_date, 'relationship_to_head': 'Child'},
+            {'first_name': 'Child', 'last_name': 'Head', 'birth_date': '2018-02-02', 'sex': 'Unknown', 'relationship_to_head': 'Child'},
+            {'first_name': 'Child', 'last_name': 'Head', 'birth_date': '2018-02-02', 'relationship_to_head': 'Child', 'contact_number': '09171234567'},
+        ):
+            bad_resp = self.client.post('/api/user/profile/household-members/', bad_payload, format='multipart')
+            self.assertEqual(bad_resp.status_code, status.HTTP_400_BAD_REQUEST, msg=f"Expected 400 for {bad_payload!r}")
+
+        # 3. Valid dependent added without phone/ID, Unemployed clears occupation, inherits Head household + resolved Alley
+        ok_resp = self.client.post(
+            '/api/user/profile/household-members/',
+            {
+                'first_name': 'Ana',
+                'last_name': 'Head',
+                'birth_date': '2018-05-12',
+                'sex': 'female',
+                'relationship_to_head': 'child',
+                'employment_status': 'Unemployed',
+                'occupation': 'ShouldClear',
+                'contact_number': '',
+            },
+            format='multipart',
+        )
+        self.assertEqual(ok_resp.status_code, status.HTTP_201_CREATED)
+        subs = ok_resp.data['household_member_submissions']
+        self.assertEqual(len(subs), 1)
+        ana_id = subs[0]['id']
+        ana_obj = Resident.objects.get(id=ana_id)
+        self.assertIsNone(ana_obj.user)
+        self.assertEqual(ana_obj.submitted_by_id, self.resident_user.id)
+        self.assertEqual(ana_obj.household_id, hh_unassigned.id)
+        self.assertEqual(ana_obj.purok, 'Alley 2')
+        self.assertEqual(ana_obj.relationship_to_head, 'Child')
+        self.assertEqual(ana_obj.sex, 'Female')
+        self.assertEqual(ana_obj.occupation, '')
+        self.assertEqual(ana_obj.email_address, '')
+        self.assertEqual(ana_obj.request_status, 'PENDING_VALIDATION')
+        self.assertEqual(ana_obj.approval_type, 'NEW')
+
+        # Duplicate against approved member in household & pending member in household fail with RES-XXXXX
+        dup_app = self.client.post(
+            '/api/user/profile/household-members/',
+            {'first_name': 'Maria', 'last_name': 'Spouse', 'birth_date': '1987-06-15', 'relationship_to_head': 'Spouse'},
+            format='multipart',
+        )
+        self.assertEqual(dup_app.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn(format_resident_id(spouse_res.id), str(dup_app.data))
+
+        dup_pend = self.client.post(
+            '/api/user/profile/household-members/',
+            {'first_name': 'Ana', 'last_name': 'Head', 'birth_date': '2018-05-12', 'relationship_to_head': 'Child'},
+            format='multipart',
+        )
+        self.assertEqual(dup_pend.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn(format_resident_id(ana_id), str(dup_pend.data))
+
+        # 4. Media access across multiple Head submissions + CLAIM non-leakage
+        second_resp = self.client.post(
+            '/api/user/profile/household-members/',
+            {
+                'first_name': 'Bong',
+                'last_name': 'Head',
+                'birth_date': '2015-08-20',
+                'relationship_to_head': 'Child',
+                'id_picture': make_test_image('bong_id.png'),
+            },
+            format='multipart',
+        )
+        self.assertEqual(second_resp.status_code, status.HTTP_201_CREATED)
+        bong_sub = next(s for s in second_resp.data['household_member_submissions'] if s['first_name'] == 'Bong')
+        bong_media_path = bong_sub['id_picture']
+
+        media_ok = self.client.get(bong_media_path)
+        self.assertEqual(media_ok.status_code, status.HTTP_200_OK)
+        b''.join(media_ok.streaming_content)
+        if getattr(media_ok, 'file_to_stream', None):
+            media_ok.file_to_stream.close()
+
+        # Unrelated user gets 403; pending CLAIM user cannot read existing census resident's id_picture
+        self.client.force_authenticate(user=self.other_resident_user)
+        self.assertEqual(self.client.get(bong_media_path).status_code, status.HTTP_403_FORBIDDEN)
+
+        census_target = Resident.objects.create(
+            first_name='Census',
+            last_name='Target',
+            birth_date=date(1994, 9, 9),
+            purok='Alley 1',
+            id_picture=make_test_image('census_secret.png'),
+            is_approved=True,
+            is_validated=True,
+        )
+        claimer = User.objects.create_user(username='claimer_u', email='claim@test.local', password='Password123!')
+        UserProfile.objects.create(user=claimer, role='RESIDENT')
+        self.client.force_authenticate(user=claimer)
+        self.assertEqual(
+            self.client.post(
+                '/api/user/profile/',
+                self._base_profile_payload(first_name='Census', last_name='Target', birth_date='1994-09-09', purok='Alley 1'),
+                format='multipart',
+            ).status_code,
+            status.HTTP_201_CREATED,
+        )
+        secret_resp = self.client.get(census_target.id_picture.url)
+        self.assertEqual(secret_resp.status_code, status.HTTP_403_FORBIDDEN)
+        self.client.force_authenticate(user=self.admin_user)
+        admin_media = self.client.get(bong_media_path)
+        self.assertEqual(admin_media.status_code, status.HTTP_200_OK)
+        b''.join(admin_media.streaming_content)
+        if getattr(admin_media, 'file_to_stream', None):
+            admin_media.file_to_stream.close()
+
+    def test_head_member_denial_resubmit_withdraw_idor_import_claim_and_stale_sync(self):
+        hh_one = Household.objects.create(address='Block 1 Lot 1', purok='Alley 1', location=Point(120.882, 14.382))
+        hh_two = Household.objects.create(address='Block 2 Lot 2', purok='Alley 4', location=Point(120.883, 14.383))
+
+        # Make admin_user also a verified Head of hh_one to test Excel IMPORT isolation
+        admin_head = Resident.objects.create(
+            user=self.admin_user,
+            first_name='Admin',
+            last_name='Head',
+            birth_date=date(1979, 1, 1),
+            purok='Alley 1',
+            household=hh_one,
+            relationship_to_head='Head',
+            is_approved=True,
+            is_validated=True,
+        )
+        head_a = Resident.objects.create(
+            user=self.resident_user,
+            first_name='Carlos',
+            last_name='HeadA',
+            birth_date=date(1982, 2, 2),
+            purok='Alley 1',
+            household=hh_one,
+            relationship_to_head='Head',
+            is_approved=True,
+            is_validated=True,
+        )
+        head_b = Resident.objects.create(
+            user=self.other_resident_user,
+            first_name='Dante',
+            last_name='HeadB',
+            birth_date=date(1983, 3, 3),
+            purok='Alley 4',
+            household=hh_two,
+            relationship_to_head='Head',
+            is_approved=True,
+            is_validated=True,
+        )
+
+        # Create unapproved IMPORT draft submitted_by admin_user; must NOT leak into admin_user's household_member_submissions
+        import_row = Resident.objects.create(
+            first_name='Excel',
+            last_name='ImportRow',
+            birth_date=date(2000, 1, 1),
+            purok='Alley 1',
+            submitted_by=self.admin_user,
+            approval_type='IMPORT',
+            request_status='PENDING_VALIDATION',
+            id_picture=make_test_image('import_row.png'),
+            is_approved=False,
+        )
+        self.client.force_authenticate(user=self.admin_user)
+        admin_prof = self.client.get('/api/user/profile/')
+        self.assertEqual(admin_prof.data.get('household_member_submissions'), [])
+        self.assertEqual(
+            self.client.patch(
+                f'/api/user/profile/household-members/{import_row.id}/',
+                {'first_name': 'X', 'last_name': 'Y', 'birth_date': '2000-01-01', 'relationship_to_head': 'Child'},
+                format='multipart',
+            ).status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+        self.assertEqual(
+            self.client.delete(f'/api/user/profile/household-members/{import_row.id}/').status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+
+        # Third-party CLAIM targeting IMPORT vs NEW draft gets distinct messages
+        son_user = User.objects.create_user(username='son_future', email='son@test.local', password='Password123!')
+        UserProfile.objects.create(user=son_user, role='RESIDENT')
+        self.client.force_authenticate(user=son_user)
+        claim_import = self.client.post(
+            '/api/user/profile/',
+            self._base_profile_payload(first_name='Excel', middle_name='', last_name='ImportRow', birth_date='2000-01-01'),
+            format='multipart',
+        )
+        self.assertEqual(claim_import.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('pending Barangay verification', str(claim_import.data))
+
+        # Head A submits son Miguel
+        self.client.force_authenticate(user=self.resident_user)
+        sub_resp = self.client.post(
+            '/api/user/profile/household-members/',
+            {
+                'first_name': 'Miguel',
+                'last_name': 'HeadA',
+                'birth_date': '2004-07-04',
+                'sex': 'Male',
+                'relationship_to_head': 'Child',
+                'id_picture': make_test_image('miguel_v1.png'),
+            },
+            format='multipart',
+        )
+        self.assertEqual(sub_resp.status_code, status.HTTP_201_CREATED)
+        miguel_id = sub_resp.data['household_member_submissions'][0]['id']
+
+        # IDOR isolation: Head B gets 404 on Head A's submission
+        self.client.force_authenticate(user=self.other_resident_user)
+        self.assertEqual(
+            self.client.patch(
+                f'/api/user/profile/household-members/{miguel_id}/',
+                {'first_name': 'X', 'last_name': 'Y', 'birth_date': '2004-07-04', 'relationship_to_head': 'Child'},
+                format='multipart',
+            ).status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+        self.assertEqual(self.client.delete(f'/api/user/profile/household-members/{miguel_id}/').status_code, status.HTTP_404_NOT_FOUND)
+
+        # While pending validation: Head A cannot PATCH (400), son_future cannot CLAIM (400 'awaiting household head revision')
+        self.client.force_authenticate(user=self.resident_user)
+        self.assertEqual(
+            self.client.patch(
+                f'/api/user/profile/household-members/{miguel_id}/',
+                {'first_name': 'Miguel', 'last_name': 'HeadA', 'birth_date': '2004-07-04', 'relationship_to_head': 'Child'},
+                format='multipart',
+            ).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        self.client.force_authenticate(user=son_user)
+        early_claim = self.client.post(
+            '/api/user/profile/',
+            self._base_profile_payload(first_name='Miguel', middle_name='', last_name='HeadA', birth_date='2004-07-04'),
+            format='multipart',
+        )
+        self.assertEqual(early_claim.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('awaiting household head revision', str(early_claim.data))
+
+        # Admin denies Miguel in Validation Queue -> NOT deleted, preserved as REJECTED
+        self.client.force_authenticate(user=self.admin_user)
+        reject_resp = self.client.post(
+            '/api/residents/bulk-reject-validation/',
+            {'ids': [miguel_id], 'reason': 'Birthdate typo'},
+            format='json',
+        )
+        self.assertEqual(reject_resp.status_code, status.HTTP_200_OK)
+        miguel = Resident.objects.get(id=miguel_id)
+        self.assertEqual(miguel.request_status, 'REJECTED')
+        self.assertEqual(miguel.rejection_reason, 'Birthdate typo')
+
+        # Duplicate check sees own REJECTED draft
+        self.client.force_authenticate(user=self.resident_user)
+        rej_dup = self.client.post(
+            '/api/user/profile/household-members/',
+            {'first_name': 'Miguel', 'last_name': 'HeadA', 'birth_date': '2004-07-04', 'relationship_to_head': 'Child'},
+            format='multipart',
+        )
+        self.assertEqual(rej_dup.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('returned submission', str(rej_dup.data))
+
+        # If Head A is temporarily unlinked/demoted: GET exposes draft and DELETE still works; PATCH fails
+        head_a.household = None
+        head_a.save()
+        unlinked_prof = self.client.get('/api/user/profile/')
+        self.assertEqual(len(unlinked_prof.data.get('household_member_submissions', [])), 1)
+        self.assertEqual(
+            self.client.patch(
+                f'/api/user/profile/household-members/{miguel_id}/',
+                {'first_name': 'Miguel', 'last_name': 'HeadA', 'birth_date': '2004-07-05', 'relationship_to_head': 'Child'},
+                format='multipart',
+            ).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        head_a.household = hh_one
+        head_a.save()
+
+        # Head A edits & resubmits with fixed birthdate and clears optional ID
+        resub_resp = self.client.patch(
+            f'/api/user/profile/household-members/{miguel_id}/',
+            {
+                'first_name': 'Miguel',
+                'last_name': 'HeadA',
+                'birth_date': '2004-07-05',
+                'sex': 'Male',
+                'relationship_to_head': 'Child',
+                'clear_id_picture': 'true',
+            },
+            format='multipart',
+        )
+        self.assertEqual(resub_resp.status_code, status.HTTP_200_OK)
+        miguel.refresh_from_db()
+        self.assertEqual(miguel.birth_date, date(2004, 7, 5))
+        self.assertEqual(miguel.request_status, 'PENDING_VALIDATION')
+        self.assertIsNone(miguel.rejection_reason)
+        self.assertFalse(bool(miguel.id_picture))
+
+        # Stale-household sync: if Head A moves to hh_two before Admin validates, Miguel re-syncs cleanly
+        head_a.household = hh_two
+        head_a.purok = 'Alley 4'
+        head_a.save()
+
+        self.client.force_authenticate(user=self.admin_user)
+        self.assertEqual(self.client.patch('/api/residents/bulk-validate/', {'ids': [miguel_id]}, format='json').status_code, 200)
+        miguel.refresh_from_db()
+        self.assertEqual(miguel.household_id, hh_two.id)
+        self.assertEqual(miguel.purok, 'Alley 4')
+
+        # Cannot withdraw after Admin validation (PENDING_APPROVAL) -> 400
+        self.client.force_authenticate(user=self.resident_user)
+        self.assertEqual(self.client.delete(f'/api/user/profile/household-members/{miguel_id}/').status_code, status.HTTP_400_BAD_REQUEST)
+
+        # If Head A is demoted before Captain approves -> bulk-approve blocks (400), restore -> approves cleanly!
+        head_a.relationship_to_head = 'Other'
+        head_a.save()
+        self.client.force_authenticate(user=self.captain_user)
+        self.assertEqual(self.client.patch('/api/residents/bulk-approve/', {'ids': [miguel_id]}, format='json').status_code, status.HTTP_400_BAD_REQUEST)
+        head_a.relationship_to_head = 'Head'
+        head_a.save()
+        self.assertEqual(self.client.patch('/api/residents/bulk-approve/', {'ids': [miguel_id]}, format='json').status_code, 200)
+
+        # Approved member joins household_details (with purok) and future son account claims seamlessly
+        self.client.force_authenticate(user=self.resident_user)
+        head_after = self.client.get('/api/user/profile/')
+        self.assertEqual(head_after.data['household_details']['purok'], 'Alley 4')
+        member_ids = [m['id'] for m in head_after.data['household_details']['residents']]
+        self.assertIn(miguel_id, member_ids)
+        self.assertEqual(head_after.data['household_member_submissions'], [])
+
+        self.client.force_authenticate(user=son_user)
+        claim_ok = self.client.post(
+            '/api/user/profile/',
+            self._base_profile_payload(first_name='Miguel', middle_name='', last_name='HeadA', birth_date='2004-07-05', household=str(hh_two.id), purok='Alley 4', relationship_to_head='Child'),
+            format='multipart',
+        )
+        self.assertEqual(claim_ok.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(claim_ok.data['approval_type'], 'CLAIM')
+        self.assertEqual(claim_ok.data['id'], miguel_id)
+
+        # Withdraw draft while still PENDING_VALIDATION removes it cleanly (and works even if unlinked)
+        self.client.force_authenticate(user=self.resident_user)
+        temp_sub = self.client.post(
+            '/api/user/profile/household-members/',
+            {'first_name': 'Temp', 'last_name': 'Member', 'birth_date': '2020-01-01', 'relationship_to_head': 'Child'},
+            format='multipart',
+        )
+        temp_id = temp_sub.data['household_member_submissions'][0]['id']
+        head_a.household = None
+        head_a.save()
+        del_resp = self.client.delete(f'/api/user/profile/household-members/{temp_id}/')
+        self.assertEqual(del_resp.status_code, status.HTTP_200_OK)
+        self.assertFalse(Resident.objects.filter(id=temp_id).exists())
+
 

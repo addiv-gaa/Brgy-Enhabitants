@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import api from '../api';
 import DialogModal, { type DialogModalProps } from '../components/DialogModal';
+import HouseholdMemberModal, { type HouseholdMemberSubmission } from '../components/HouseholdMemberModal';
+import PhoneCountryInput from '../components/PhoneCountryInput';
 import ProtectedImage from '../components/ProtectedImage';
 import { useSettings } from '../components/SettingsContext';
 import {
@@ -10,13 +12,17 @@ import {
     normalizeFormPurok,
 } from '../utils/alleyHelpers';
 import { extractApiError } from '../utils/errorHelpers';
-import { PH_MOBILE_LENGTH, sanitizePhoneInput, validatePhMobile } from '../utils/phoneHelpers';
+import { validateContactNumber } from '../utils/phoneHelpers';
 import {
     CIVIL_STATUS_OPTIONS,
     EMPLOYMENT_STATUS_OPTIONS,
+    ID_FILE_ACCEPT,
     INHABITANT_TYPE_OPTIONS,
     RELATIONSHIP_OPTIONS,
     SEX_OPTIONS,
+    WELFARE_SECTOR_OPTIONS,
+    computeIsSeniorCitizen,
+    validateUploadedIdFile,
 } from '../utils/residentOptions';
 import { sortByLabelNaturally } from '../utils/sortHelpers';
 
@@ -47,6 +53,7 @@ interface HouseholdDetails {
     id: number;
     formatted_id: string;
     address: string;
+    purok?: string;
     housing_status?: string;
     dwelling_type?: string;
     head_of_household: string;
@@ -72,6 +79,7 @@ interface UserProfileResponse {
     id_picture?: string | null;
     pending_id_picture?: string | null;
     household_details?: HouseholdDetails | null;
+    household_member_submissions?: HouseholdMemberSubmission[];
     available_households?: HouseholdOption[];
     available_alleys?: string[];
 
@@ -189,7 +197,7 @@ function profileToForm(p: UserProfileResponse): FormState {
         contact_number: p.contact_number || '',
         email_address: p.email_address || '',
         purok: normalizeFormPurok(p.purok),
-        occupation: p.occupation || '',
+        occupation: (p.employment_status || 'Not in Labor Force') === 'Unemployed' ? '' : (p.occupation || ''),
         employment_status: p.employment_status || 'Not in Labor Force',
         highest_education: p.highest_education || '',
         mothers_first_name: p.mothers_first_name || '',
@@ -226,6 +234,8 @@ export default function Profile() {
     const [isEditingUpdate, setIsEditingUpdate] = useState(false);
     const [contactNumber, setContactNumber] = useState('');
     const [emailAddress, setEmailAddress] = useState('');
+    const [isMemberModalOpen, setIsMemberModalOpen] = useState(false);
+    const [editingMemberSubmission, setEditingMemberSubmission] = useState<HouseholdMemberSubmission | null>(null);
 
     // Unified In-App Modal State
     const [dialog, setDialog] = useState<Omit<DialogModalProps, 'onClose'>>({
@@ -333,9 +343,12 @@ export default function Profile() {
             setFormData(prev => ({ ...prev, [name]: checked }));
             return;
         }
-        const nextValue = name === 'contact_number' ? sanitizePhoneInput(value) : value;
+        const nextValue = value;
         setFormData(prev => {
             const next = { ...prev, [name]: nextValue };
+            if (name === 'employment_status' && nextValue === 'Unemployed') {
+                next.occupation = '';
+            }
             if (name === 'purok') {
                 const normalizedAlley = normalizeFormPurok(nextValue);
                 next.purok = normalizedAlley;
@@ -346,15 +359,8 @@ export default function Profile() {
                     }
                 }
             }
-            if (name === 'birth_date' && nextValue) {
-                const today = new Date();
-                const birthDate = new Date(nextValue);
-                let age = today.getFullYear() - birthDate.getFullYear();
-                const m = today.getMonth() - birthDate.getMonth();
-                if (m < 0 || (m === 0 && today.getDate() < birthDate.getDate())) {
-                    age--;
-                }
-                next.is_senior_citizen = age >= 60;
+            if (name === 'birth_date') {
+                next.is_senior_citizen = computeIsSeniorCitizen(nextValue);
             }
             return next;
         });
@@ -363,12 +369,13 @@ export default function Profile() {
     const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
         const file = e.target.files?.[0];
         if (!file) return;
-        if (file.size > 10 * 1024 * 1024) {
+        const fileError = validateUploadedIdFile(file);
+        if (fileError) {
             setDialog({
                 isOpen: true,
                 variant: 'error',
-                title: 'File Too Large',
-                message: 'Your Valid ID or Proof of Residency file must be 10 MB or smaller.',
+                title: 'Invalid File',
+                message: fileError,
             });
             e.target.value = '';
             return;
@@ -384,6 +391,10 @@ export default function Profile() {
         const payload = new FormData();
         Object.entries(formData).forEach(([key, val]) => {
             if (isUpdateRequest && ['first_name', 'middle_name', 'last_name', 'suffix', 'birth_date', 'sex'].includes(key)) {
+                return;
+            }
+            if (key === 'occupation' && formData.employment_status === 'Unemployed') {
+                payload.append(key, '');
                 return;
             }
             payload.append(key, typeof val === 'boolean' ? String(val) : String(val ?? ''));
@@ -431,12 +442,12 @@ export default function Profile() {
 
     const handleSubmitRegistration = (e: React.FormEvent) => {
         e.preventDefault();
-        const phoneError = validatePhMobile(formData.contact_number, true);
+        const phoneError = validateContactNumber(formData.contact_number, true);
         if (phoneError) {
             setDialog({
                 isOpen: true,
                 variant: 'warning',
-                title: 'Invalid Mobile Number',
+                title: 'Invalid Contact Number',
                 message: phoneError,
             });
             return;
@@ -497,12 +508,12 @@ export default function Profile() {
 
     const handleUpdateRequestSubmit = (e: React.FormEvent) => {
         e.preventDefault();
-        const phoneError = validatePhMobile(formData.contact_number, true);
+        const phoneError = validateContactNumber(formData.contact_number, true);
         if (phoneError) {
             setDialog({
                 isOpen: true,
                 variant: 'warning',
-                title: 'Invalid Mobile Number',
+                title: 'Invalid Contact Number',
                 message: phoneError,
             });
             return;
@@ -519,12 +530,12 @@ export default function Profile() {
 
     const handleDirectContactSave = async (e: React.FormEvent) => {
         e.preventDefault();
-        const phoneError = validatePhMobile(contactNumber, true);
+        const phoneError = validateContactNumber(contactNumber, true);
         if (phoneError) {
             setDialog({
                 isOpen: true,
                 variant: 'warning',
-                title: 'Invalid Mobile Number',
+                title: 'Invalid Contact Number',
                 message: phoneError,
             });
             return;
@@ -590,6 +601,37 @@ export default function Profile() {
             message,
             confirmText,
             onConfirm: executeCancelOrDismiss,
+        });
+    };
+
+    const confirmWithdrawMemberSubmission = (submission: HouseholdMemberSubmission) => {
+        const memberName = `${submission.first_name} ${submission.last_name}`.trim();
+        setDialog({
+            isOpen: true,
+            variant: 'confirm',
+            title: 'Withdraw Family Member Submission?',
+            message: `This will cancel and remove the unapproved submission for ${memberName} (${submission.formatted_id || `RES-${submission.id}`}).`,
+            confirmText: 'Yes, Withdraw Submission',
+            onConfirm: async () => {
+                setDialog(prev => ({ ...prev, loading: true }));
+                try {
+                    const res = await api.delete(`/api/user/profile/household-members/${submission.id}/`);
+                    setProfile(res.data);
+                    setDialog({
+                        isOpen: true,
+                        variant: 'success',
+                        title: 'Submission Withdrawn',
+                        message: `The submission for ${memberName} has been withdrawn.`,
+                    });
+                } catch (err: unknown) {
+                    setDialog({
+                        isOpen: true,
+                        variant: 'error',
+                        title: 'Withdrawal Failed',
+                        message: extractApiError(err, 'Could not withdraw this family member submission.'),
+                    });
+                }
+            },
         });
     };
 
@@ -766,23 +808,12 @@ export default function Profile() {
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                     <div>
                         <label className={labelClass}>Mobile / Contact Number *</label>
-                        <input
-                            type="tel"
-                            name="contact_number"
+                        <PhoneCountryInput
                             value={formData.contact_number}
-                            onChange={handleFieldChange}
-                            inputMode="numeric"
-                            minLength={PH_MOBILE_LENGTH}
-                            maxLength={PH_MOBILE_LENGTH}
-                            pattern="09[0-9]{9}"
+                            onChange={(nextVal) => setFormData(prev => ({ ...prev, contact_number: nextVal }))}
                             required
-                            placeholder="09171234567"
-                            title="Enter an 11-digit mobile number starting with 09 (e.g., 09171234567)"
-                            className={inputClass}
+                            inputClassName={inputClass}
                         />
-                        <p className="text-[11px] text-gray-500 mt-1">
-                            11 digits required, starting with 09 ({formData.contact_number.length}/{PH_MOBILE_LENGTH})
-                        </p>
                     </div>
                     <div>
                         <label className={labelClass}>Email Address</label>
@@ -790,7 +821,19 @@ export default function Profile() {
                     </div>
                     <div>
                         <label className={labelClass}>Occupation / Profession</label>
-                        <input type="text" name="occupation" value={formData.occupation} onChange={handleFieldChange} className={inputClass} />
+                        <input
+                            type="text"
+                            name="occupation"
+                            value={formData.occupation}
+                            onChange={handleFieldChange}
+                            disabled={formData.employment_status === 'Unemployed'}
+                            placeholder={formData.employment_status === 'Unemployed' ? 'Not applicable (Unemployed)' : ''}
+                            className={`${inputClass} ${
+                                formData.employment_status === 'Unemployed'
+                                    ? 'bg-gray-100 text-gray-500 cursor-not-allowed'
+                                    : ''
+                            }`}
+                        />
                     </div>
                     <div>
                         <label className={labelClass}>Employment Status</label>
@@ -1013,15 +1056,7 @@ export default function Profile() {
                     5. Sector / Vulnerability Group
                 </h3>
                 <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-3 bg-gray-50 p-4 rounded-lg border border-gray-200">
-                    {[
-                        ['is_4ps_beneficiary', '4Ps Beneficiary'],
-                        ['is_senior_citizen', 'Senior Citizen'],
-                        ['is_pwd', 'PWD'],
-                        ['is_solo_parent', 'Solo Parent'],
-                        ['is_indigenous', 'Indigenous Person'],
-                        ['is_ofw', 'OFW'],
-                        ['is_out_of_school', 'Out of School (OSY/OSC)'],
-                    ].map(([field, label]) => (
+                    {WELFARE_SECTOR_OPTIONS.map(([field, label]) => (
                         <label key={field} className="flex items-center gap-2 cursor-pointer">
                             <input
                                 type="checkbox"
@@ -1043,7 +1078,7 @@ export default function Profile() {
                 <div className="space-y-3">
                     <input
                         type="file"
-                        accept=".jpg,.jpeg,.png,.webp,image/*"
+                        accept={ID_FILE_ACCEPT}
                         onChange={handleFileChange}
                         className="block w-full text-sm text-gray-600 file:mr-4 file:py-2 file:px-4 file:rounded-lg file:border-0 file:text-xs file:font-bold file:bg-green-50 file:text-green-700 hover:file:bg-green-100 cursor-pointer"
                     />
@@ -1393,22 +1428,12 @@ export default function Profile() {
                                                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                                                         <div>
                                                             <label className="block text-xs font-bold text-gray-600 uppercase mb-1">Active Mobile Number *</label>
-                                                            <input
-                                                                type="tel"
+                                                            <PhoneCountryInput
                                                                 value={contactNumber}
-                                                                onChange={(e) => setContactNumber(sanitizePhoneInput(e.target.value))}
-                                                                inputMode="numeric"
-                                                                minLength={PH_MOBILE_LENGTH}
-                                                                maxLength={PH_MOBILE_LENGTH}
-                                                                pattern="09[0-9]{9}"
+                                                                onChange={setContactNumber}
                                                                 required
-                                                                placeholder="09171234567"
-                                                                title="Enter an 11-digit mobile number starting with 09 (e.g., 09171234567)"
-                                                                className={inputClass}
+                                                                inputClassName={inputClass}
                                                             />
-                                                            <p className="text-[11px] text-gray-500 mt-1">
-                                                                11 digits required, starting with 09 ({contactNumber.length}/{PH_MOBILE_LENGTH})
-                                                            </p>
                                                         </div>
                                                         <div>
                                                             <label className="block text-xs font-bold text-gray-600 uppercase mb-1">Contact Email Address</label>
@@ -1439,7 +1464,7 @@ export default function Profile() {
                                         )}
 
                                         {verifiedTab === 'household' && (
-                                            <div>
+                                            <div className="space-y-5">
                                                 {profile.household_details ? (
                                                     <div className="space-y-5">
                                                         <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-5">
@@ -1455,13 +1480,25 @@ export default function Profile() {
                                                                         Head of Household: <strong>{profile.household_details.head_of_household}</strong> &middot; Your Role: <strong>{profile.relationship_to_head}</strong>
                                                                     </p>
                                                                 </div>
-                                                                <div className="flex gap-2 text-xs">
+                                                                <div className="flex flex-wrap items-center gap-2 text-xs">
                                                                     <span className="px-2.5 py-1 bg-white border border-emerald-200 rounded-lg font-semibold text-emerald-900">
                                                                         {profile.household_details.housing_status || 'N/A'}
                                                                     </span>
                                                                     <span className="px-2.5 py-1 bg-white border border-emerald-200 rounded-lg font-semibold text-emerald-900">
                                                                         {profile.household_details.dwelling_type || 'N/A'}
                                                                     </span>
+                                                                    {isVerified && profile.relationship_to_head === 'Head' && (
+                                                                        <button
+                                                                            type="button"
+                                                                            onClick={() => {
+                                                                                setEditingMemberSubmission(null);
+                                                                                setIsMemberModalOpen(true);
+                                                                            }}
+                                                                            className="px-3.5 py-1.5 bg-green-600 text-white rounded-lg font-bold hover:bg-green-700 transition-colors shadow-xs"
+                                                                        >
+                                                                            + Add Household Member
+                                                                        </button>
+                                                                    )}
                                                                 </div>
                                                             </div>
 
@@ -1514,8 +1551,123 @@ export default function Profile() {
                                                         <p className="text-xs text-gray-500">
                                                             You can submit a Profile Update Request to pick an existing household, or Barangay Staff will connect your profile in Geo-Mapping.
                                                         </p>
+                                                        {isVerified && profile.relationship_to_head === 'Head' && (
+                                                            <p className="text-xs font-semibold text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 max-w-lg mx-auto mt-2">
+                                                                Your profile must be linked to a mapped Household structure before adding household members.
+                                                            </p>
+                                                        )}
                                                     </div>
                                                 )}
+
+                                                {(profile.household_member_submissions?.length ?? 0) > 0 && (() => {
+                                                    const canManageHeadResubmit =
+                                                        isVerified && profile.relationship_to_head === 'Head' && Boolean(profile.household_details);
+                                                    return (
+                                                        <div className="bg-white border border-gray-200 rounded-xl p-5 space-y-3">
+                                                            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-gray-100 pb-3">
+                                                                <div>
+                                                                    <h3 className="text-sm font-bold text-gray-900 uppercase tracking-wider">
+                                                                        Family Member Submissions (Pending / Returned)
+                                                                    </h3>
+                                                                    <p className="text-xs text-gray-500 mt-0.5">
+                                                                        Members appear in the verified household roster after Barangay Admin validation and Punong Barangay approval.
+                                                                    </p>
+                                                                </div>
+                                                            </div>
+
+                                                            {!canManageHeadResubmit && (
+                                                                <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+                                                                    Only a verified Head of Household linked to a mapped Household can edit or resubmit returned drafts. You may still withdraw pending or returned drafts below.
+                                                                </p>
+                                                            )}
+
+                                                            <div className="space-y-3">
+                                                                {profile.household_member_submissions?.map(sub => {
+                                                                    const isSubRejected = sub.request_status === 'REJECTED';
+                                                                    const isSubPendingVal = sub.request_status === 'PENDING_VALIDATION';
+                                                                    const canWithdraw = isSubPendingVal || isSubRejected;
+
+                                                                    return (
+                                                                        <div
+                                                                            key={sub.id}
+                                                                            className={`rounded-lg border p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                                                                                isSubRejected
+                                                                                    ? 'border-red-200 bg-red-50/70'
+                                                                                    : sub.request_status === 'PENDING_APPROVAL'
+                                                                                    ? 'border-indigo-200 bg-indigo-50/60'
+                                                                                    : 'border-amber-200 bg-amber-50/60'
+                                                                            }`}
+                                                                        >
+                                                                            <div className="space-y-1 min-w-0">
+                                                                                <div className="flex flex-wrap items-center gap-2">
+                                                                                    <span className="px-2 py-0.5 rounded bg-gray-900 text-white text-[11px] font-bold font-mono">
+                                                                                        {sub.formatted_id || `RES-${sub.id}`}
+                                                                                    </span>
+                                                                                    <span className="font-bold text-sm text-gray-900">
+                                                                                        {sub.first_name} {sub.middle_name} {sub.last_name} {sub.suffix}
+                                                                                    </span>
+                                                                                    <span className="px-2 py-0.5 rounded bg-white border border-gray-200 text-xs font-semibold text-gray-700">
+                                                                                        {sub.relationship_to_head}
+                                                                                    </span>
+                                                                                    <span
+                                                                                        className={`px-2 py-0.5 rounded-full text-[11px] font-bold ${
+                                                                                            isSubRejected
+                                                                                                ? 'bg-red-100 text-red-800 border border-red-200'
+                                                                                                : sub.request_status === 'PENDING_APPROVAL'
+                                                                                                ? 'bg-indigo-100 text-indigo-800 border border-indigo-200'
+                                                                                                : 'bg-amber-100 text-amber-800 border border-amber-200'
+                                                                                        }`}
+                                                                                    >
+                                                                                        {isSubRejected
+                                                                                            ? 'Returned — Needs Revision'
+                                                                                            : sub.request_status === 'PENDING_APPROVAL'
+                                                                                            ? `Validated${sub.validated_by_username ? ` by ${sub.validated_by_username}` : ''} • Awaiting Captain Approval`
+                                                                                            : 'Pending Admin Validation'}
+                                                                                    </span>
+                                                                                </div>
+                                                                                <p className="text-xs text-gray-600">
+                                                                                    Birth Date: <strong>{sub.birth_date || '—'}</strong> &middot; Sex: <strong>{sub.sex || '—'}</strong>
+                                                                                    {sub.contact_number ? ` · Contact: ${sub.contact_number}` : ''}
+                                                                                </p>
+                                                                                {isSubRejected && sub.rejection_reason && (
+                                                                                    <p className="text-xs text-red-800 font-medium">
+                                                                                        Return Reason: {sub.rejection_reason}
+                                                                                    </p>
+                                                                                )}
+                                                                            </div>
+
+                                                                            <div className="flex flex-wrap items-center gap-2 shrink-0">
+                                                                                {isSubRejected && (
+                                                                                    <button
+                                                                                        type="button"
+                                                                                        disabled={!canManageHeadResubmit}
+                                                                                        onClick={() => {
+                                                                                            setEditingMemberSubmission(sub);
+                                                                                            setIsMemberModalOpen(true);
+                                                                                        }}
+                                                                                        title={canManageHeadResubmit ? 'Edit and resubmit this draft' : 'Requires an active linked Head of Household profile'}
+                                                                                        className="px-3 py-1.5 text-xs font-bold rounded-lg bg-green-600 text-white hover:bg-green-700 disabled:bg-gray-200 disabled:text-gray-500 disabled:cursor-not-allowed transition-colors"
+                                                                                    >
+                                                                                        Edit &amp; Resubmit
+                                                                                    </button>
+                                                                                )}
+                                                                                {canWithdraw && (
+                                                                                    <button
+                                                                                        type="button"
+                                                                                        onClick={() => confirmWithdrawMemberSubmission(sub)}
+                                                                                        className="px-3 py-1.5 text-xs font-bold rounded-lg bg-white border border-red-300 text-red-700 hover:bg-red-100 transition-colors"
+                                                                                    >
+                                                                                        Withdraw
+                                                                                    </button>
+                                                                                )}
+                                                                            </div>
+                                                                        </div>
+                                                                    );
+                                                                })}
+                                                            </div>
+                                                        </div>
+                                                    );
+                                                })()}
                                             </div>
                                         )}
                                     </div>
@@ -1525,6 +1677,34 @@ export default function Profile() {
                     </div>
                 </main>
             </div>
+
+            {isMemberModalOpen && profile?.household_details && (
+                <HouseholdMemberModal
+                    householdId={profile.household_details.id}
+                    householdFormattedId={profile.household_details.formatted_id}
+                    householdAddress={profile.household_details.address}
+                    householdPurok={profile.household_details.purok}
+                    headPurok={profile.purok}
+                    initialSubmission={editingMemberSubmission}
+                    onClose={() => {
+                        setIsMemberModalOpen(false);
+                        setEditingMemberSubmission(null);
+                    }}
+                    onSuccess={(updatedProfile, isResubmit) => {
+                        setProfile(updatedProfile as UserProfileResponse);
+                        setIsMemberModalOpen(false);
+                        setEditingMemberSubmission(null);
+                        setDialog({
+                            isOpen: true,
+                            variant: 'success',
+                            title: isResubmit ? 'Member Resubmitted' : 'Family Member Submitted',
+                            message: isResubmit
+                                ? 'Your updated household member record has been sent back to the Barangay Admin Validation Queue.'
+                                : 'Your household member record has been submitted to the Barangay Admin Validation Queue for verification and Punong Barangay approval.',
+                        });
+                    }}
+                />
+            )}
 
             <DialogModal {...dialog} onClose={closeDialog} />
         </div>

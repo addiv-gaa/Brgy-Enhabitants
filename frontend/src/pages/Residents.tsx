@@ -910,6 +910,11 @@ export default function ResidentPage() {
                                                                     Claimant: @{resident.pending_user_username}
                                                                 </span>
                                                             )}
+                                                            {resident.approval_type === 'NEW' && !resident.linked_username && resident.submitted_by_username && (
+                                                                <span className="text-[11px] text-emerald-700 font-medium">
+                                                                    By Head: @{resident.submitted_by_username}
+                                                                </span>
+                                                            )}
                                                         </div>
                                                     </td>
                                                 )}

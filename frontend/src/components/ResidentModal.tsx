@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react';
+import PhoneCountryInput from './PhoneCountryInput';
 import ProtectedImage from './ProtectedImage';
 import { useSettings } from './SettingsContext';
 import {
@@ -7,13 +8,15 @@ import {
     mergeAlleyOptions,
     normalizeFormPurok,
 } from '../utils/alleyHelpers';
-import { PH_MOBILE_LENGTH, sanitizePhoneInput, validatePhMobile } from '../utils/phoneHelpers';
+import { validateContactNumber } from '../utils/phoneHelpers';
 import {
     CIVIL_STATUS_OPTIONS,
     EMPLOYMENT_STATUS_OPTIONS,
     INHABITANT_TYPE_OPTIONS,
     RELATIONSHIP_OPTIONS,
     SEX_OPTIONS,
+    WELFARE_SECTOR_OPTIONS,
+    computeIsSeniorCitizen,
 } from '../utils/residentOptions';
 import { sortByLabelNaturally } from '../utils/sortHelpers';
 
@@ -145,7 +148,14 @@ export default function ResidentModal({ mode, resident, households, onClose, onS
     const { activeAlleyNames } = useSettings();
     const [formData, setFormData] = useState<ResidentProperties>(() =>
         resident
-            ? { ...DEFAULT_FORM_STATE, ...resident, purok: normalizeFormPurok(resident.purok) }
+            ? {
+                ...DEFAULT_FORM_STATE,
+                ...resident,
+                purok: normalizeFormPurok(resident.purok),
+                occupation: mode === 'edit' && resident.employment_status === 'Unemployed'
+                    ? ''
+                    : (resident.occupation || ''),
+            }
             : DEFAULT_FORM_STATE
     );
     const [phoneError, setPhoneError] = useState<string | null>(null);
@@ -171,15 +181,16 @@ export default function ResidentModal({ mode, resident, households, onClose, onS
             const checked = (e.target as HTMLInputElement).checked;
             setFormData((prev) => ({ ...prev, [name]: checked }));
         } else {
-            const nextValue = name === 'contact_number' ? sanitizePhoneInput(value) : value;
-            if (name === 'contact_number') {
-                setPhoneError(null);
-            }
+            const nextValue = value;
             setFormData((prev) => {
                 const newData: ResidentProperties = {
                     ...prev,
                     [name]: name === 'household' ? (nextValue ? Number(nextValue) : null) : nextValue,
                 };
+
+                if (name === 'employment_status' && nextValue === 'Unemployed') {
+                    newData.occupation = '';
+                }
 
                 // Two-way sync between Alley (purok) and Link to Household
                 if (name === 'purok') {
@@ -200,15 +211,8 @@ export default function ResidentModal({ mode, resident, households, onClose, onS
                 }
 
                 // Automatically check Senior Citizen if birthdate makes them 60+
-                if (name === 'birth_date' && nextValue) {
-                    const today = new Date();
-                    const birthDate = new Date(nextValue);
-                    let age = today.getFullYear() - birthDate.getFullYear();
-                    const m = today.getMonth() - birthDate.getMonth();
-                    if (m < 0 || (m === 0 && today.getDate() < birthDate.getDate())) {
-                        age--;
-                    }
-                    newData.is_senior_citizen = age >= 60;
+                if (name === 'birth_date') {
+                    newData.is_senior_citizen = computeIsSeniorCitizen(nextValue);
                 }
 
                 return newData;
@@ -220,14 +224,14 @@ export default function ResidentModal({ mode, resident, households, onClose, onS
         e.preventDefault();
         const phoneChanged = !resident || formData.contact_number !== (resident.contact_number || '');
         if (phoneChanged) {
-            const err = validatePhMobile(formData.contact_number, false);
+            const err = validateContactNumber(formData.contact_number, false);
             if (err) {
                 setPhoneError(err);
                 return;
             }
         }
         setPhoneError(null);
-        onSave(formData);
+        onSave(formData.employment_status === 'Unemployed' ? { ...formData, occupation: '' } : formData);
     };
 
     const displayPk = resident?.formatted_id || (resident?.id ? `RES-${String(resident.id).padStart(5, '0')}` : null);
@@ -277,7 +281,16 @@ export default function ResidentModal({ mode, resident, households, onClose, onS
                         {resident && (
                             <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-gray-600 mt-1.5">
                                 <span>
-                                    Account: <strong>{resident.linked_username ? `@${resident.linked_username}` : resident.pending_user_username ? `@${resident.pending_user_username} (Claiming)` : 'Unlinked Census'}</strong>
+                                    Account:{' '}
+                                    <strong>
+                                        {resident.linked_username
+                                            ? `@${resident.linked_username}`
+                                            : resident.pending_user_username
+                                            ? `@${resident.pending_user_username} (Claiming)`
+                                            : resident.submitted_by_username
+                                            ? `Added by Head (@${resident.submitted_by_username})`
+                                            : 'Unlinked Census'}
+                                    </strong>
                                 </span>
                                 <span>
                                     Validated By: <strong>{resident.validated_by_username || 'Pending'}</strong>
@@ -302,7 +315,9 @@ export default function ResidentModal({ mode, resident, households, onClose, onS
                                             : reqType === 'UPDATE'
                                             ? 'Proposed Profile Update Changes'
                                             : reqType === 'NEW'
-                                            ? 'New Resident Self-Registration Verification'
+                                            ? resident?.submitted_by_username && !resident?.linked_username
+                                                ? `Household Member Submission (Added by Head @${resident.submitted_by_username})`
+                                                : 'New Resident Self-Registration Verification'
                                             : 'Uploaded Valid ID / Proof of Residency'}
                                     </h3>
                                     {hasPendingUpdates ? (
@@ -320,7 +335,9 @@ export default function ResidentModal({ mode, resident, households, onClose, onS
                                         </div>
                                     ) : (
                                         <p className="text-xs text-indigo-800">
-                                            Verify the attached Valid ID / Proof of Residency against the resident information below before validating or approving.
+                                            {reqType === 'NEW' && !resident?.linked_username && resident?.submitted_by_username && !previewIdImage
+                                                ? 'Submitted by a verified Head of Household without an optional Valid ID attachment. Verify details below against their assigned household.'
+                                                : 'Verify the attached Valid ID / Proof of Residency against the resident information below before validating or approving.'}
                                         </p>
                                     )}
                                 </div>
@@ -332,6 +349,11 @@ export default function ResidentModal({ mode, resident, households, onClose, onS
                                     <ProtectedImage
                                         src={previewIdImage}
                                         alt="Resident Valid ID"
+                                        emptyText={
+                                            reqType === 'NEW' && !resident?.linked_username && resident?.submitted_by_username
+                                                ? 'No optional Valid ID / Proof of Residency was uploaded for this household member submission.'
+                                                : undefined
+                                        }
                                         className="w-full max-h-48 object-contain rounded-md border border-gray-200 bg-gray-50"
                                     />
                                 </div>
@@ -409,19 +431,12 @@ export default function ResidentModal({ mode, resident, households, onClose, onS
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                             <div>
                                 <label className={labelClass}>Contact Number</label>
-                                <input
-                                    type="tel"
-                                    name="contact_number"
+                                <PhoneCountryInput
                                     value={formData.contact_number}
-                                    onChange={handleChange}
+                                    onChange={(nextVal) => setFormData((prev) => ({ ...prev, contact_number: nextVal }))}
                                     disabled={isViewOnly}
-                                    inputMode="numeric"
-                                    minLength={!isViewOnly && (!resident || formData.contact_number !== (resident.contact_number || '')) && formData.contact_number ? PH_MOBILE_LENGTH : undefined}
-                                    maxLength={PH_MOBILE_LENGTH}
-                                    pattern={!isViewOnly && (!resident || formData.contact_number !== (resident.contact_number || '')) && formData.contact_number ? '09[0-9]{9}' : undefined}
-                                    placeholder="09171234567"
-                                    title="Enter an 11-digit mobile number starting with 09 (e.g., 09171234567)"
-                                    className={inputClass}
+                                    inputClassName={inputClass}
+                                    onClearError={() => setPhoneError(null)}
                                 />
                                 {phoneError && <p className="text-xs text-red-600 mt-1">{phoneError}</p>}
                             </div>
@@ -431,7 +446,19 @@ export default function ResidentModal({ mode, resident, households, onClose, onS
                             </div>
                             <div>
                                 <label className={labelClass}>Occupation / Profession</label>
-                                <input type="text" name="occupation" value={formData.occupation} onChange={handleChange} disabled={isViewOnly} className={inputClass} />
+                                <input
+                                    type="text"
+                                    name="occupation"
+                                    value={formData.occupation}
+                                    onChange={handleChange}
+                                    disabled={isViewOnly || formData.employment_status === 'Unemployed'}
+                                    placeholder={formData.employment_status === 'Unemployed' ? 'Not applicable (Unemployed)' : ''}
+                                    className={`${inputClass} ${
+                                        formData.employment_status === 'Unemployed'
+                                            ? 'bg-gray-100 text-gray-500 cursor-not-allowed border-gray-200'
+                                            : ''
+                                    }`}
+                                />
                             </div>
                             <div>
                                 <label className={labelClass}>Employment Status</label>
@@ -501,34 +528,19 @@ export default function ResidentModal({ mode, resident, households, onClose, onS
 
                         <h3 className={sectionHeaderClass}>Sector / Vulnerability Group</h3>
                         <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-3 sm:gap-4 bg-gray-50 p-3.5 sm:p-4 rounded-lg border border-gray-200">
-                            <label className="flex items-center gap-2 cursor-pointer">
-                                <input type="checkbox" name="is_4ps_beneficiary" checked={formData.is_4ps_beneficiary} onChange={handleChange} disabled={isViewOnly} className="w-4 h-4 text-green-600 rounded" />
-                                <span className="text-sm font-medium text-gray-700">4Ps Beneficiary</span>
-                            </label>
-                            <label className="flex items-center gap-2 cursor-pointer">
-                                <input type="checkbox" name="is_senior_citizen" checked={formData.is_senior_citizen} onChange={handleChange} disabled={isViewOnly} className="w-4 h-4 text-green-600 rounded" />
-                                <span className="text-sm font-medium text-gray-700">Senior Citizen</span>
-                            </label>
-                            <label className="flex items-center gap-2 cursor-pointer">
-                                <input type="checkbox" name="is_pwd" checked={formData.is_pwd} onChange={handleChange} disabled={isViewOnly} className="w-4 h-4 text-green-600 rounded" />
-                                <span className="text-sm font-medium text-gray-700">PWD</span>
-                            </label>
-                            <label className="flex items-center gap-2 cursor-pointer">
-                                <input type="checkbox" name="is_solo_parent" checked={formData.is_solo_parent} onChange={handleChange} disabled={isViewOnly} className="w-4 h-4 text-green-600 rounded" />
-                                <span className="text-sm font-medium text-gray-700">Solo Parent</span>
-                            </label>
-                            <label className="flex items-center gap-2 cursor-pointer">
-                                <input type="checkbox" name="is_indigenous" checked={formData.is_indigenous} onChange={handleChange} disabled={isViewOnly} className="w-4 h-4 text-green-600 rounded" />
-                                <span className="text-sm font-medium text-gray-700">Indigenous Person</span>
-                            </label>
-                            <label className="flex items-center gap-2 cursor-pointer">
-                                <input type="checkbox" name="is_ofw" checked={formData.is_ofw} onChange={handleChange} disabled={isViewOnly} className="w-4 h-4 text-green-600 rounded" />
-                                <span className="text-sm font-medium text-gray-700">OFW</span>
-                            </label>
-                            <label className="flex items-center gap-2 cursor-pointer">
-                                <input type="checkbox" name="is_out_of_school" checked={formData.is_out_of_school} onChange={handleChange} disabled={isViewOnly} className="w-4 h-4 text-green-600 rounded" />
-                                <span className="text-sm font-medium text-gray-700">Out of School (OSY/OSC)</span>
-                            </label>
+                            {WELFARE_SECTOR_OPTIONS.map(([field, label]) => (
+                                <label key={field} className="flex items-center gap-2 cursor-pointer">
+                                    <input
+                                        type="checkbox"
+                                        name={field}
+                                        checked={Boolean(formData[field as keyof ResidentProperties])}
+                                        onChange={handleChange}
+                                        disabled={isViewOnly}
+                                        className="w-4 h-4 text-green-600 rounded"
+                                    />
+                                    <span className="text-sm font-medium text-gray-700">{label}</span>
+                                </label>
+                            ))}
                         </div>
 
                     </form>

@@ -14,7 +14,7 @@ from .validators import (
     natural_sort_key,
     normalize_compare,
     normalize_whitespace,
-    validate_ph_mobile_number,
+    validate_contact_number,
     validate_single_household_head,
 )
 
@@ -133,6 +133,7 @@ def build_household_details(household):
         'id': household.id,
         'formatted_id': format_household_id(household.id),
         'address': household.address,
+        'purok': normalize_whitespace(household.purok),
         'housing_status': household.housing_status,
         'dwelling_type': household.dwelling_type,
         'head_of_household': f"{head.first_name} {head.last_name}" if head else "No Head Assigned",
@@ -216,11 +217,15 @@ class ResidentSerializer(serializers.ModelSerializer):
         if 'purok' in data and isinstance(data['purok'], str):
             data['purok'] = normalize_whitespace(data['purok'])
 
+        effective_emp = data.get('employment_status', getattr(self.instance, 'employment_status', None))
+        if effective_emp == 'Unemployed':
+            data['occupation'] = ''
+
         if 'contact_number' in data:
             raw_phone = normalize_whitespace(data.get('contact_number'))
-            existing_phone = normalize_whitespace(getattr(self.instance, 'contact_number', '')) if self.instance else ''
+            existing_phone = normalize_whitespace(getattr(self.instance, 'contact_number', '') or '') if self.instance else ''
             if not self.instance or raw_phone != existing_phone:
-                data['contact_number'] = validate_ph_mobile_number(raw_phone, required=False, field_name='contact_number')
+                data['contact_number'] = validate_contact_number(raw_phone, required=False, field_name='contact_number')
 
         return data
 
@@ -283,6 +288,16 @@ class ResidentProfileSerializer(serializers.ModelSerializer):
 
     def get_household_details(self, obj):
         return build_household_details(obj.household)
+
+
+class HouseholdMemberSubmissionSerializer(ResidentProfileSerializer):
+    """Lightweight read serializer for household-member drafts submitted by a verified Head."""
+
+    class Meta(ResidentProfileSerializer.Meta):
+        fields = [
+            f for f in ResidentProfileSerializer.Meta.fields if f != 'household_details'
+        ] + ['created_at', 'updated_at']
+        read_only_fields = fields
 
 
 # --- 3. Mini Resident Serializer (Nested inside the Map Details Panel) ---
@@ -471,7 +486,11 @@ class BarangayOfficialSerializer(serializers.ModelSerializer):
         return [{'id': t.id, 'name': t.name} for t in tabs]
 
     def validate_contact_number(self, value):
-        return validate_ph_mobile_number(value, required=False, field_name='contact_number')
+        raw_phone = normalize_whitespace(value)
+        existing_phone = normalize_whitespace(getattr(self.instance, 'contact_number', '') or '') if self.instance else ''
+        if self.instance and raw_phone == existing_phone:
+            return value or ''
+        return validate_contact_number(value, required=False, field_name='contact_number')
 
     def to_internal_value(self, data):
         # Support FormData clearing all committee_tabs when committee_tabs_submitted=1 is sent without keys
