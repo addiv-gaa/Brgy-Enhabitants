@@ -1,7 +1,6 @@
 import React, { useState, useContext, useEffect } from "react";
 import api from "../api";
 import { useNavigate } from "react-router-dom";
-import usericon from "../images/usericon.png";
 import { AuthContext } from "./AuthContext";
 import { XCircle, AlertTriangle, CheckCircle2 } from "lucide-react";
 
@@ -140,22 +139,31 @@ function Form({ route, method }: FormProps) {
                 navigate("/");
             } else {
                 const res = await api.post('/api/auth/register/', { username, email, password });
-                
-                // NEW: Failsafe check for user_id or id
-                const newUserId = res.data.user_id || res.data.id; 
-                
+
+                if (!res.data || typeof res.data !== 'object') {
+                    throw new Error("Unable to reach the registration API properly. Please verify the Django server is running.");
+                }
+
+                const newUserId = res.data.user_id || res.data.id;
+
                 if (newUserId === undefined) {
-                    throw new Error("Backend did not return a user ID. Please restart your Django server.");
+                    // Existing verified email returns an anti-enumeration 200 message without user_id
+                    setDialogModal({
+                        title: "Account Notice",
+                        message: `${res.data.message || "If this email is not yet registered, a verification code has been sent."} If you already verified this email address previously, please sign in instead.`,
+                        type: "warning",
+                        confirmText: "Go to Login",
+                        onConfirm: () => navigate("/login"),
+                    });
+                    return;
                 }
 
                 setUserId(newUserId);
-                
-                // Use String() instead of .toString() to prevent hard crashes if it's ever null
-                sessionStorage.setItem("registrationUserId", String(newUserId)); 
-                
+                sessionStorage.setItem("registrationUserId", String(newUserId));
+
                 setStep('verify');
                 setOtpMessage("Verification code sent! Check your email or terminal console.");
-                setCountdown(60); 
+                setCountdown(60);
                 setCanResend(false);
             }
         } catch (error: any) {
@@ -223,14 +231,19 @@ function Form({ route, method }: FormProps) {
         
         try {
             setOtpMessage("Sending new code...");
-            const res = await api.post('/api/resend-otp/', { user_id: userId });
+            const res = await api.post('/api/auth/resend-otp/', { user_id: userId });
             if (res.status === 200) {
                 setOtpMessage("A new verification code has been sent!");
                 setCountdown(60); 
                 setCanResend(false);
             }
         } catch (error: any) {
-            alert(error.response?.data?.error || "Failed to resend OTP.");
+            setDialogModal({
+                title: "Resend Failed",
+                message: error.response?.data?.error || "Failed to resend OTP. Please try again.",
+                type: "error",
+                confirmText: "OK",
+            });
             setOtpMessage("Failed to send new code.");
         }
     };

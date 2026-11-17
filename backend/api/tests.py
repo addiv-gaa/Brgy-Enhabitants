@@ -452,3 +452,36 @@ class ResidentLifecycleAndDeduplicationTests(APITestCase):
         self.assertIsNone(census_res.pending_user)
         self.assertEqual(census_res.request_status, 'NONE')
 
+    def test_auth_registration_duplicate_username_and_active_email_handling(self):
+        # 1. Fresh account registration returns user_id
+        self.client.force_authenticate(user=None)
+        reg_resp = self.client.post(
+            '/api/auth/register/',
+            {'username': 'fresh_resident', 'email': 'fresh@test.local', 'password': 'Password123!'},
+            format='json',
+        )
+        self.assertEqual(reg_resp.status_code, status.HTTP_200_OK)
+        self.assertIn('user_id', reg_resp.data)
+
+        # 2. Resend OTP works cleanly at /api/auth/resend-otp/
+        resend_resp = self.client.post('/api/auth/resend-otp/', {'user_id': reg_resp.data['user_id']}, format='json')
+        self.assertEqual(resend_resp.status_code, status.HTTP_200_OK)
+
+        # 3. Duplicate username returns clean 400 (never 500 IntegrityError)
+        dup_username_resp = self.client.post(
+            '/api/auth/register/',
+            {'username': 'res_juan', 'email': 'another_unique@test.local', 'password': 'Password123!'},
+            format='json',
+        )
+        self.assertEqual(dup_username_resp.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('error', dup_username_resp.data)
+
+        # 4. Already-active email returns anti-enumeration 200 message cleanly
+        active_email_resp = self.client.post(
+            '/api/auth/register/',
+            {'username': 'newname123', 'email': 'juan@test.local', 'password': 'Password123!'},
+            format='json',
+        )
+        self.assertEqual(active_email_resp.status_code, status.HTTP_200_OK)
+        self.assertIn('message', active_email_resp.data)
+

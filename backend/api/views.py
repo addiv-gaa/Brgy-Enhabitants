@@ -447,12 +447,15 @@ class RegisterWithEmailView(APIView):
         if not username or not email or not password:
             return Response({"error": "All fields are required."}, status=status.HTTP_400_BAD_REQUEST)
 
+        if len(str(password)) < 6:
+            return Response({"error": "Password must be at least 6 characters long."}, status=status.HTTP_400_BAD_REQUEST)
+
         from django.contrib.auth.hashers import make_password
         import logging
         logger = logging.getLogger(__name__)
 
         user_qs = User.objects.filter(email__iexact=email)
-        
+
         if user_qs.exists():
             user = user_qs.first()
             if user.is_active:
@@ -462,6 +465,8 @@ class RegisterWithEmailView(APIView):
                     "message": "If this email is not yet registered, a verification code has been sent. Please check your email."
                 }, status=status.HTTP_200_OK)
             else:
+                if User.objects.filter(username__iexact=username).exclude(pk=user.pk).exists():
+                    return Response({"error": "This username is already taken. Please choose a different username."}, status=status.HTTP_400_BAD_REQUEST)
                 user.set_password(password)
                 user.username = username
                 user.save()
@@ -473,6 +478,8 @@ class RegisterWithEmailView(APIView):
                 profile.otp_attempts = 0
                 profile.save()
         else:
+            if User.objects.filter(username__iexact=username).exists():
+                return Response({"error": "This username is already taken. Please choose a different username."}, status=status.HTTP_400_BAD_REQUEST)
             user = User.objects.create_user(username=username, email=email, password=password)
             user.is_active = False
             user.save()
