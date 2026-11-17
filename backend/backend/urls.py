@@ -4,6 +4,7 @@ from rest_framework.routers import DefaultRouter
 from django.conf import settings             # 1. Import settings
 from django.conf.urls.static import static   # 2. Import static
 from api.views import (
+    AlleyViewSet,
     ForgotPasswordView,
     ResetPasswordView,
     ChangeTemporaryPasswordView,
@@ -60,6 +61,7 @@ router.register(r'emergency-contacts', EmergencyContactViewSet, basename='emerge
 router.register(r'official-tabs', OfficialTabViewSet, basename='official-tabs')
 router.register(r'barangay-officials', BarangayOfficialViewSet, basename='barangay-officials')
 router.register(r'faqs', BarangayFAQViewSet, basename='faqs')
+router.register(r'alleys', AlleyViewSet, basename='alleys')
 
 urlpatterns = [
     # --- Authentication & Registration ---

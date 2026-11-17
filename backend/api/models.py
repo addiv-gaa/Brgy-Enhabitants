@@ -135,6 +135,7 @@ class Household(models.Model):
     ]
 
     address = models.TextField()
+    purok = models.CharField(max_length=50, blank=True, default='')
     location = models.PointField(srid=4326, blank=True, null=True) 
     housing_status = models.CharField(max_length=50, choices=HOUSING_CHOICES, blank=True, null=True)
     dwelling_type = models.CharField(max_length=50, choices=DWELLING_CHOICES, blank=True, null=True)
@@ -145,6 +146,20 @@ class Household(models.Model):
 
     def __str__(self):
         return f"Household: {self.address[:30]}..."
+
+
+class Alley(models.Model):
+    name = models.CharField(max_length=50, unique=True)
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    history = HistoricalRecords()
+
+    class Meta:
+        verbose_name_plural = 'Alleys'
+        ordering = ['name', 'id']
+
+    def __str__(self):
+        return self.name
     
 
 class Resident(models.Model):

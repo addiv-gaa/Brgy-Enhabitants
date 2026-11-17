@@ -22,7 +22,7 @@ from datetime import datetime, timedelta
 from rest_framework.permissions import IsAuthenticated, AllowAny, IsAuthenticatedOrReadOnly
 from rest_framework.throttling import UserRateThrottle
 from .permissions import IsAdminUser, IsInternalUser
-from .validators import find_duplicate_resident, normalize_whitespace, parse_resident_id_query
+from .validators import find_duplicate_resident, natural_sort_key, normalize_whitespace, parse_resident_id_query
 from .resident_lifecycle import (
     approve_queue_resident,
     build_user_profile_payload,
@@ -41,11 +41,13 @@ from rest_framework import permissions
 
 from django.shortcuts import render
 from django.contrib.auth.models import User
+from django.db import transaction
 from django.db.models import Sum, Q, Count
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework import generics
 
 from .models import (
+    Alley,
     AiQueryStatistic,  
     Announcement, 
     ReadAnnouncement, 
@@ -62,6 +64,7 @@ from .models import (
 )
 
 from .serializers import (
+    AlleySerializer,
     UserSerializer, 
     AnnouncementSerializer, 
     HouseholdSerializer,
@@ -634,8 +637,8 @@ class HouseholdViewSet(viewsets.ModelViewSet):
     queryset = Household.objects.prefetch_related('residents').all()
     serializer_class = HouseholdSerializer
     filter_backends = [filters.SearchFilter, DjangoFilterBackend]
-    search_fields = ['address', 'residents__first_name', 'residents__last_name']
-    filterset_fields = ['housing_status', 'dwelling_type']
+    search_fields = ['address', 'purok', 'residents__first_name', 'residents__last_name']
+    filterset_fields = ['housing_status', 'dwelling_type', 'purok']
 
     def filter_queryset(self, queryset):
         return super().filter_queryset(queryset).distinct()
@@ -1689,6 +1692,11 @@ class AiAssistantView(APIView):
             if settings:
                 operating_hrs = getattr(settings, 'operating_hours', 'Monday – Friday: 8:00 AM – 5:00 PM')
                 advisory_msg = settings.advisory_banner_text if getattr(settings, 'show_advisory_banner', False) and getattr(settings, 'advisory_banner_text', '') else 'No active emergency advisory.'
+                active_alleys = sorted(
+                    Alley.objects.filter(is_active=True).values_list('name', flat=True),
+                    key=natural_sort_key,
+                )
+                purok_summary = ", ".join(active_alleys) if active_alleys else settings.number_of_puroks
                 settings_context = f"""
                 Barangay Name: {settings.barangay_name}
                 Address: {settings.barangay_hall_address}
@@ -1697,7 +1705,7 @@ class AiAssistantView(APIView):
                 Operating Hours / Schedule: {operating_hrs}
                 Active Advisory: {advisory_msg}
                 Classification: {settings.barangay_classification}, {settings.barangay_city}, {settings.barangay_province}, {settings.barangay_region}
-                Puroks: {settings.number_of_puroks}
+                Alleys / Puroks: {purok_summary}
                 Registered Residents: {settings.registered_residents_override if settings.registered_residents_override and settings.registered_residents_override > 0 else Resident.objects.filter(is_approved=True).count()}
                 
                 History: {settings.history_text}
@@ -1890,6 +1898,8 @@ class AdminAuditLogAPIView(APIView):
             querysets.append(apply_filters(OfficialDocument.history.all()))
         if not model_filter or model_filter == 'Household':
             querysets.append(apply_filters(Household.history.all()))
+        if not model_filter or model_filter == 'Alley':
+            querysets.append(apply_filters(Alley.history.all()))
         if not model_filter or model_filter == 'SessionLog':
             from .models import SessionLog
             querysets.append(apply_filters(SessionLog.objects.all(), is_session_log=True))
@@ -1962,7 +1972,7 @@ class AdminAuditLogAPIView(APIView):
                     target_info = f"Household at {getattr(record, 'address', '')[:30]}..." 
                 elif model_name in ["Announcement", "Event", "OfficialDocument"]:
                     target_info = getattr(record, 'title', target_info)
-                elif model_name in ["BarangayOfficial", "EmergencyContact", "OfficialTab"]:
+                elif model_name in ["BarangayOfficial", "EmergencyContact", "OfficialTab", "Alley"]:
                     target_info = getattr(record, 'name', target_info)
                 elif model_name == "BarangayFAQ":
                     target_info = getattr(record, 'question', target_info)
@@ -2381,6 +2391,52 @@ class BarangayFAQViewSet(viewsets.ModelViewSet):
         if self.action in ['list', 'retrieve']:
             return [permissions.AllowAny()]
         return [IsAdminUser()]
+
+
+class AlleyViewSet(viewsets.ModelViewSet):
+    queryset = Alley.objects.all()
+    serializer_class = AlleySerializer
+
+    def get_permissions(self):
+        if self.action in ['list', 'retrieve']:
+            return [permissions.AllowAny()]
+        if self.action == 'create':
+            return [IsInternalUser()]
+        return [IsAdminUser()]
+
+    def list(self, request, *args, **kwargs):
+        include_inactive = str(request.query_params.get('include_inactive', '')).lower() in ('1', 'true', 'yes')
+        qs = self.get_queryset()
+        if not include_inactive:
+            qs = qs.filter(is_active=True)
+        items = sorted(qs, key=lambda a: (natural_sort_key(a.name), a.id))
+        serializer = self.get_serializer(items, many=True)
+        return Response(serializer.data)
+
+    def perform_update(self, serializer):
+        old_name = serializer.instance.name
+        with transaction.atomic():
+            updated = serializer.save()
+            if updated.name != old_name:
+                Resident.objects.filter(purok__iexact=old_name).update(purok=updated.name)
+                Household.objects.filter(purok__iexact=old_name).update(purok=updated.name)
+
+    def destroy(self, request, *args, **kwargs):
+        instance = self.get_object()
+        resident_refs = Resident.objects.filter(purok__iexact=instance.name).count()
+        household_refs = Household.objects.filter(purok__iexact=instance.name).count()
+        if resident_refs > 0 or household_refs > 0:
+            return Response(
+                {
+                    'error': (
+                        f'Cannot delete "{instance.name}" because it is assigned to '
+                        f'{resident_refs} resident(s) and {household_refs} household(s). '
+                        f'Deactivate it instead.'
+                    )
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        return super().destroy(request, *args, **kwargs)
 
 
 # ==========================================

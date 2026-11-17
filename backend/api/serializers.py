@@ -19,6 +19,7 @@ from .validators import (
 )
 
 from .models import (
+    Alley,
     Announcement, 
     ReadAnnouncement, 
     Household, 
@@ -212,6 +213,9 @@ class ResidentSerializer(serializers.ModelSerializer):
         relationship = data.get('relationship_to_head', getattr(self.instance, 'relationship_to_head', 'Other'))
         validate_single_household_head(household, relationship, exclude_pk=exclude_pk)
 
+        if 'purok' in data and isinstance(data['purok'], str):
+            data['purok'] = normalize_whitespace(data['purok'])
+
         if 'contact_number' in data:
             raw_phone = normalize_whitespace(data.get('contact_number'))
             existing_phone = normalize_whitespace(getattr(self.instance, 'contact_number', '')) if self.instance else ''
@@ -311,11 +315,14 @@ class HouseholdSerializer(GeoFeatureModelSerializer):
         model = Household
         geo_field = 'location'
         fields = [
-            'id', 'address', 'housing_status', 'dwelling_type',
+            'id', 'address', 'purok', 'housing_status', 'dwelling_type',
             'head_of_household', 'member_count', 'residents',
             'is_4ps_beneficiary', 'is_senior_citizen', 'is_pwd', 'is_solo_parent',
             'is_indigenous', 'is_ofw', 'is_out_of_school'
         ]
+
+    def validate_purok(self, value):
+        return normalize_whitespace(value)
 
     def _approved_residents(self, obj):
         return [r for r in obj.residents.all() if r.is_approved]
@@ -588,3 +595,22 @@ class BarangayFAQSerializer(serializers.ModelSerializer):
     class Meta:
         model = BarangayFAQ
         fields = ['id', 'question', 'answer', 'category', 'category_display', 'order', 'is_active', 'created_at', 'updated_at']
+
+
+class AlleySerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Alley
+        fields = ['id', 'name', 'is_active', 'created_at']
+
+    def validate_name(self, value):
+        cleaned = normalize_whitespace(value)
+        if not cleaned:
+            raise serializers.ValidationError('Alley name cannot be empty.')
+        if cleaned.lower() == 'unassigned':
+            raise serializers.ValidationError('"Unassigned" is reserved and cannot be created as an Alley.')
+        qs = Alley.objects.filter(name__iexact=cleaned)
+        if self.instance:
+            qs = qs.exclude(pk=self.instance.pk)
+        if qs.exists():
+            raise serializers.ValidationError(f'Alley "{cleaned}" already exists.')
+        return cleaned

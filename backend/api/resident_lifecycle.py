@@ -5,7 +5,7 @@ from django.db.models import Prefetch
 from django.utils import timezone
 from rest_framework import serializers
 
-from .models import Household, Resident
+from .models import Alley, Household, Resident
 from .serializers import ResidentProfileSerializer, build_household_details
 from .validators import (
     find_duplicate_resident,
@@ -123,6 +123,14 @@ def _extract_household(raw_household):
     return hh
 
 
+def _available_alleys_list():
+    alleys = sorted(
+        Alley.objects.filter(is_active=True),
+        key=lambda a: (natural_sort_key(a.name), a.id),
+    )
+    return [a.name for a in alleys]
+
+
 def _available_households_list():
     households_qs = Household.objects.prefetch_related(
         Prefetch(
@@ -137,14 +145,23 @@ def _available_households_list():
     results = []
     for hh in households_qs:
         residents = getattr(hh, 'approved_residents_list', [])
-        unique_alleys = sorted(
-            {normalize_whitespace(r.purok) for r in residents if normalize_whitespace(r.purok)},
-            key=natural_sort_key,
-        )
+        explicit_purok = normalize_whitespace(getattr(hh, 'purok', ''))
+        resident_alleys = [
+            normalize_whitespace(r.purok)
+            for r in residents
+            if normalize_whitespace(r.purok) and normalize_whitespace(r.purok).lower() != 'unassigned'
+        ]
+        alley_set = set(resident_alleys)
+        if explicit_purok and explicit_purok.lower() != 'unassigned':
+            alley_set.add(explicit_purok)
+        unique_alleys = sorted(alley_set, key=natural_sort_key)
+        primary_alley = explicit_purok or (unique_alleys[0] if len(unique_alleys) == 1 else '')
         results.append({
             'id': hh.id,
             'formatted_id': format_household_id(hh.id),
             'address': hh.address,
+            'purok': explicit_purok,
+            'primary_alley': primary_alley,
             'alleys': unique_alleys,
             'alley_summary': ', '.join(unique_alleys),
             'member_count': len(residents),
@@ -174,6 +191,7 @@ def build_user_profile_payload(user):
     ).filter(pending_user=user).first()
 
     households = _available_households_list()
+    alleys = _available_alleys_list()
 
     if linked_res:
         data = ResidentProfileSerializer(linked_res).data
@@ -195,6 +213,7 @@ def build_user_profile_payload(user):
         else:
             data['request_validated_by_username'] = data.get('validated_by_username')
         data['available_households'] = households
+        data['available_alleys'] = alleys
         return data
 
     if pending_claim:
@@ -232,6 +251,7 @@ def build_user_profile_payload(user):
             'id_picture': pending_img_url,
             'household_details': None,
             'available_households': households,
+            'available_alleys': alleys,
             # Echo back only what the claiming user themselves submitted
             'first_name': updates.get('first_name', ''),
             'middle_name': updates.get('middle_name', ''),
@@ -272,6 +292,7 @@ def build_user_profile_payload(user):
         'approval_type': 'NONE',
         'link_mode': None,
         'available_households': households,
+        'available_alleys': alleys,
     }
 
 
