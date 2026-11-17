@@ -47,7 +47,7 @@ interface UserProfileResponse {
     request_validated_by_username?: string | null;
     approved_by_username?: string | null;
     rejection_reason?: string | null;
-    pending_updates?: Record<string, any>;
+    pending_updates?: Record<string, unknown>;
     id_picture?: string | null;
     pending_id_picture?: string | null;
     household_details?: HouseholdDetails | null;
@@ -215,32 +215,39 @@ export default function Profile() {
 
     const closeDialog = () => setDialog(prev => ({ ...prev, isOpen: false, loading: false }));
 
-    const fetchProfile = async () => {
-        try {
-            const res = await api.get('/api/user/profile/');
-            const data: UserProfileResponse = res.data;
-            setProfile(data);
-            setContactNumber(data.contact_number || '');
-            setEmailAddress(data.email_address || '');
-            if (data.first_name || data.purok) {
-                setFormData(profileToForm(data));
-            } else {
-                setFormData(DEFAULT_FORM);
-            }
-        } catch (err: any) {
-            setDialog({
-                isOpen: true,
-                variant: 'error',
-                title: 'Unable to Load Profile',
-                message: extractApiError(err, 'Failed to fetch your resident profile details.'),
-            });
-        } finally {
-            setLoading(false);
-        }
-    };
-
     useEffect(() => {
-        fetchProfile();
+        let cancelled = false;
+        const loadProfile = async () => {
+            try {
+                const res = await api.get('/api/user/profile/');
+                if (cancelled) return;
+                const data: UserProfileResponse = res.data;
+                setProfile(data);
+                setContactNumber(data.contact_number || '');
+                setEmailAddress(data.email_address || '');
+                if (data.first_name || data.purok) {
+                    setFormData(profileToForm(data));
+                } else {
+                    setFormData(DEFAULT_FORM);
+                }
+            } catch (err: unknown) {
+                if (cancelled) return;
+                setDialog({
+                    isOpen: true,
+                    variant: 'error',
+                    title: 'Unable to Load Profile',
+                    message: extractApiError(err, 'Failed to fetch your resident profile details.'),
+                });
+            } finally {
+                if (!cancelled) {
+                    setLoading(false);
+                }
+            }
+        };
+        loadProfile();
+        return () => {
+            cancelled = true;
+        };
     }, []);
 
     useEffect(() => {
@@ -340,7 +347,7 @@ export default function Profile() {
                     ? `Your details matched existing census record ${res.data.formatted_id}. Your account claim request has been sent to the Barangay Admin's Validation Queue without creating a duplicate record.`
                     : `Your Resident RBI registration (${res.data.formatted_id}) has been submitted to the Barangay Admin's Validation Queue, after which it will be endorsed to the Punong Barangay for final approval.`,
             });
-        } catch (err: any) {
+        } catch (err: unknown) {
             setDialog({
                 isOpen: true,
                 variant: 'error',
@@ -396,7 +403,7 @@ export default function Profile() {
                 title: 'Update Request Submitted',
                 message: `Your profile update request for ${res.data.formatted_id} has been sent to the Barangay Admin's Validation Queue. Your live record remains active while changes are reviewed.`,
             });
-        } catch (err: any) {
+        } catch (err: unknown) {
             setDialog({
                 isOpen: true,
                 variant: 'error',
@@ -435,7 +442,7 @@ export default function Profile() {
                 title: 'Contact Information Saved',
                 message: 'Your mobile number and contact email have been updated immediately.',
             });
-        } catch (err: any) {
+        } catch (err: unknown) {
             setDialog({
                 isOpen: true,
                 variant: 'error',
@@ -465,7 +472,7 @@ export default function Profile() {
                 title: 'Request Cleared',
                 message: 'Your submission or notice has been cleared.',
             });
-        } catch (err: any) {
+        } catch (err: unknown) {
             setDialog({
                 isOpen: true,
                 variant: 'error',

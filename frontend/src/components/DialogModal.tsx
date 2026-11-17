@@ -17,8 +17,7 @@ export interface DialogModalProps {
     onConfirm?: (promptValue?: string) => void | Promise<void>;
 }
 
-export default function DialogModal({
-    isOpen,
+function DialogModalContent({
     variant,
     title,
     message,
@@ -31,19 +30,11 @@ export default function DialogModal({
     loading = false,
     onClose,
     onConfirm,
-}: DialogModalProps) {
+}: Omit<DialogModalProps, 'isOpen'>) {
     const [promptValue, setPromptValue] = useState(initialPromptValue);
     const [promptError, setPromptError] = useState('');
 
     useEffect(() => {
-        if (isOpen) {
-            setPromptValue(initialPromptValue);
-            setPromptError('');
-        }
-    }, [isOpen, initialPromptValue]);
-
-    useEffect(() => {
-        if (!isOpen) return;
         const handleEsc = (e: KeyboardEvent) => {
             if (e.key === 'Escape' && !loading) {
                 onClose();
@@ -51,9 +42,7 @@ export default function DialogModal({
         };
         window.addEventListener('keydown', handleEsc);
         return () => window.removeEventListener('keydown', handleEsc);
-    }, [isOpen, loading, onClose]);
-
-    if (!isOpen) return null;
+    }, [loading, onClose]);
 
     const isActionable = variant === 'confirm' || variant === 'prompt' || Boolean(onConfirm);
 
@@ -144,4 +133,11 @@ export default function DialogModal({
             </div>
         </div>
     );
+}
+
+export default function DialogModal(props: DialogModalProps) {
+    if (!props.isOpen) return null;
+    const { isOpen: _open, ...rest } = props;
+    void _open;
+    return <DialogModalContent key={`${props.variant}-${props.title}`} {...rest} />;
 }

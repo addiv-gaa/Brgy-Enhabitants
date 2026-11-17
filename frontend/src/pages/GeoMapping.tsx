@@ -8,10 +8,13 @@ import 'leaflet/dist/leaflet.css';
 import HouseholdModal, { type HouseholdSaveData } from '../components/HouseholdModal';
 import AssignResidentModal from '../components/AssignResidentModal';
 import ResidentModal, { type ResidentProperties } from '../components/ResidentModal';
+import DialogModal, { type DialogModalProps } from '../components/DialogModal';
+import { extractApiError } from '../utils/errorHelpers';
 
 // --- Types ---
 interface ResidentMini {
     id: number;
+    formatted_id?: string | null;
     first_name: string;
     last_name: string;
     sex: string;
@@ -110,24 +113,24 @@ export default function MappingPage() {
     const [residentToRemove, setResidentToRemove] = useState<any>(null);
     const [pendingResidentData, setPendingResidentData] = useState<any>(null);
     const [isConfirmingResidentSave, setIsConfirmingResidentSave] = useState(false);
+    const [feedbackDialog, setFeedbackDialog] = useState<Omit<DialogModalProps, 'onClose'>>({
+        isOpen: false,
+        variant: 'error',
+        title: '',
+        message: '',
+    });
 
     const auth = useContext(AuthContext);
     const userRole = auth?.user?.role || (auth?.user?.roles && auth?.user?.roles[0]) || '';
     const canEdit = ['ADMIN', 'STAFF', 'CAPTAIN'].includes(userRole.toUpperCase());
 
-    // F-028: Extract friendly error messages instead of raw text
-    const getFriendlyError = (error: any, fallback: string) => {
-        const data = error?.response?.data;
-        if (!data) return error?.message || fallback;
-        if (typeof data === 'string') return data;
-        if (data.error) return data.error;
-        if (data.detail) return data.detail;
-        if (typeof data === 'object') {
-            const firstVal = Object.values(data)[0];
-            if (Array.isArray(firstVal)) return firstVal[0];
-            if (typeof firstVal === 'string') return firstVal;
-        }
-        return fallback;
+    const showErrorDialog = (title: string, error: any, fallback: string) => {
+        setFeedbackDialog({
+            isOpen: true,
+            variant: 'error',
+            title,
+            message: extractApiError(error, fallback),
+        });
     };
 
     const fetchHouseholds = async (query = '') => {
@@ -184,9 +187,8 @@ export default function MappingPage() {
             fetchHouseholds(searchQuery); 
         } catch (error: any) {
             console.error("Failed to save resident", error);
-            const msg = getFriendlyError(error, "Failed to save resident updates.");
-            alert(msg);
             setIsConfirmingResidentSave(false);
+            showErrorDialog("Unable to Update Resident", error, "Failed to save resident updates.");
         }
     };
 
@@ -220,9 +222,8 @@ export default function MappingPage() {
             fetchHouseholds(searchQuery); 
         } catch (error: any) {
             console.error("Network error saving household:", error);
-            const msg = getFriendlyError(error, "Failed to save household.");
-            alert(msg);
             setIsConfirmingSave(false);
+            showErrorDialog("Unable to Save Household", error, "Failed to save household.");
         }
     };
 
@@ -235,9 +236,8 @@ export default function MappingPage() {
             fetchHouseholds(searchQuery);
         } catch (error: any) {
             console.error("Error deleting structure:", error);
-            const msg = getFriendlyError(error, "Failed to delete structure.");
-            alert(msg);
             setHouseholdToDelete(null);
+            showErrorDialog("Unable to Delete Structure", error, "Failed to delete structure.");
         }
     };
 
@@ -260,9 +260,8 @@ export default function MappingPage() {
             }
         } catch (error: any) {
             console.error("Error removing resident:", error);
-            const msg = getFriendlyError(error, "Failed to remove resident from household.");
-            alert(msg);
             setResidentToRemove(null);
+            showErrorDialog("Unable to Unlink Resident", error, "Failed to remove resident from household.");
         }
     };
 
@@ -457,7 +456,7 @@ export default function MappingPage() {
                                         {canEdit && (
                                             <div className="flex flex-wrap gap-2">
                                                 <button onClick={() => setIsAssignModalOpen(true)} className="px-3 py-1.5 bg-green-50 text-green-700 hover:bg-green-100 border border-green-200 rounded-lg text-xs font-semibold transition-colors">
-                                                    + Add Resident
+                                                    + Link Resident
                                                 </button>
                                                 <button onClick={() => { setModalMode('edit'); setIsModalOpen(true); }} className="px-3 py-1.5 bg-white text-gray-700 hover:bg-gray-50 border border-gray-200 rounded-lg text-xs font-semibold transition-colors">
                                                     Edit Structure
@@ -512,7 +511,10 @@ export default function MappingPage() {
                                                     <div key={person.id} className="bg-white border border-gray-100 rounded-lg p-3 hover:border-gray-300 transition-colors shadow-sm relative group">
                                                         <div className="flex justify-between items-start">
                                                             <div>
-                                                                <div className="flex items-center gap-2">
+                                                                <div className="flex items-center gap-2 flex-wrap">
+                                                                    <span className="text-[10px] bg-gray-900 text-white px-1.5 py-0.5 rounded font-mono font-bold">
+                                                                        {person.formatted_id || `RES-${String(person.id).padStart(5, '0')}`}
+                                                                    </span>
                                                                     <p className="font-bold text-gray-900 text-sm">{person.first_name} {person.last_name}</p>
                                                                     {person.relationship_to_head === 'Head' && (
                                                                         <span className="text-[9px] bg-emerald-100 text-emerald-800 px-1.5 py-0.5 rounded border border-emerald-200 font-bold uppercase tracking-wider">Head</span>
@@ -692,6 +694,7 @@ export default function MappingPage() {
 
             {isResidentEditOpen && editingResident && (
                 <ResidentModal 
+                    key={editingResident.id ?? 'edit'}
                     mode="edit"
                     resident={editingResident}
                     households={households.map(h => ({
@@ -710,6 +713,11 @@ export default function MappingPage() {
                     }}
                 />
             )}
+
+            <DialogModal
+                {...feedbackDialog}
+                onClose={() => setFeedbackDialog(prev => ({ ...prev, isOpen: false }))}
+            />
         </div>
     );
 }

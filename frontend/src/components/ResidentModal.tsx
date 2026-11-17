@@ -1,7 +1,9 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState } from 'react';
+import ProtectedImage from './ProtectedImage';
 
 export interface ResidentProperties {
     id?: number;
+    formatted_id?: string | null;
     inhabitant_type: string;
     first_name: string;
     last_name: string;
@@ -22,6 +24,7 @@ export interface ResidentProperties {
     purok: string;
     relationship_to_head: string;
     household: number | null;
+    household_notes?: string | null;
     is_registered_voter: boolean;
     is_4ps_beneficiary: boolean;
     is_senior_citizen: boolean;
@@ -31,10 +34,23 @@ export interface ResidentProperties {
     is_ofw: boolean;
     is_out_of_school: boolean;
     employment_status: string;
+    is_approved?: boolean;
+    is_validated?: boolean;
+    validated_by_username?: string | null;
+    approved_by_username?: string | null;
+    submitted_by_username?: string | null;
+    linked_username?: string | null;
+    pending_user_username?: string | null;
+    request_status?: string;
+    approval_type?: string;
+    rejection_reason?: string | null;
+    id_picture?: string | null;
+    pending_id_picture?: string | null;
+    pending_updates?: Record<string, unknown>;
 }
 
 interface ModalProps {
-    mode: 'add' | 'edit' | 'view';
+    mode: 'edit' | 'view';
     resident: ResidentProperties | null;
     households: { id: number; address: string }[];
     onClose: () => void;
@@ -62,6 +78,7 @@ const DEFAULT_FORM_STATE: ResidentProperties = {
     purok: '',
     relationship_to_head: 'Head',
     household: null,
+    household_notes: '',
     is_registered_voter: false,
     is_4ps_beneficiary: false,
     is_senior_citizen: false,
@@ -73,28 +90,54 @@ const DEFAULT_FORM_STATE: ResidentProperties = {
     employment_status: 'Not in Labor Force',
 };
 
-export default function ResidentModal({ mode, resident, households, onClose, onSave }: ModalProps) {
-    const [formData, setFormData] = useState<ResidentProperties>(DEFAULT_FORM_STATE);
-    const isViewOnly = mode === 'view';
+const REQUEST_TYPE_LABELS: Record<string, string> = {
+    NEW: 'New Registration',
+    CLAIM: 'Account Claim',
+    UPDATE: 'Profile Update Request',
+    IMPORT: 'Excel Import',
+};
 
-    useEffect(() => {
-        if (resident) {
-            setFormData({ ...DEFAULT_FORM_STATE, ...resident });
-        } else {
-            setFormData(DEFAULT_FORM_STATE);
-        }
-    }, [resident]);
+const PENDING_FIELD_LABELS: Record<string, string> = {
+    inhabitant_type: 'Inhabitant Type',
+    civil_status: 'Civil Status',
+    occupation: 'Occupation',
+    employment_status: 'Employment Status',
+    highest_education: 'Highest Education',
+    contact_number: 'Contact Number',
+    email_address: 'Email Address',
+    purok: 'Alley',
+    household: 'Household ID',
+    relationship_to_head: 'Relationship to Head',
+    household_notes: 'Household / Address Notes',
+    is_registered_voter: 'Registered Voter',
+    is_4ps_beneficiary: '4Ps Beneficiary',
+    is_senior_citizen: 'Senior Citizen',
+    is_pwd: 'PWD',
+    is_solo_parent: 'Solo Parent',
+    is_indigenous: 'Indigenous Person',
+    is_ofw: 'OFW',
+    is_out_of_school: 'Out of School',
+};
+
+export default function ResidentModal({ mode, resident, households, onClose, onSave }: ModalProps) {
+    const [formData, setFormData] = useState<ResidentProperties>(() =>
+        resident ? { ...DEFAULT_FORM_STATE, ...resident } : DEFAULT_FORM_STATE
+    );
+    const isViewOnly = mode === 'view';
 
     const handleChange = (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => {
         const { name, value, type } = e.target;
-        
+
         if (type === 'checkbox') {
             const checked = (e.target as HTMLInputElement).checked;
             setFormData((prev) => ({ ...prev, [name]: checked }));
         } else {
             setFormData((prev) => {
-                const newData = { ...prev, [name]: value };
-                
+                const newData: ResidentProperties = {
+                    ...prev,
+                    [name]: name === 'household' ? (value ? Number(value) : null) : value,
+                };
+
                 // Automatically check Senior Citizen if birthdate makes them 60+
                 if (name === 'birth_date' && value) {
                     const today = new Date();
@@ -106,7 +149,7 @@ export default function ResidentModal({ mode, resident, households, onClose, onS
                     }
                     newData.is_senior_citizen = age >= 60;
                 }
-                
+
                 return newData;
             });
         }
@@ -117,24 +160,92 @@ export default function ResidentModal({ mode, resident, households, onClose, onS
         onSave(formData);
     };
 
+    const displayPk = resident?.formatted_id || (resident?.id ? `RES-${String(resident.id).padStart(5, '0')}` : null);
+    const reqType = resident?.approval_type && resident.approval_type !== 'NONE' ? resident.approval_type : null;
+    const pendingUpdates = resident?.pending_updates || {};
+    const hasPendingUpdates = Boolean(reqType && ['CLAIM', 'UPDATE'].includes(reqType) && Object.keys(pendingUpdates).length > 0);
+    const previewIdImage = resident?.pending_id_picture || resident?.id_picture;
+
     const inputClass = `w-full border border-gray-300 rounded-md p-2 text-sm focus:outline-none focus:ring-1 focus:ring-green-500 ${isViewOnly ? 'bg-gray-50 text-gray-500 cursor-not-allowed' : 'bg-white'}`;
-    const labelClass = "block text-xs font-bold text-gray-600 uppercase tracking-wider mb-1";
-    const sectionHeaderClass = "text-sm font-bold text-gray-800 border-b border-gray-200 pb-2 mb-4 mt-6 uppercase tracking-wide";
+    const labelClass = 'block text-xs font-bold text-gray-600 uppercase tracking-wider mb-1';
+    const sectionHeaderClass = 'text-sm font-bold text-gray-800 border-b border-gray-200 pb-2 mb-4 mt-6 uppercase tracking-wide';
+
+    const householdMap = new Map(households.map(h => [h.id, h.address]));
+
+    const formatPendingValue = (key: string, val: unknown): string => {
+        if (typeof val === 'boolean') return val ? 'Yes' : 'No';
+        if (key === 'household') {
+            if (!val) return 'None';
+            const num = Number(val);
+            return `HH-${String(num).padStart(5, '0')} (${householdMap.get(num) || 'Mapped Structure'})`;
+        }
+        if (val === null || val === undefined || val === '') return '—';
+        return String(val);
+    };
 
     return (
         <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/50 backdrop-blur-sm p-4">
             <div className="bg-white rounded-xl shadow-2xl w-full max-w-4xl max-h-[90dvh] flex flex-col overflow-hidden">
-                
-                <div className="px-4 sm:px-6 py-3.5 sm:py-4 border-b border-gray-200 flex justify-between items-center bg-gray-50">
-                    <h2 className="text-lg sm:text-xl font-bold text-gray-800">
-                        {mode === 'add' ? 'Add New Resident' : mode === 'edit' ? 'Edit Resident Profile' : 'Resident Details'}
-                    </h2>
+
+                <div className="px-4 sm:px-6 py-3.5 sm:py-4 border-b border-gray-200 flex justify-between items-start gap-3 bg-gray-50">
+                    <div>
+                        <div className="flex flex-wrap items-center gap-2">
+                            <h2 className="text-lg sm:text-xl font-bold text-gray-800">
+                                {mode === 'edit' ? 'Edit Resident Profile' : 'Resident Details'}
+                            </h2>
+                            {displayPk && (
+                                <span className="px-2.5 py-0.5 rounded-md bg-gray-900 text-white text-xs font-bold font-mono">
+                                    {displayPk}
+                                </span>
+                            )}
+                            {reqType && (
+                                <span className="px-2.5 py-0.5 rounded-full bg-indigo-100 text-indigo-800 text-xs font-bold border border-indigo-200">
+                                    {REQUEST_TYPE_LABELS[reqType] || reqType}
+                                </span>
+                            )}
+                        </div>
+                        {resident && (
+                            <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-gray-600 mt-1.5">
+                                <span>
+                                    Account: <strong>{resident.linked_username ? `@${resident.linked_username}` : resident.pending_user_username ? `@${resident.pending_user_username} (Claiming)` : 'Unlinked Census'}</strong>
+                                </span>
+                                <span>
+                                    Validated By: <strong>{resident.validated_by_username || 'Pending'}</strong>
+                                </span>
+                                <span>
+                                    Approved By: <strong>{resident.approved_by_username || 'Pending'}</strong>
+                                </span>
+                            </div>
+                        )}
+                    </div>
                     <button onClick={onClose} className="text-gray-400 hover:text-gray-600 font-bold text-xl px-2">&times;</button>
                 </div>
 
                 <div className="flex-1 overflow-y-auto p-4 sm:p-6 bg-white">
+                    {hasPendingUpdates && (
+                        <div className="mb-6 bg-indigo-50 border border-indigo-200 rounded-xl p-4">
+                            <h3 className="text-xs font-bold text-indigo-900 uppercase tracking-wider mb-2">
+                                {reqType === 'CLAIM'
+                                    ? `Submitted Account Claim Details (Applicant: @${resident?.pending_user_username || 'resident'})`
+                                    : 'Proposed Profile Update Changes'}
+                            </h3>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                                {Object.entries(pendingUpdates).map(([key, val]) => {
+                                    if (val === '' || val === null || val === undefined) return null;
+                                    const label = PENDING_FIELD_LABELS[key] || key.replace(/_/g, ' ');
+                                    return (
+                                        <div key={key} className="bg-white rounded-md p-2 border border-indigo-100 flex justify-between gap-2">
+                                            <span className="font-bold text-gray-600 capitalize">{label}:</span>
+                                            <span className="font-semibold text-indigo-900 text-right">{formatPendingValue(key, val)}</span>
+                                        </div>
+                                    );
+                                })}
+                            </div>
+                        </div>
+                    )}
+
                     <form id="resident-form" onSubmit={handleSubmit} className="space-y-4">
-                        
+
                         <h3 className="text-sm font-bold text-gray-800 border-b border-gray-200 pb-2 mb-4 uppercase tracking-wide">Personal Information</h3>
                         <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
                             <div className="md:col-span-1">
@@ -199,7 +310,7 @@ export default function ResidentModal({ mode, resident, households, onClose, onS
                             </div>
                         </div>
 
-                        <h3 className={sectionHeaderClass}>Contact & Demographics</h3>
+                        <h3 className={sectionHeaderClass}>Contact &amp; Demographics</h3>
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                             <div>
                                 <label className={labelClass}>Contact Number</label>
@@ -230,20 +341,20 @@ export default function ResidentModal({ mode, resident, households, onClose, onS
                         <h3 className={sectionHeaderClass}>Family Background</h3>
                         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                             <div>
-                                <label className={labelClass}>Mother's First Name</label>
+                                <label className={labelClass}>Mother&apos;s First Name</label>
                                 <input type="text" name="mothers_first_name" value={formData.mothers_first_name} onChange={handleChange} disabled={isViewOnly} className={inputClass} />
                             </div>
                             <div>
-                                <label className={labelClass}>Mother's Middle Name</label>
+                                <label className={labelClass}>Mother&apos;s Middle Name</label>
                                 <input type="text" name="mothers_middle_name" value={formData.mothers_middle_name} onChange={handleChange} disabled={isViewOnly} className={inputClass} />
                             </div>
                             <div>
-                                <label className={labelClass}>Mother's Last/Maiden Name</label>
+                                <label className={labelClass}>Mother&apos;s Last/Maiden Name</label>
                                 <input type="text" name="mothers_last_name" value={formData.mothers_last_name} onChange={handleChange} disabled={isViewOnly} className={inputClass} />
                             </div>
                         </div>
 
-                        <h3 className={sectionHeaderClass}>Address & Household</h3>
+                        <h3 className={sectionHeaderClass}>Address &amp; Household</h3>
                         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                             <div>
                                 <label className={labelClass}>Alley *</label>
@@ -254,7 +365,7 @@ export default function ResidentModal({ mode, resident, households, onClose, onS
                                 <select name="household" value={formData.household || ''} onChange={handleChange} disabled={isViewOnly} className={inputClass}>
                                     <option value="">-- No Household --</option>
                                     {households.map(h => (
-                                        <option key={h.id} value={h.id}>{h.address}</option>
+                                        <option key={h.id} value={h.id}>HH-{String(h.id).padStart(5, '0')} &mdash; {h.address}</option>
                                     ))}
                                 </select>
                             </div>
@@ -269,11 +380,14 @@ export default function ResidentModal({ mode, resident, households, onClose, onS
                                     <option value="Other">Other / Non-Relative</option>
                                 </select>
                             </div>
+                            <div className="md:col-span-3">
+                                <label className={labelClass}>Resident Address / Household Notes</label>
+                                <input type="text" name="household_notes" value={formData.household_notes || ''} onChange={handleChange} disabled={isViewOnly} placeholder="Submitted street / house address or head of household reference" className={inputClass} />
+                            </div>
                         </div>
 
                         <h3 className={sectionHeaderClass}>Sector / Vulnerability Group</h3>
                         <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-3 sm:gap-4 bg-gray-50 p-3.5 sm:p-4 rounded-lg border border-gray-200">
-                            {/* FIXED ALL CHECKBOX NAMES */}
                             <label className="flex items-center gap-2 cursor-pointer">
                                 <input type="checkbox" name="is_4ps_beneficiary" checked={formData.is_4ps_beneficiary} onChange={handleChange} disabled={isViewOnly} className="w-4 h-4 text-green-600 rounded" />
                                 <span className="text-sm font-medium text-gray-700">4Ps Beneficiary</span>
@@ -304,6 +418,11 @@ export default function ResidentModal({ mode, resident, households, onClose, onS
                             </label>
                         </div>
 
+                        <h3 className={sectionHeaderClass}>Valid ID / Proof of Residency</h3>
+                        <div className="max-w-sm">
+                            <ProtectedImage src={previewIdImage} alt="Resident Valid ID" />
+                        </div>
+
                     </form>
                 </div>
 
@@ -313,7 +432,7 @@ export default function ResidentModal({ mode, resident, households, onClose, onS
                     </button>
                     {!isViewOnly && (
                         <button type="submit" form="resident-form" className="px-5 py-2 text-sm font-bold text-white bg-green-600 rounded-md hover:bg-green-700 shadow-sm">
-                            Save Resident
+                            Save Changes
                         </button>
                     )}
                 </div>

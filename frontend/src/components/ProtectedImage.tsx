@@ -34,21 +34,16 @@ export default function ProtectedImage({
     expandable = true,
     emptyText = 'No ID or proof of residency image attached.',
 }: ProtectedImageProps) {
-    const [blobUrl, setBlobUrl] = useState<string | null>(null);
-    const [loading, setLoading] = useState(false);
-    const [loadError, setLoadError] = useState(false);
+    const isDirect = Boolean(src && (src.startsWith('blob:') || src.startsWith('data:')));
+    const [fetched, setFetched] = useState<{ src: string; url: string | null; error: boolean }>({
+        src: '',
+        url: null,
+        error: false,
+    });
     const [isExpanded, setIsExpanded] = useState(false);
 
     useEffect(() => {
-        if (!src) {
-            setBlobUrl(null);
-            setLoadError(false);
-            return;
-        }
-
-        if (src.startsWith('blob:') || src.startsWith('data:')) {
-            setBlobUrl(src);
-            setLoadError(false);
+        if (!src || isDirect) {
             return;
         }
 
@@ -56,23 +51,16 @@ export default function ProtectedImage({
         let createdUrl: string | null = null;
 
         const fetchImage = async () => {
-            setLoading(true);
-            setLoadError(false);
             try {
                 const mediaPath = resolveMediaPath(src);
                 const res = await api.get(mediaPath, { responseType: 'blob' });
                 if (!cancelled) {
                     createdUrl = URL.createObjectURL(res.data);
-                    setBlobUrl(createdUrl);
+                    setFetched({ src, url: createdUrl, error: false });
                 }
             } catch {
                 if (!cancelled) {
-                    setLoadError(true);
-                    setBlobUrl(null);
-                }
-            } finally {
-                if (!cancelled) {
-                    setLoading(false);
+                    setFetched({ src, url: null, error: true });
                 }
             }
         };
@@ -85,7 +73,7 @@ export default function ProtectedImage({
                 URL.revokeObjectURL(createdUrl);
             }
         };
-    }, [src]);
+    }, [src, isDirect]);
 
     if (!src) {
         return (
@@ -95,7 +83,11 @@ export default function ProtectedImage({
         );
     }
 
-    if (loading) {
+    const displayUrl = isDirect ? src : fetched.src === src ? fetched.url : null;
+    const isLoading = !isDirect && fetched.src !== src;
+    const hasError = !isDirect && fetched.src === src && fetched.error;
+
+    if (isLoading) {
         return (
             <div className="p-6 rounded-lg border border-gray-200 bg-gray-50 text-xs text-gray-500 text-center animate-pulse">
                 Loading verification document...
@@ -103,7 +95,7 @@ export default function ProtectedImage({
         );
     }
 
-    if (loadError || !blobUrl) {
+    if (hasError || !displayUrl) {
         return (
             <div className="p-4 rounded-lg border border-red-200 bg-red-50 text-xs text-red-600 text-center">
                 Unable to preview protected verification image.
@@ -115,7 +107,7 @@ export default function ProtectedImage({
         <>
             <div className="relative group">
                 <img
-                    src={blobUrl}
+                    src={displayUrl}
                     alt={alt}
                     onClick={expandable ? () => setIsExpanded(true) : undefined}
                     className={`${className} ${expandable ? 'cursor-zoom-in hover:opacity-95 transition-opacity' : ''}`}
@@ -144,7 +136,7 @@ export default function ProtectedImage({
                         >
                             Close Preview &times;
                         </button>
-                        <img src={blobUrl} alt={alt} className="max-h-[82dvh] max-w-full rounded-xl shadow-2xl bg-white" />
+                        <img src={displayUrl} alt={alt} className="max-h-[82dvh] max-w-full rounded-xl shadow-2xl bg-white" />
                     </div>
                 </div>
             )}

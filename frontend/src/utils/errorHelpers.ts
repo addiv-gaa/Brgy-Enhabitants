@@ -1,25 +1,25 @@
-export function extractApiError(error: any, fallback = 'An unexpected error occurred.'): string {
-    const data = error?.response?.data;
-    if (!data) {
-        return error?.message || fallback;
-    }
-    if (typeof data === 'string') {
-        return data;
-    }
-    if (typeof data.error === 'string') {
-        return data.error;
-    }
-    if (typeof data.detail === 'string') {
-        return data.detail;
-    }
-    if (typeof data === 'object') {
-        for (const val of Object.values(data)) {
-            if (Array.isArray(val) && typeof val[0] === 'string') {
-                return val[0];
+export function extractApiError(error: unknown, fallback = 'An unexpected error occurred.'): string {
+    if (error && typeof error === 'object') {
+        const maybeAxios = error as { response?: { data?: unknown }; message?: unknown };
+        const data = maybeAxios.response?.data;
+        if (typeof data === 'string') {
+            return data;
+        }
+        if (data && typeof data === 'object') {
+            const record = data as Record<string, unknown>;
+            if (typeof record.error === 'string') return record.error;
+            if (typeof record.detail === 'string') return record.detail;
+            for (const val of Object.values(record)) {
+                if (Array.isArray(val) && typeof val[0] === 'string') {
+                    return val[0];
+                }
+                if (typeof val === 'string') {
+                    return val;
+                }
             }
-            if (typeof val === 'string') {
-                return val;
-            }
+        }
+        if (typeof maybeAxios.message === 'string') {
+            return maybeAxios.message;
         }
     }
     return fallback;
