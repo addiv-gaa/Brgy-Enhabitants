@@ -169,3 +169,38 @@ def validate_single_household_head(household, relationship_to_head, exclude_pk=N
                     f"({req.first_name} {req.last_name}, {format_resident_id(req.id)})."
                 )
             })
+
+
+PH_MOBILE_REGEX = re.compile(r'^09\d{9}$')
+
+
+def natural_sort_key(value):
+    """Returns a case-insensitive natural alphanumeric sort key tuple."""
+    text = normalize_whitespace(value)
+    if not text:
+        return ()
+    return tuple(
+        (0, int(part)) if part.isdigit() else (1, part.lower())
+        for part in re.split(r'(\d+)', text)
+        if part
+    )
+
+
+def validate_ph_mobile_number(value, *, required=False, field_name='contact_number'):
+    """
+    Validates strict 11-digit Philippine mobile numbers starting with '09' (09XXXXXXXXX).
+    Returns the cleaned 11-digit string (or '' when optional and blank).
+    """
+    cleaned = normalize_whitespace(value)
+    if not cleaned:
+        if required:
+            raise serializers.ValidationError({
+                field_name: 'Please enter an 11-digit mobile number starting with 09 (e.g., 09171234567).'
+            })
+        return ''
+
+    if not PH_MOBILE_REGEX.fullmatch(cleaned):
+        raise serializers.ValidationError({
+            field_name: 'Mobile number must be exactly 11 numeric digits starting with 09 (e.g., 09171234567).'
+        })
+    return cleaned

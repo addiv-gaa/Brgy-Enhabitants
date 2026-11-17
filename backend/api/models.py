@@ -423,6 +423,7 @@ class OfficialTab(models.Model):
 
 class BarangayOfficial(models.Model):
     tab = models.ForeignKey(OfficialTab, on_delete=models.SET_NULL, null=True, blank=True, related_name='officials')
+    committee_tabs = models.ManyToManyField(OfficialTab, blank=True, related_name='committee_officials')
     name = models.CharField(max_length=255)
     position = models.CharField(max_length=100)
     committee = models.CharField(max_length=255, blank=True, null=True)

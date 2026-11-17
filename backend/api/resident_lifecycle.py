@@ -1,6 +1,7 @@
 import datetime
 import os
 from django.db import transaction
+from django.db.models import Prefetch
 from django.utils import timezone
 from rest_framework import serializers
 
@@ -10,7 +11,9 @@ from .validators import (
     find_duplicate_resident,
     format_household_id,
     format_resident_id,
+    natural_sort_key,
     normalize_whitespace,
+    validate_ph_mobile_number,
     validate_single_household_head,
 )
 
@@ -121,14 +124,40 @@ def _extract_household(raw_household):
 
 
 def _available_households_list():
-    return [
-        {
+    households_qs = Household.objects.prefetch_related(
+        Prefetch(
+            'residents',
+            queryset=Resident.objects.filter(
+                is_approved=True,
+            ).only('id', 'household_id', 'purok'),
+            to_attr='approved_residents_list',
+        )
+    ).all()
+
+    results = []
+    for hh in households_qs:
+        residents = getattr(hh, 'approved_residents_list', [])
+        unique_alleys = sorted(
+            {normalize_whitespace(r.purok) for r in residents if normalize_whitespace(r.purok)},
+            key=natural_sort_key,
+        )
+        results.append({
             'id': hh.id,
             'formatted_id': format_household_id(hh.id),
             'address': hh.address,
-        }
-        for hh in Household.objects.order_by('address', 'id')
-    ]
+            'alleys': unique_alleys,
+            'alley_summary': ', '.join(unique_alleys),
+            'member_count': len(residents),
+        })
+
+    results.sort(
+        key=lambda item: (
+            natural_sort_key(item['address']),
+            natural_sort_key(item['formatted_id']),
+            item['id'],
+        )
+    )
+    return results
 
 
 def build_user_profile_payload(user):
@@ -263,7 +292,7 @@ def _collect_submission_fields(data, user, birth_date_obj):
         'citizenship': normalize_whitespace(data.get('citizenship') or 'Filipino') or 'Filipino',
         'sex': normalize_whitespace(data.get('sex') or 'Male').capitalize() or 'Male',
         'is_registered_voter': parse_bool(data.get('is_registered_voter')),
-        'contact_number': normalize_whitespace(data.get('contact_number')),
+        'contact_number': validate_ph_mobile_number(data.get('contact_number'), required=True, field_name='contact_number'),
         'email_address': normalize_whitespace(data.get('email_address') or user.email),
         'purok': normalize_whitespace(data.get('purok')),
         'occupation': normalize_whitespace(data.get('occupation')),
@@ -468,7 +497,11 @@ def patch_verified_resident_profile(user, data, uploaded_file=None):
     if not request_update:
         updated = False
         if 'contact_number' in data and data.get('contact_number') is not None:
-            resident.contact_number = normalize_whitespace(data.get('contact_number'))
+            resident.contact_number = validate_ph_mobile_number(
+                data.get('contact_number'),
+                required=True,
+                field_name='contact_number',
+            )
             updated = True
         if 'email_address' in data and data.get('email_address') is not None:
             resident.email_address = normalize_whitespace(data.get('email_address'))
@@ -497,6 +530,8 @@ def patch_verified_resident_profile(user, data, uploaded_file=None):
         raw_val = data.get(field)
         if field in BOOLEAN_FIELDS:
             updates[field] = parse_bool(raw_val)
+        elif field == 'contact_number':
+            updates[field] = validate_ph_mobile_number(raw_val, required=True, field_name='contact_number')
         else:
             updates[field] = normalize_whitespace(raw_val)
 

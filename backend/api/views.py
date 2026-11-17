@@ -2260,7 +2260,12 @@ class OfficialTabViewSet(viewsets.ModelViewSet):
 
 
 class BarangayOfficialViewSet(viewsets.ModelViewSet):
-    queryset = BarangayOfficial.objects.select_related('tab').all().order_by('order', 'id')
+    queryset = (
+        BarangayOfficial.objects.select_related('tab')
+        .prefetch_related('committee_tabs')
+        .all()
+        .order_by('order', 'id')
+    )
     serializer_class = BarangayOfficialSerializer
     
     def get_permissions(self):
@@ -2272,7 +2277,7 @@ class BarangayOfficialViewSet(viewsets.ModelViewSet):
         qs = super().get_queryset()
         tab_id = self.request.query_params.get('tab')
         if tab_id:
-            qs = qs.filter(tab_id=tab_id)
+            qs = qs.filter(Q(tab_id=tab_id) | Q(committee_tabs__id=tab_id)).distinct()
         return qs
 
 

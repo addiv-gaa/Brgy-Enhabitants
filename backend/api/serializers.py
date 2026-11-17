@@ -1,4 +1,5 @@
 import datetime
+from django.db.models import Q
 from django.utils import timezone
 from django.contrib.auth.models import User
 from rest_framework import serializers
@@ -9,8 +10,10 @@ from .validators import (
     find_duplicate_resident,
     format_household_id,
     format_resident_id,
+    natural_sort_key,
     normalize_compare,
     normalize_whitespace,
+    validate_ph_mobile_number,
     validate_single_household_head,
 )
 
@@ -206,6 +209,12 @@ class ResidentSerializer(serializers.ModelSerializer):
         household = data.get('household', getattr(self.instance, 'household', None))
         relationship = data.get('relationship_to_head', getattr(self.instance, 'relationship_to_head', 'Other'))
         validate_single_household_head(household, relationship, exclude_pk=exclude_pk)
+
+        if 'contact_number' in data:
+            raw_phone = normalize_whitespace(data.get('contact_number'))
+            existing_phone = normalize_whitespace(getattr(self.instance, 'contact_number', '')) if self.instance else ''
+            if not self.instance or raw_phone != existing_phone:
+                data['contact_number'] = validate_ph_mobile_number(raw_phone, required=False, field_name='contact_number')
 
         return data
 
@@ -414,18 +423,65 @@ class AiQueryStatisticSerializer(serializers.ModelSerializer):
         # We include 'created_at' as it's required for the chart's monthly buckets
         fields = ['id', 'user', 'prompt', 'response', 'created_at']
 class OfficialTabSerializer(serializers.ModelSerializer):
-    officials_count = serializers.IntegerField(source='officials.count', read_only=True)
+    officials_count = serializers.SerializerMethodField()
 
     class Meta:
         model = OfficialTab
         fields = ['id', 'name', 'description', 'order', 'is_active', 'officials_count', 'created_at']
 
+    def get_officials_count(self, obj):
+        return BarangayOfficial.objects.filter(Q(tab=obj) | Q(committee_tabs=obj)).distinct().count()
+
+
 class BarangayOfficialSerializer(serializers.ModelSerializer):
     tab_name = serializers.ReadOnlyField(source='tab.name')
+    committee_tabs = serializers.PrimaryKeyRelatedField(
+        many=True,
+        queryset=OfficialTab.objects.all(),
+        required=False,
+    )
+    committee_tab_names = serializers.SerializerMethodField()
 
     class Meta:
         model = BarangayOfficial
         fields = '__all__'
+
+    def get_committee_tab_names(self, obj):
+        tabs = sorted(obj.committee_tabs.all(), key=lambda t: (natural_sort_key(t.name), t.id))
+        return [{'id': t.id, 'name': t.name} for t in tabs]
+
+    def validate_contact_number(self, value):
+        return validate_ph_mobile_number(value, required=False, field_name='contact_number')
+
+    def to_internal_value(self, data):
+        # Support FormData clearing all committee_tabs when committee_tabs_submitted=1 is sent without keys
+        raw_submitted = data.get('committee_tabs_submitted') if hasattr(data, 'get') else None
+        submitted_flag = str(raw_submitted or '').strip().lower() in ('1', 'true', 'yes')
+        if submitted_flag and hasattr(data, 'getlist'):
+            mutable = data.copy()
+            clean_ids = [val for val in mutable.getlist('committee_tabs') if str(val).strip() != '']
+            mutable.setlist('committee_tabs', clean_ids)
+            data = mutable
+        return super().to_internal_value(data)
+
+    def _sync_committee_label(self, instance):
+        tabs = sorted(instance.committee_tabs.all(), key=lambda t: (natural_sort_key(t.name), t.id))
+        instance.committee = ', '.join(t.name for t in tabs if t.name)
+        instance.save(update_fields=['committee'])
+
+    def create(self, validated_data):
+        committee_tabs_provided = 'committee_tabs' in validated_data
+        instance = super().create(validated_data)
+        if committee_tabs_provided:
+            self._sync_committee_label(instance)
+        return instance
+
+    def update(self, instance, validated_data):
+        committee_tabs_provided = 'committee_tabs' in validated_data
+        instance = super().update(instance, validated_data)
+        if committee_tabs_provided:
+            self._sync_committee_label(instance)
+        return instance
 
 
 class BarangayFAQSerializer(serializers.ModelSerializer):
