@@ -5,6 +5,15 @@ from rest_framework import serializers
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 from rest_framework_gis.serializers import GeoFeatureModelSerializer
 
+from .validators import (
+    find_duplicate_resident,
+    format_household_id,
+    format_resident_id,
+    normalize_compare,
+    normalize_whitespace,
+    validate_single_household_head,
+)
+
 from .models import (
     Announcement, 
     ReadAnnouncement, 
@@ -93,48 +102,190 @@ class AnnouncementSerializer(serializers.ModelSerializer):
         return ReadAnnouncement.objects.filter(user=user, announcement=obj).exists()
 
 
+def build_household_details(household):
+    """Returns a unified summary of a Household and its officially approved members."""
+    if not household:
+        return None
+    approved_members = list(household.residents.filter(is_approved=True))
+    approved_members.sort(key=lambda m: (0 if m.relationship_to_head == 'Head' else 1, m.last_name or '', m.first_name or '', m.id))
+    head = next((m for m in approved_members if m.relationship_to_head == 'Head'), None)
+    members_data = [
+        {
+            'id': m.id,
+            'formatted_id': format_resident_id(m.id),
+            'first_name': m.first_name,
+            'middle_name': m.middle_name or '',
+            'last_name': m.last_name,
+            'suffix': m.suffix or '',
+            'sex': m.sex,
+            'civil_status': m.civil_status,
+            'relationship_to_head': m.relationship_to_head,
+        }
+        for m in approved_members
+    ]
+    return {
+        'id': household.id,
+        'formatted_id': format_household_id(household.id),
+        'address': household.address,
+        'housing_status': household.housing_status,
+        'dwelling_type': household.dwelling_type,
+        'head_of_household': f"{head.first_name} {head.last_name}" if head else "No Head Assigned",
+        'member_count': len(members_data),
+        'residents': members_data,
+    }
+
+
 class ResidentSerializer(serializers.ModelSerializer):
+    formatted_id = serializers.ReadOnlyField()
+    validated_by_username = serializers.CharField(source='validated_by.username', read_only=True, default=None)
+    approved_by_username = serializers.CharField(source='approved_by.username', read_only=True, default=None)
+    submitted_by_username = serializers.CharField(source='submitted_by.username', read_only=True, default=None)
+    linked_username = serializers.CharField(source='user.username', read_only=True, default=None)
+    pending_user_username = serializers.CharField(source='pending_user.username', read_only=True, default=None)
+    household_details = serializers.SerializerMethodField()
+
     class Meta:
         model = Resident
         fields = '__all__'
 
-# --- 2. User-Facing Profile Serializer (Locked Down) ---
+    def get_household_details(self, obj):
+        return build_household_details(obj.household)
+
+    def validate(self, data):
+        for name_field in ('first_name', 'middle_name', 'last_name', 'suffix'):
+            if name_field in data and isinstance(data[name_field], str):
+                data[name_field] = normalize_whitespace(data[name_field])
+
+        first_name = data.get('first_name', getattr(self.instance, 'first_name', ''))
+        middle_name = data.get('middle_name', getattr(self.instance, 'middle_name', ''))
+        last_name = data.get('last_name', getattr(self.instance, 'last_name', ''))
+        suffix = data.get('suffix', getattr(self.instance, 'suffix', ''))
+        birth_date = data.get('birth_date', getattr(self.instance, 'birth_date', None))
+
+        exclude_pk = self.instance.pk if self.instance else None
+        identity_changed = True
+        if self.instance:
+            old_key = (
+                normalize_compare(self.instance.first_name),
+                normalize_compare(self.instance.middle_name),
+                normalize_compare(self.instance.last_name),
+                normalize_compare(self.instance.suffix),
+                self.instance.birth_date,
+            )
+            new_key = (
+                normalize_compare(first_name),
+                normalize_compare(middle_name),
+                normalize_compare(last_name),
+                normalize_compare(suffix),
+                birth_date,
+            )
+            identity_changed = (old_key != new_key)
+
+        if identity_changed or not self.instance:
+            dup = find_duplicate_resident(
+                first_name=first_name,
+                middle_name=middle_name,
+                last_name=last_name,
+                suffix=suffix,
+                birth_date=birth_date,
+                exclude_pk=exclude_pk,
+            )
+            if dup:
+                location_label = (
+                    "the Resident Directory"
+                    if dup.is_approved
+                    else ("the Approval Queue" if dup.request_status == 'PENDING_APPROVAL' else "the Validation Queue")
+                )
+                raise serializers.ValidationError({
+                    "error": (
+                        f"Duplicate record detected: {first_name} {last_name} "
+                        f"({birth_date}) already exists under {format_resident_id(dup.id)} in {location_label}."
+                    )
+                })
+
+        household = data.get('household', getattr(self.instance, 'household', None))
+        relationship = data.get('relationship_to_head', getattr(self.instance, 'relationship_to_head', 'Other'))
+        validate_single_household_head(household, relationship, exclude_pk=exclude_pk)
+
+        return data
+
+
+# --- 2. User-Facing Profile Serializer ---
 class ResidentProfileSerializer(serializers.ModelSerializer):
+    formatted_id = serializers.ReadOnlyField()
+    validated_by_username = serializers.CharField(source='validated_by.username', read_only=True, default=None)
+    approved_by_username = serializers.CharField(source='approved_by.username', read_only=True, default=None)
+    household_details = serializers.SerializerMethodField()
+
     class Meta:
         model = Resident
         fields = [
-            'first_name', 
+            'id',
+            'formatted_id',
+            'inhabitant_type',
+            'first_name',
             'middle_name',
-            'last_name', 
+            'last_name',
             'suffix',
-            'birth_date', 
-            'civil_status', 
-            'sex', 
-            'contact_number', 
+            'birth_date',
+            'birth_place',
+            'civil_status',
+            'citizenship',
+            'sex',
+            'is_registered_voter',
+            'contact_number',
+            'email_address',
             'purok',
             'occupation',
-            'id_picture'
+            'employment_status',
+            'highest_education',
+            'mothers_first_name',
+            'mothers_middle_name',
+            'mothers_last_name',
+            'household',
+            'relationship_to_head',
+            'household_notes',
+            'household_details',
+            'id_picture',
+            'pending_id_picture',
+            'is_4ps_beneficiary',
+            'is_senior_citizen',
+            'is_pwd',
+            'is_solo_parent',
+            'is_indigenous',
+            'is_ofw',
+            'is_out_of_school',
+            'is_approved',
+            'is_validated',
+            'validated_by_username',
+            'approved_by_username',
+            'request_status',
+            'approval_type',
+            'pending_updates',
+            'rejection_reason',
         ]
-        # Protect official data from being changed via the web form directly
-        read_only_fields = [
-            'first_name', 'middle_name', 'last_name', 'suffix',
-            'birth_date', 'civil_status', 'sex', 'purok',
-            'occupation', 'id_picture'
-        ]
+        read_only_fields = fields
+
+    def get_household_details(self, obj):
+        return build_household_details(obj.household)
+
 
 # --- 3. Mini Resident Serializer (Nested inside the Map Details Panel) ---
 class ResidentMiniSerializer(serializers.ModelSerializer):
+    formatted_id = serializers.ReadOnlyField()
+
     class Meta:
         model = Resident
         fields = [
-            'id', 'first_name', 'last_name', 'sex', 'civil_status', 'relationship_to_head',
+            'id', 'formatted_id', 'first_name', 'last_name', 'sex', 'civil_status', 'relationship_to_head',
             'is_4ps_beneficiary', 'is_senior_citizen', 'is_pwd', 'is_solo_parent',
             'is_indigenous', 'is_ofw', 'is_out_of_school'
         ]
-    
+
+
 class HouseholdSerializer(GeoFeatureModelSerializer):
-    residents = ResidentMiniSerializer(many=True, read_only=True)
-    
+    residents = serializers.SerializerMethodField()
+
     head_of_household = serializers.SerializerMethodField()
     member_count = serializers.SerializerMethodField()
     is_4ps_beneficiary = serializers.SerializerMethodField()
@@ -147,43 +298,49 @@ class HouseholdSerializer(GeoFeatureModelSerializer):
 
     class Meta:
         model = Household
-        geo_field = 'location' 
+        geo_field = 'location'
         fields = [
-            'id', 'address', 'housing_status', 'dwelling_type', 
+            'id', 'address', 'housing_status', 'dwelling_type',
             'head_of_household', 'member_count', 'residents',
             'is_4ps_beneficiary', 'is_senior_citizen', 'is_pwd', 'is_solo_parent',
             'is_indigenous', 'is_ofw', 'is_out_of_school'
         ]
 
+    def _approved_residents(self, obj):
+        return [r for r in obj.residents.all() if r.is_approved]
+
+    def get_residents(self, obj):
+        return ResidentMiniSerializer(self._approved_residents(obj), many=True).data
+
     def get_head_of_household(self, obj):
-        head = obj.residents.filter(relationship_to_head='Head').first()
+        head = next((r for r in self._approved_residents(obj) if r.relationship_to_head == 'Head'), None)
         if head:
             return f"{head.first_name} {head.last_name}"
         return "No Head Assigned"
 
     def get_member_count(self, obj):
-        return obj.residents.count()
+        return len(self._approved_residents(obj))
 
     def get_is_4ps_beneficiary(self, obj):
-        return obj.residents.filter(is_4ps_beneficiary=True).exists()
+        return any(r.is_4ps_beneficiary for r in self._approved_residents(obj))
 
     def get_is_senior_citizen(self, obj):
-        return obj.residents.filter(is_senior_citizen=True).exists()
+        return any(r.is_senior_citizen for r in self._approved_residents(obj))
 
     def get_is_pwd(self, obj):
-        return obj.residents.filter(is_pwd=True).exists()
+        return any(r.is_pwd for r in self._approved_residents(obj))
 
     def get_is_solo_parent(self, obj):
-        return obj.residents.filter(is_solo_parent=True).exists()
+        return any(r.is_solo_parent for r in self._approved_residents(obj))
 
     def get_is_indigenous(self, obj):
-        return obj.residents.filter(is_indigenous=True).exists()
+        return any(r.is_indigenous for r in self._approved_residents(obj))
 
     def get_is_ofw(self, obj):
-        return obj.residents.filter(is_ofw=True).exists()
+        return any(r.is_ofw for r in self._approved_residents(obj))
 
     def get_is_out_of_school(self, obj):
-        return obj.residents.filter(is_out_of_school=True).exists()
+        return any(r.is_out_of_school for r in self._approved_residents(obj))
     
 class EventSerializer(serializers.ModelSerializer):
     class Meta:

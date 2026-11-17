@@ -22,6 +22,17 @@ from datetime import datetime, timedelta
 from rest_framework.permissions import IsAuthenticated, AllowAny, IsAuthenticatedOrReadOnly
 from rest_framework.throttling import UserRateThrottle
 from .permissions import IsAdminUser, IsInternalUser
+from .validators import find_duplicate_resident, normalize_whitespace, parse_resident_id_query
+from .resident_lifecycle import (
+    approve_queue_resident,
+    build_user_profile_payload,
+    deny_queue_resident,
+    get_user_role,
+    patch_verified_resident_profile,
+    reset_or_cancel_profile_request,
+    submit_resident_profile,
+    validate_queue_resident,
+)
 from rest_framework.views import APIView
 from .serializers import CustomTokenObtainPairSerializer
 from rest_framework_simplejwt.views import TokenObtainPairView
@@ -585,24 +596,40 @@ class UserProfileView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        if hasattr(request.user, 'resident_profile') and request.user.resident_profile is not None:
-            serializer = ResidentProfileSerializer(request.user.resident_profile)
-            data = serializer.data
-            data['approval_status'] = 'APPROVED'
-            return Response(data)
-        return Response({"approval_status": "UNLINKED"})
+        return Response(build_user_profile_payload(request.user), status=status.HTTP_200_OK)
+
+    def post(self, request):
+        from rest_framework import serializers as drf_serializers
+        try:
+            payload = submit_resident_profile(
+                user=request.user,
+                data=request.data,
+                uploaded_file=request.FILES.get('id_picture'),
+            )
+            return Response(payload, status=status.HTTP_201_CREATED)
+        except drf_serializers.ValidationError as exc:
+            return Response(exc.detail, status=status.HTTP_400_BAD_REQUEST)
 
     def patch(self, request):
-        if hasattr(request.user, 'resident_profile') and request.user.resident_profile is not None:
-            contact = request.data.get('contact_number')
-            if contact is not None:
-                request.user.resident_profile.contact_number = str(contact).strip()
-                request.user.resident_profile.save()
-            serializer = ResidentProfileSerializer(request.user.resident_profile)
-            data = serializer.data
-            data['approval_status'] = 'APPROVED'
-            return Response(data)
-        return Response({"error": "No linked resident profile found."}, status=status.HTTP_404_NOT_FOUND)
+        from rest_framework import serializers as drf_serializers
+        try:
+            payload = patch_verified_resident_profile(
+                user=request.user,
+                data=request.data,
+                uploaded_file=request.FILES.get('id_picture'),
+            )
+            return Response(payload, status=status.HTTP_200_OK)
+        except drf_serializers.ValidationError as exc:
+            return Response(exc.detail, status=status.HTTP_400_BAD_REQUEST)
+
+    def delete(self, request):
+        from rest_framework import serializers as drf_serializers
+        try:
+            payload = reset_or_cancel_profile_request(request.user)
+            return Response(payload, status=status.HTTP_200_OK)
+        except drf_serializers.ValidationError as exc:
+            return Response(exc.detail, status=status.HTTP_400_BAD_REQUEST)
+
 
 class HouseholdViewSet(viewsets.ModelViewSet):
     permission_classes = [IsInternalUser]
@@ -611,6 +638,10 @@ class HouseholdViewSet(viewsets.ModelViewSet):
     filter_backends = [filters.SearchFilter, DjangoFilterBackend]
     search_fields = ['address', 'residents__first_name', 'residents__last_name']
     filterset_fields = ['housing_status', 'dwelling_type']
+
+    def filter_queryset(self, queryset):
+        return super().filter_queryset(queryset).distinct()
+
 
 class ResidentPagination(PageNumberPagination):
     page_size = 50
@@ -621,16 +652,11 @@ class ResidentPagination(PageNumberPagination):
             return None
         return super().paginate_queryset(queryset, request, view)
 
+
 class ResidentSearchFilter(filters.SearchFilter):
     """
-    Search filter that supports names, purok, and flexible birthdate queries.
-    Supports formats:
-    - Exact ISO date: YYYY-MM-DD
-    - Slashed dates: MM/DD/YYYY, DD/MM/YYYY
-    - Dashed dates: MM-DD-YYYY, DD-MM-YYYY
-    - Textual dates: Month DD, YYYY (e.g. 'December 7, 2005')
-    - Birth year: YYYY (e.g. 1995)
-    - Standard text icontains for first_name, last_name, purok, birth_date
+    Search filter supporting Resident Primary Key (RES-00104, #104, 104),
+    names, purok/alley, and flexible birthdate queries.
     """
     def filter_queryset(self, request, queryset, view):
         raw_search = request.query_params.get(self.search_param, '').strip()
@@ -640,11 +666,16 @@ class ResidentSearchFilter(filters.SearchFilter):
         from django.db.models import Q
         import datetime
 
+        # 0. Exact Primary Key prefix search (e.g. RES-00104, #104)
+        parsed_pk = parse_resident_id_query(raw_search)
+        if parsed_pk and (raw_search.upper().startswith('RES') or raw_search.startswith('#')):
+            return queryset.filter(Q(id=parsed_pk))
+
         # 1. Check if the full raw search string parses as a date
         raw_date_candidates = set()
         for fmt in [
             '%Y-%m-%d', '%m/%d/%Y', '%d/%m/%Y', '%m-%d-%Y', '%d-%m-%Y',
-            '%B %d, %Y', '%b %d, %Y', '%B %d %Y', '%b %d %Y', 
+            '%B %d, %Y', '%b %d, %Y', '%B %d %Y', '%b %d %Y',
             '%d %B %Y', '%d %b %Y'
         ]:
             try:
@@ -658,8 +689,8 @@ class ResidentSearchFilter(filters.SearchFilter):
             for d in raw_date_candidates:
                 date_q |= Q(birth_date=d)
             text_q = (
-                Q(first_name__icontains=raw_search) | 
-                Q(last_name__icontains=raw_search) | 
+                Q(first_name__icontains=raw_search) |
+                Q(last_name__icontains=raw_search) |
                 Q(purok__icontains=raw_search)
             )
             return queryset.filter(date_q | text_q)
@@ -672,11 +703,15 @@ class ResidentSearchFilter(filters.SearchFilter):
         base_conditions = []
         for term in search_terms:
             term_q = (
-                Q(first_name__icontains=term) | 
-                Q(last_name__icontains=term) | 
-                Q(purok__icontains=term) | 
+                Q(first_name__icontains=term) |
+                Q(last_name__icontains=term) |
+                Q(purok__icontains=term) |
                 Q(birth_date__icontains=term)
             )
+
+            term_pk = parse_resident_id_query(term)
+            if term_pk is not None:
+                term_q |= Q(id=term_pk)
 
             # Year match (e.g. 1995)
             if term.isdigit() and len(term) == 4 and 1900 <= int(term) <= 2100:
@@ -697,16 +732,19 @@ class ResidentSearchFilter(filters.SearchFilter):
 
         return queryset
 
+
 class ResidentViewSet(viewsets.ModelViewSet):
     permission_classes = [IsInternalUser]
-    queryset = Resident.objects.select_related('household').all()
+    queryset = Resident.objects.select_related(
+        'household', 'validated_by', 'approved_by', 'submitted_by', 'user', 'pending_user'
+    ).all()
     serializer_class = ResidentSerializer
     pagination_class = ResidentPagination
     filter_backends = [ResidentSearchFilter, DjangoFilterBackend, OrderingFilter]
-    search_fields = ['first_name', 'last_name', 'purok', 'birth_date']
+    search_fields = ['id', 'first_name', 'last_name', 'purok', 'birth_date']
     filterset_fields = [
-        'purok', 
-        'household', 
+        'purok',
+        'household',
         'relationship_to_head',
         'is_registered_voter',
         'sex',
@@ -716,21 +754,42 @@ class ResidentViewSet(viewsets.ModelViewSet):
     ordering_fields = ['first_name', 'last_name', 'purok', 'birth_date', 'id']
     ordering = ['-id']
 
+    def create(self, request, *args, **kwargs):
+        return Response(
+            {
+                "error": (
+                    "Manual resident creation is disabled to prevent duplicate records. "
+                    "New residents must register through their Resident Account or be imported via RBI Excel."
+                )
+            },
+            status=status.HTTP_403_FORBIDDEN,
+        )
 
-
-
-    def perform_create(self, serializer):
-        # All manually created residents go to the approval queue
-        serializer.save(is_approved=False, submitted_by=self.request.user if self.request.user.is_authenticated else None)
-
+    def destroy(self, request, *args, **kwargs):
+        if get_user_role(request.user) != 'ADMIN':
+            return Response(
+                {"error": "Only the Admin can permanently delete residents from the directory."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        return super().destroy(request, *args, **kwargs)
 
     def get_queryset(self):
         qs = super().get_queryset()
 
-        if self.request.query_params.get('pending') == 'true':
-            qs = qs.filter(is_approved=False)
+        # Detail views & mutations bypass tab filters so modals work across all queues
+        if getattr(self, 'detail', False) or self.action in ['retrieve', 'update', 'partial_update', 'destroy']:
+            return qs
+
+        queue = (self.request.query_params.get('queue') or '').strip().lower()
+        if queue == 'validation':
+            qs = qs.filter(request_status='PENDING_VALIDATION')
+        elif queue == 'approval':
+            qs = qs.filter(request_status='PENDING_APPROVAL')
+        elif self.request.query_params.get('pending') == 'true':
+            qs = qs.filter(request_status__in=['PENDING_VALIDATION', 'PENDING_APPROVAL'])
         else:
             qs = qs.filter(is_approved=True)
+
         # 1. Youth Filter
         is_youth = self.request.query_params.get('is_youth')
         if is_youth == 'true':
@@ -742,64 +801,162 @@ class ResidentViewSet(viewsets.ModelViewSet):
             age_15 = sub_years(today, 15)
             age_31 = sub_years(today, 31)
             qs = qs.filter(birth_date__lte=age_15, birth_date__gt=age_31)
-            
+
         # 2. Welfare 'OR' Filter
         from django.db.models import Q
         welfare_q = Q()
         has_welfare = False
-        
-        if self.request.query_params.get('is_pwd') in ['True', 'true', '1']:
-            welfare_q |= Q(is_pwd=True)
-            has_welfare = True
-        if self.request.query_params.get('is_senior_citizen') in ['True', 'true', '1']:
-            welfare_q |= Q(is_senior_citizen=True)
-            has_welfare = True
-        if self.request.query_params.get('is_solo_parent') in ['True', 'true', '1']:
-            welfare_q |= Q(is_solo_parent=True)
-            has_welfare = True
-        if self.request.query_params.get('is_4ps_beneficiary') in ['True', 'true', '1']:
-            welfare_q |= Q(is_4ps_beneficiary=True)
-            has_welfare = True
-        if self.request.query_params.get('is_indigenous') in ['True', 'true', '1']:
-            welfare_q |= Q(is_indigenous=True)
-            has_welfare = True
-        if self.request.query_params.get('is_ofw') in ['True', 'true', '1']:
-            welfare_q |= Q(is_ofw=True)
-            has_welfare = True
-        if self.request.query_params.get('is_out_of_school') in ['True', 'true', '1']:
-            welfare_q |= Q(is_out_of_school=True)
-            has_welfare = True
-            
+
+        for param in [
+            'is_pwd', 'is_senior_citizen', 'is_solo_parent', 'is_4ps_beneficiary',
+            'is_indigenous', 'is_ofw', 'is_out_of_school',
+        ]:
+            if self.request.query_params.get(param) in ['True', 'true', '1']:
+                welfare_q |= Q(**{param: True})
+                has_welfare = True
+
         if has_welfare:
             qs = qs.filter(welfare_q)
-            
+
         return qs
+
+    @action(detail=False, methods=['patch'], url_path='bulk-validate')
+    def bulk_validate(self, request):
+        if get_user_role(request.user) != 'ADMIN':
+            return Response(
+                {"error": "Only the Barangay Admin can validate submissions in the Validation Queue."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        ids = request.data.get('ids', [])
+        if not ids or not isinstance(ids, list):
+            return Response({"error": "Please select at least one record to validate."}, status=status.HTTP_400_BAD_REQUEST)
+
+        residents = Resident.objects.filter(id__in=ids, request_status='PENDING_VALIDATION')
+        if not residents.exists():
+            return Response({"error": "No valid records awaiting Admin validation were found."}, status=status.HTTP_400_BAD_REQUEST)
+
+        from rest_framework import serializers as drf_serializers
+        validated_count = 0
+        try:
+            for resident in residents:
+                validate_queue_resident(resident, request.user)
+                validated_count += 1
+        except drf_serializers.ValidationError as exc:
+            return Response(exc.detail, status=status.HTTP_400_BAD_REQUEST)
+
+        return Response(
+            {"message": f"{validated_count} resident submission(s) validated and forwarded to the Captain's Approval Queue."},
+            status=status.HTTP_200_OK,
+        )
+
+    @action(detail=False, methods=['post'], url_path='bulk-reject-validation')
+    def bulk_reject_validation(self, request):
+        if get_user_role(request.user) != 'ADMIN':
+            return Response(
+                {"error": "Only the Barangay Admin can deny submissions in the Validation Queue."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        ids = request.data.get('ids', [])
+        reason = request.data.get('reason', '')
+        if not ids or not isinstance(ids, list):
+            return Response({"error": "Please select at least one record to deny."}, status=status.HTTP_400_BAD_REQUEST)
+
+        residents = list(Resident.objects.filter(id__in=ids, request_status='PENDING_VALIDATION'))
+        if not residents:
+            return Response({"error": "No matching records awaiting Admin validation were found."}, status=status.HTTP_400_BAD_REQUEST)
+
+        returned_count = 0
+        deleted_count = 0
+        for resident in residents:
+            outcome = deny_queue_resident(resident, reason, request.user, "Admin validation")
+            if outcome == 'returned':
+                returned_count += 1
+            else:
+                deleted_count += 1
+
+        return Response(
+            {
+                "message": (
+                    f"Processed {returned_count + deleted_count} record(s): "
+                    f"{returned_count} returned to resident account(s) for revision, "
+                    f"{deleted_count} unlinked import record(s) removed."
+                )
+            },
+            status=status.HTTP_200_OK,
+        )
 
     @action(detail=False, methods=['patch'], url_path='bulk-approve')
     def bulk_approve(self, request):
-        if not hasattr(request.user, 'otp_profile') or request.user.otp_profile.role != 'CAPTAIN':
-            return Response({"error": "Only the Captain can approve residents."}, status=status.HTTP_403_FORBIDDEN)
+        if get_user_role(request.user) != 'CAPTAIN':
+            return Response({"error": "Only the Captain can approve validated residents."}, status=status.HTTP_403_FORBIDDEN)
         ids = request.data.get('ids', [])
-        residents = Resident.objects.filter(id__in=ids, is_approved=False)
-        for resident in residents:
-            resident.is_approved = True
-            resident._change_reason = "Approved from Queue"
-            resident.save()
-        return Response({"message": f"{len(ids)} residents approved successfully."}, status=status.HTTP_200_OK)
+        if not ids or not isinstance(ids, list):
+            return Response({"error": "Please select at least one record to approve."}, status=status.HTTP_400_BAD_REQUEST)
+
+        # Ensure every selected ID has already been validated by Admin
+        unvalidated = Resident.objects.filter(id__in=ids, request_status='PENDING_VALIDATION')
+        if unvalidated.exists():
+            return Response(
+                {"error": "Selected records must be validated by the Admin first before Captain approval."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        residents = Resident.objects.filter(id__in=ids, request_status='PENDING_APPROVAL', is_validated=True)
+        if not residents.exists():
+            return Response({"error": "No Admin-validated records found awaiting approval."}, status=status.HTTP_400_BAD_REQUEST)
+
+        from rest_framework import serializers as drf_serializers
+        approved_count = 0
+        try:
+            for resident in residents:
+                approve_queue_resident(resident, request.user)
+                approved_count += 1
+        except drf_serializers.ValidationError as exc:
+            return Response(exc.detail, status=status.HTTP_400_BAD_REQUEST)
+
+        return Response({"message": f"{approved_count} resident(s) approved successfully."}, status=status.HTTP_200_OK)
 
     @action(detail=False, methods=['post', 'delete'], url_path='bulk-deny')
     def bulk_deny(self, request):
-        if not hasattr(request.user, 'otp_profile') or request.user.otp_profile.role != 'CAPTAIN':
+        if get_user_role(request.user) != 'CAPTAIN':
             return Response({"error": "Only the Captain can deny residents."}, status=status.HTTP_403_FORBIDDEN)
         ids = request.data.get('ids', [])
-        residents = Resident.objects.filter(id__in=ids, is_approved=False)
+        reason = request.data.get('reason', '')
+        if not ids or not isinstance(ids, list):
+            return Response({"error": "Please select at least one record to deny."}, status=status.HTTP_400_BAD_REQUEST)
+
+        residents = list(Resident.objects.filter(id__in=ids, request_status='PENDING_APPROVAL'))
+        if not residents:
+            return Response({"error": "No matching records awaiting Captain approval were found."}, status=status.HTTP_400_BAD_REQUEST)
+
+        returned_count = 0
+        deleted_count = 0
         for resident in residents:
-            resident._change_reason = "Denied from Queue"
-            resident.delete()
-        return Response({"message": f"{len(ids)} residents denied and removed."}, status=status.HTTP_200_OK)
+            outcome = deny_queue_resident(resident, reason, request.user, "Captain approval")
+            if outcome == 'returned':
+                returned_count += 1
+            else:
+                deleted_count += 1
+
+        return Response(
+            {
+                "message": (
+                    f"Processed {returned_count + deleted_count} record(s): "
+                    f"{returned_count} returned to resident account(s) for revision, "
+                    f"{deleted_count} unlinked import record(s) removed."
+                )
+            },
+            status=status.HTTP_200_OK,
+        )
 
     @action(detail=False, methods=['post'], url_path='import-excel')
     def import_excel(self, request):
+        if get_user_role(request.user) != 'ADMIN':
+            return Response(
+                {"error": "Only the Admin can import Excel resident spreadsheets."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
         excel_file = request.FILES.get('file')
         if not excel_file:
             return Response({"error": "No file uploaded."}, status=status.HTTP_400_BAD_REQUEST)
@@ -808,44 +965,43 @@ class ResidentViewSet(viewsets.ModelViewSet):
             return Response({"error": "Invalid format. Please upload a .xlsx or .xls file."}, status=status.HTTP_400_BAD_REQUEST)
 
         try:
-            # We use data_only=True to read evaluated formulas if any exist
             wb = openpyxl.load_workbook(excel_file, data_only=True)
-            
-            # The template uses a specific sheet named 'DATA'
+
             if 'DATA' not in wb.sheetnames:
                 return Response({"error": "Missing 'DATA' sheet in the uploaded template."}, status=status.HTTP_400_BAD_REQUEST)
-                
+
             sheet = wb['DATA']
             rows = list(sheet.iter_rows(values_only=True))
-            
+
             if not rows or len(rows) < 2:
                 return Response({"error": "The 'DATA' sheet is empty or missing headers."}, status=status.HTTP_400_BAD_REQUEST)
 
-            # Map the exact headers from the template (Row 1)
             headers = [str(h).strip().upper() if h else "" for h in rows[0]]
-            
+
             created_count = 0
             updated_count = 0
             errors = []
 
-            # Start reading from Row 2 (Index 1)
             for i, row in enumerate(rows[1:], start=2):
                 row_data = dict(zip(headers, row))
-                
-                first_name = row_data.get('FIRST NAME')
-                last_name = row_data.get('LAST NAME')
-                
-                # Stop processing if we hit completely blank rows at the bottom
-                if not first_name and not last_name:
+
+                raw_first = row_data.get('FIRST NAME')
+                raw_last = row_data.get('LAST NAME')
+
+                if not raw_first and not raw_last:
                     continue
 
-                if not first_name or not last_name:
+                if not raw_first or not raw_last:
                     errors.append(f"Row {i}: Missing required First Name or Last Name.")
                     continue
 
-                is_auto_senior = False
+                clean_first = normalize_whitespace(raw_first)
+                clean_middle = normalize_whitespace(row_data.get('MIDDLE NAME') or '')
+                clean_last = normalize_whitespace(raw_last)
+                clean_suffix = normalize_whitespace(row_data.get('SUFFIX') or '')
+                purok_val = normalize_whitespace(row_data.get('ALLEY') or row_data.get('PUROK') or '')
 
-                # Safely parse the 'BIRTHDATE (YYYY-MM-DD)' column with typo protection
+                is_auto_senior = False
                 raw_birth_date = row_data.get('BIRTHDATE (YYYY-MM-DD)')
                 birth_date = None
 
@@ -853,34 +1009,32 @@ class ResidentViewSet(viewsets.ModelViewSet):
                     birth_date = raw_birth_date.strftime('%Y-%m-%d')
                 elif raw_birth_date:
                     try:
-                        # Attempt to parse the string to ensure it's a real date
                         parsed_date = datetime.strptime(str(raw_birth_date).strip()[:10], '%Y-%m-%d')
                         birth_date = parsed_date.strftime('%Y-%m-%d')
                     except ValueError:
-                        # Catch fake dates like "2018-19-26" and set to None instead of crashing
                         birth_date = None
 
                 if birth_date:
                     b_date = datetime.strptime(birth_date, '%Y-%m-%d').date()
                     today = datetime.today().date()
-                    # Calculate exact age accounting for leap years and birth month/day
                     age = today.year - b_date.year - ((today.month, today.day) < (b_date.month, b_date.day))
                     if age >= 60:
                         is_auto_senior = True
 
                 try:
-                    # F-018: Check if resident already exists to prevent blank spreadsheet cells from overwriting existing DB data
-                    existing_resident = Resident.objects.filter(
-                        first_name=str(first_name).strip(),
-                        last_name=str(last_name).strip(),
-                        birth_date=birth_date
-                    ).first()
+                    existing_resident = find_duplicate_resident(
+                        first_name=clean_first,
+                        middle_name=clean_middle,
+                        last_name=clean_last,
+                        suffix=clean_suffix,
+                        birth_date=birth_date,
+                    )
 
                     if existing_resident:
                         field_map = {
                             'inhabitant_type': row_data.get('INHABITANT TYPE'),
-                            'middle_name': row_data.get('MIDDLE NAME'),
-                            'suffix': row_data.get('SUFFIX'),
+                            'middle_name': clean_middle,
+                            'suffix': clean_suffix,
                             'birth_place': row_data.get('BIRTH PLACE'),
                             'sex': row_data.get('SEX'),
                             'civil_status': row_data.get('CIVIL STATUS'),
@@ -893,42 +1047,47 @@ class ResidentViewSet(viewsets.ModelViewSet):
                             'mothers_middle_name': row_data.get("MOTHER'S MIDDLE NAME"),
                             'mothers_last_name': row_data.get("MOTHER'S LAST NAME"),
                         }
+                        if purok_val:
+                            field_map['purok'] = purok_val
+
                         for field, raw_val in field_map.items():
                             if raw_val is not None:
-                                val_str = str(raw_val).strip()
+                                val_str = normalize_whitespace(raw_val)
                                 if val_str:
-                                    if field == 'sex':
-                                        val_str = val_str.capitalize()
-                                    elif field == 'civil_status':
+                                    if field in ('sex', 'civil_status'):
                                         val_str = val_str.capitalize()
                                     setattr(existing_resident, field, val_str)
                         if is_auto_senior:
                             existing_resident.is_senior_citizen = True
+                        existing_resident._change_reason = "Updated via RBI Excel import deduplication"
                         existing_resident.save()
                         updated_count += 1
                     else:
                         new_data = {
-                            'first_name': str(first_name).strip(),
-                            'last_name': str(last_name).strip(),
+                            'first_name': clean_first,
+                            'last_name': clean_last,
                             'birth_date': birth_date,
-                            'inhabitant_type': str(row_data.get('INHABITANT TYPE') or 'NON-MIGRANT').strip(),
-                            'middle_name': str(row_data.get('MIDDLE NAME') or '').strip(),
-                            'suffix': str(row_data.get('SUFFIX') or '').strip(),
-                            'birth_place': str(row_data.get('BIRTH PLACE') or '').strip(),
-                            'sex': str(row_data.get('SEX') or 'Male').strip().capitalize(),
-                            'civil_status': str(row_data.get('CIVIL STATUS') or 'Single').strip().capitalize(),
-                            'citizenship': str(row_data.get('CITIZENSHIP') or 'Filipino').strip(),
-                            'occupation': str(row_data.get('PROFESSION/ OCCUPATION') or '').strip(),
-                            'contact_number': str(row_data.get('CONTACT NUMBER') or '').strip(),
-                            'email_address': str(row_data.get('EMAIL ADDRESS') or '').strip(),
-                            'highest_education': str(row_data.get('HIGHEST EDUCATIONAL ATTAINMENT') or '').strip(),
-                            'mothers_first_name': str(row_data.get("MOTHER'S FIRST NAME") or '').strip(),
-                            'mothers_middle_name': str(row_data.get("MOTHER'S MIDDLE NAME") or '').strip(),
-                            'mothers_last_name': str(row_data.get("MOTHER'S LAST NAME") or '').strip(),
+                            'inhabitant_type': normalize_whitespace(row_data.get('INHABITANT TYPE') or 'NON-MIGRANT'),
+                            'middle_name': clean_middle,
+                            'suffix': clean_suffix,
+                            'birth_place': normalize_whitespace(row_data.get('BIRTH PLACE') or ''),
+                            'sex': normalize_whitespace(row_data.get('SEX') or 'Male').capitalize(),
+                            'civil_status': normalize_whitespace(row_data.get('CIVIL STATUS') or 'Single').capitalize(),
+                            'citizenship': normalize_whitespace(row_data.get('CITIZENSHIP') or 'Filipino'),
+                            'occupation': normalize_whitespace(row_data.get('PROFESSION/ OCCUPATION') or ''),
+                            'contact_number': normalize_whitespace(row_data.get('CONTACT NUMBER') or ''),
+                            'email_address': normalize_whitespace(row_data.get('EMAIL ADDRESS') or ''),
+                            'highest_education': normalize_whitespace(row_data.get('HIGHEST EDUCATIONAL ATTAINMENT') or ''),
+                            'mothers_first_name': normalize_whitespace(row_data.get("MOTHER'S FIRST NAME") or ''),
+                            'mothers_middle_name': normalize_whitespace(row_data.get("MOTHER'S MIDDLE NAME") or ''),
+                            'mothers_last_name': normalize_whitespace(row_data.get("MOTHER'S LAST NAME") or ''),
                             'is_senior_citizen': is_auto_senior,
                             'is_approved': False,
+                            'is_validated': False,
+                            'request_status': 'PENDING_VALIDATION',
+                            'approval_type': 'IMPORT',
                             'submitted_by': request.user if request.user.is_authenticated else None,
-                            'purok': 'Unassigned',
+                            'purok': purok_val or 'Unassigned',
                             'is_4ps_beneficiary': False,
                             'is_pwd': False,
                             'is_solo_parent': False,
@@ -939,16 +1098,15 @@ class ResidentViewSet(viewsets.ModelViewSet):
                 except Exception as e:
                     errors.append(f"Row {i} Failed: {str(e)}")
 
-            # Send back detailed counts to the frontend
             return Response({
-                "message": f"Successfully added {created_count} new residents and updated {updated_count} existing residents.",
+                "message": f"Successfully queued {created_count} new resident(s) for Admin Validation and updated {updated_count} existing record(s).",
                 "errors": errors
             }, status=status.HTTP_200_OK)
 
         except Exception as e:
             return Response({"error": f"Failed to process file: {str(e)}"}, status=status.HTTP_400_BAD_REQUEST)
 
-    @action(detail=False, methods=['get', 'post'], permission_classes=[IsAuthenticated])
+    @action(detail=False, methods=['get', 'post'], permission_classes=[IsInternalUser])
     def export_excel(self, request):
         wb = openpyxl.Workbook()
         ws = wb.active
@@ -1067,6 +1225,8 @@ class ResidentViewSet(viewsets.ModelViewSet):
     
     @action(detail=False, methods=['post'], url_path='bulk_delete')
     def bulk_delete(self, request):
+        if get_user_role(request.user) != 'ADMIN':
+            return Response({"error": "Only the Admin can bulk delete residents."}, status=status.HTTP_403_FORBIDDEN)
         try:
             ids_to_delete = request.data.get('ids', [])
             if not ids_to_delete or not isinstance(ids_to_delete, list):
@@ -1081,6 +1241,8 @@ class ResidentViewSet(viewsets.ModelViewSet):
 
     @action(detail=False, methods=['post'], url_path='bulk_update_welfare')
     def bulk_update_welfare(self, request):
+        if get_user_role(request.user) != 'ADMIN':
+            return Response({"error": "Only the Admin can bulk update resident welfare statuses."}, status=status.HTTP_403_FORBIDDEN)
         try:
             ids_to_update = request.data.get('ids', [])
             flags = request.data.get('flags', {})
@@ -1092,7 +1254,10 @@ class ResidentViewSet(viewsets.ModelViewSet):
                 )
 
             # Securely filter the incoming flags to ensure only welfare booleans are updated
-            allowed_fields = ['is_4ps_beneficiary', 'is_senior_citizen', 'is_pwd', 'is_solo_parent', 'is_registered_voter']
+            allowed_fields = [
+                'is_4ps_beneficiary', 'is_senior_citizen', 'is_pwd', 'is_solo_parent',
+                'is_registered_voter', 'is_indigenous', 'is_ofw', 'is_out_of_school',
+            ]
             update_data = {}
             for key, value in flags.items():
                 if key in allowed_fields and value is not None:
@@ -1400,6 +1565,7 @@ def get_demographics_snapshot():
     # Age calculation approximations based on birth_date
     children = Resident.objects.filter(is_approved=True, birth_date__gt=today.replace(year=today.year - 15)).count()
     youth = Resident.objects.filter(
+        is_approved=True,
         birth_date__lte=today.replace(year=today.year - 15),
         birth_date__gt=today.replace(year=today.year - 31)
     ).count()
@@ -2167,7 +2333,22 @@ class ProtectedMediaView(APIView):
                 role = str(request.user.otp_profile.role).upper()
             except Exception:
                 role = ''
-            if not (request.user.is_superuser or request.user.is_staff or role in ['ADMIN', 'STAFF', 'CAPTAIN', 'SECRETARY']):
+
+            is_owner = False
+            normalized_target = safe_path.replace('\\', '/')
+            linked_res = Resident.objects.filter(user=request.user).first()
+            if linked_res:
+                for img_field in (linked_res.id_picture, linked_res.pending_id_picture):
+                    if img_field and img_field.name and img_field.name.replace('\\', '/') == normalized_target:
+                        is_owner = True
+                        break
+            if not is_owner:
+                claim_res = Resident.objects.filter(pending_user=request.user).first()
+                if claim_res and claim_res.pending_id_picture and claim_res.pending_id_picture.name:
+                    if claim_res.pending_id_picture.name.replace('\\', '/') == normalized_target:
+                        is_owner = True
+
+            if not (is_owner or request.user.is_superuser or request.user.is_staff or role in ['ADMIN', 'STAFF', 'CAPTAIN', 'SECRETARY']):
                 return Response(
                     {"detail": "Access denied to protected document."}, 
                     status=status.HTTP_403_FORBIDDEN

@@ -1,3 +1,454 @@
-from django.test import TestCase
+import io
+import os
+import shutil
+import tempfile
+from datetime import date
 
-# Create your tests here.
+import openpyxl
+from django.contrib.auth.models import User
+from django.contrib.gis.geos import Point
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.test import override_settings
+from rest_framework import status
+from rest_framework.test import APITestCase
+
+from .models import Household, Resident, UserProfile
+from .validators import format_resident_id
+
+TEST_MEDIA_ROOT = tempfile.mkdtemp(prefix='brgy_test_media_')
+
+
+def make_test_image(name='valid_id.png'):
+    # Minimal valid 1x1 PNG bytes
+    png_bytes = (
+        b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01'
+        b'\x08\x06\x00\x00\x00\x1f\x15c4\x00\x00\x00\nIDATx\x9cc`\x00\x00\x00'
+        b'\x02\x00\x01H\xaf\xa4q\x00\x00\x00\x00IEND\xaeB`\x82'
+    )
+    return SimpleUploadedFile(name, png_bytes, content_type='image/png')
+
+
+@override_settings(MEDIA_ROOT=TEST_MEDIA_ROOT)
+class ResidentLifecycleAndDeduplicationTests(APITestCase):
+    @classmethod
+    def tearDownClass(cls):
+        super().tearDownClass()
+        shutil.rmtree(TEST_MEDIA_ROOT, ignore_errors=True)
+
+    def setUp(self):
+        self.admin_user = User.objects.create_user(username='admin_user', email='admin@test.local', password='Password123!')
+        UserProfile.objects.create(user=self.admin_user, role='ADMIN')
+
+        self.captain_user = User.objects.create_user(username='captain_user', email='captain@test.local', password='Password123!')
+        UserProfile.objects.create(user=self.captain_user, role='CAPTAIN')
+
+        self.staff_user = User.objects.create_user(username='staff_user', email='staff@test.local', password='Password123!')
+        UserProfile.objects.create(user=self.staff_user, role='STAFF')
+
+        self.resident_user = User.objects.create_user(username='res_juan', email='juan@test.local', password='Password123!')
+        UserProfile.objects.create(user=self.resident_user, role='RESIDENT')
+
+        self.other_resident_user = User.objects.create_user(username='res_maria', email='maria@test.local', password='Password123!')
+        UserProfile.objects.create(user=self.other_resident_user, role='RESIDENT')
+
+        self.household = Household.objects.create(
+            address='123 Rizal St., Alley 1',
+            location=Point(120.88, 14.38),
+            housing_status='Owned',
+            dwelling_type='Concrete',
+        )
+
+    def _base_profile_payload(self, **overrides):
+        data = {
+            'first_name': 'Pedro',
+            'middle_name': 'Santos',
+            'last_name': 'Reyes',
+            'suffix': '',
+            'birth_date': '1995-05-12',
+            'birth_place': 'General Trias',
+            'sex': 'Male',
+            'civil_status': 'Single',
+            'citizenship': 'Filipino',
+            'purok': 'Alley 1',
+            'contact_number': '09171234567',
+            'occupation': 'Technician',
+            'employment_status': 'Employed',
+            'relationship_to_head': 'Head',
+            'household': str(self.household.id),
+            'id_picture': make_test_image('pedro_id.png'),
+        }
+        data.update(overrides)
+        return data
+
+    def test_manual_post_residents_disabled_for_all_roles(self):
+        for user in (self.admin_user, self.captain_user, self.staff_user, self.resident_user):
+            self.client.force_authenticate(user=user)
+            resp = self.client.post('/api/residents/', {'first_name': 'Test', 'last_name': 'User', 'purok': 'Alley 1'}, format='json')
+            self.assertEqual(resp.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_new_resident_registration_two_step_validation_and_approval(self):
+        # 1. Resident submits RBI form
+        self.client.force_authenticate(user=self.resident_user)
+        resp = self.client.post('/api/user/profile/', self._base_profile_payload(), format='multipart')
+        self.assertEqual(resp.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(resp.data['approval_status'], 'PENDING_VALIDATION')
+        res_id = resp.data['id']
+        expected_formatted_id = format_resident_id(res_id)
+        self.assertEqual(resp.data['formatted_id'], expected_formatted_id)
+
+        # Population and household count must still be 0 before approval
+        self.client.force_authenticate(user=self.admin_user)
+        stats_resp = self.client.get('/api/dashboard-stats/')
+        self.assertEqual(stats_resp.data['total_residents'], 0)
+        hh_resp = self.client.get('/api/households/')
+        self.assertEqual(hh_resp.data['features'][0]['properties']['member_count'], 0)
+
+        # Validation Queue shows new record; Directory does not
+        val_q = self.client.get('/api/residents/?queue=validation')
+        self.assertEqual(len(val_q.data['results']), 1)
+        self.assertEqual(val_q.data['results'][0]['formatted_id'], expected_formatted_id)
+
+        # 2. Captain CANNOT approve prior to Admin validation
+        self.client.force_authenticate(user=self.captain_user)
+        premature_resp = self.client.patch('/api/residents/bulk-approve/', {'ids': [res_id]}, format='json')
+        self.assertEqual(premature_resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # 3. Admin validates
+        self.client.force_authenticate(user=self.admin_user)
+        val_resp = self.client.patch('/api/residents/bulk-validate/', {'ids': [res_id]}, format='json')
+        self.assertEqual(val_resp.status_code, status.HTTP_200_OK)
+
+        # Appears in Approval Queue with Admin username
+        self.client.force_authenticate(user=self.captain_user)
+        app_q = self.client.get('/api/residents/?queue=approval')
+        self.assertEqual(len(app_q.data['results']), 1)
+        self.assertEqual(app_q.data['results'][0]['validated_by_username'], 'admin_user')
+
+        # 4. Captain approves
+        approve_resp = self.client.patch('/api/residents/bulk-approve/', {'ids': [res_id]}, format='json')
+        self.assertEqual(approve_resp.status_code, status.HTTP_200_OK)
+
+        # Directory now shows resident with both Validated By & Approved By + population == 1
+        dir_resp = self.client.get(f'/api/residents/?search={expected_formatted_id}')
+        self.assertEqual(len(dir_resp.data['results']), 1)
+        row = dir_resp.data['results'][0]
+        self.assertEqual(row['formatted_id'], expected_formatted_id)
+        self.assertEqual(row['validated_by_username'], 'admin_user')
+        self.assertEqual(row['approved_by_username'], 'captain_user')
+
+        stats_after = self.client.get('/api/dashboard-stats/')
+        self.assertEqual(stats_after.data['total_residents'], 1)
+
+        # Resident sees verified RBI + My Household card
+        self.client.force_authenticate(user=self.resident_user)
+        prof_resp = self.client.get('/api/user/profile/')
+        self.assertEqual(prof_resp.data['approval_status'], 'APPROVED')
+        self.assertTrue(prof_resp.data['is_verified_resident'])
+        self.assertIsNotNone(prof_resp.data['household_details'])
+        self.assertEqual(prof_resp.data['household_details']['member_count'], 1)
+        self.assertEqual(prof_resp.data['validated_by_username'], 'admin_user')
+        self.assertEqual(prof_resp.data['approved_by_username'], 'captain_user')
+
+    def test_account_claim_links_existing_record_without_double_counting(self):
+        existing = Resident.objects.create(
+            first_name='Juan',
+            middle_name='Mendoza',
+            last_name='Dela Cruz',
+            birth_date=date(1990, 1, 15),
+            purok='Alley 2',
+            sex='Male',
+            civil_status='Single',
+            is_approved=True,
+            is_validated=True,
+            request_status='NONE',
+        )
+
+        # Resident registers using messy casing/spacing
+        self.client.force_authenticate(user=self.resident_user)
+        resp = self.client.post(
+            '/api/user/profile/',
+            self._base_profile_payload(
+                first_name='  juan ',
+                middle_name='MENDOZA',
+                last_name=' dela   cruz ',
+                birth_date='1990-01-15',
+                purok='Alley 2',
+                household='',
+                relationship_to_head='Head',
+                contact_number='09180000001',
+            ),
+            format='multipart',
+        )
+        self.assertEqual(resp.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(Resident.objects.count(), 1)
+        self.assertEqual(resp.data['id'], existing.id)
+        self.assertEqual(resp.data['approval_type'], 'CLAIM')
+        self.assertFalse(resp.data['is_verified_resident'])
+        # Privacy: claimer must NOT see household_details before approval
+        self.assertIsNone(resp.data['household_details'])
+
+        # Second account cannot also claim the same census record
+        self.client.force_authenticate(user=self.other_resident_user)
+        dup_claim = self.client.post(
+            '/api/user/profile/',
+            self._base_profile_payload(
+                first_name='Juan',
+                middle_name='Mendoza',
+                last_name='Dela Cruz',
+                birth_date='1990-01-15',
+                purok='Alley 2',
+                household='',
+            ),
+            format='multipart',
+        )
+        self.assertEqual(dup_claim.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn(format_resident_id(existing.id), str(dup_claim.data))
+
+        # Admin validates -> Captain approves
+        self.client.force_authenticate(user=self.admin_user)
+        self.assertEqual(self.client.patch('/api/residents/bulk-validate/', {'ids': [existing.id]}, format='json').status_code, 200)
+        self.client.force_authenticate(user=self.captain_user)
+        self.assertEqual(self.client.patch('/api/residents/bulk-approve/', {'ids': [existing.id]}, format='json').status_code, 200)
+
+        existing.refresh_from_db()
+        self.assertEqual(existing.user_id, self.resident_user.id)
+        self.assertIsNone(existing.pending_user)
+        self.assertEqual(existing.validated_by_id, self.admin_user.id)
+        self.assertEqual(existing.approved_by_id, self.captain_user.id)
+        self.assertEqual(existing.contact_number, '09180000001')
+        self.assertEqual(Resident.objects.filter(is_approved=True).count(), 1)
+
+    def test_denial_preserves_reason_own_media_and_resubmission(self):
+        self.client.force_authenticate(user=self.resident_user)
+        create_resp = self.client.post('/api/user/profile/', self._base_profile_payload(), format='multipart')
+        self.assertEqual(create_resp.status_code, status.HTTP_201_CREATED)
+        res_id = create_resp.data['id']
+        res_obj = Resident.objects.get(id=res_id)
+
+        # Own ID is accessible to owner, blocked to other resident
+        media_url = f'/media/{res_obj.id_picture.name}'
+        self.assertEqual(self.client.get(media_url).status_code, status.HTTP_200_OK)
+        self.client.force_authenticate(user=self.other_resident_user)
+        self.assertEqual(self.client.get(media_url).status_code, status.HTTP_403_FORBIDDEN)
+
+        # Admin rejects with reason
+        self.client.force_authenticate(user=self.admin_user)
+        reject_resp = self.client.post(
+            '/api/residents/bulk-reject-validation/',
+            {'ids': [res_id], 'reason': 'Blurry Valid ID photo'},
+            format='json',
+        )
+        self.assertEqual(reject_resp.status_code, status.HTTP_200_OK)
+
+        # Resident sees rejection reason and resubmits without re-uploading optional picture
+        self.client.force_authenticate(user=self.resident_user)
+        prof_resp = self.client.get('/api/user/profile/')
+        self.assertEqual(prof_resp.data['approval_status'], 'REJECTED')
+        self.assertEqual(prof_resp.data['rejection_reason'], 'Blurry Valid ID photo')
+
+        resubmit_payload = self._base_profile_payload(occupation='Master Electrician')
+        resubmit_payload.pop('id_picture')
+        resubmit_resp = self.client.post('/api/user/profile/', resubmit_payload, format='multipart')
+        self.assertEqual(resubmit_resp.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(resubmit_resp.data['approval_status'], 'PENDING_VALIDATION')
+        self.assertEqual(resubmit_resp.data['occupation'], 'Master Electrician')
+
+    def test_verified_profile_update_request_and_single_head_rule(self):
+        head_res = Resident.objects.create(
+            user=self.resident_user,
+            first_name='Elena',
+            last_name='Cruz',
+            birth_date=date(1988, 3, 10),
+            purok='Alley 1',
+            civil_status='Single',
+            household=self.household,
+            relationship_to_head='Head',
+            is_approved=True,
+            is_validated=True,
+            validated_by=self.admin_user,
+            approved_by=self.captain_user,
+        )
+
+        # Other user cannot submit registration claiming 'Head' for self.household
+        self.client.force_authenticate(user=self.other_resident_user)
+        head_conflict = self.client.post(
+            '/api/user/profile/',
+            self._base_profile_payload(first_name='Mario', last_name='Cruz', household=str(self.household.id), relationship_to_head='Head'),
+            format='multipart',
+        )
+        self.assertEqual(head_conflict.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn(format_resident_id(head_res.id), str(head_conflict.data))
+
+        # Verified resident submits Profile Update Request
+        self.client.force_authenticate(user=self.resident_user)
+        upd_resp = self.client.patch(
+            '/api/user/profile/',
+            {'request_update': 'true', 'civil_status': 'Married', 'occupation': 'Nurse'},
+            format='json',
+        )
+        self.assertEqual(upd_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(upd_resp.data['request_status'], 'PENDING_VALIDATION')
+        self.assertEqual(upd_resp.data['approval_type'], 'UPDATE')
+
+        # Live field stays unchanged until Admin validates & Captain approves
+        head_res.refresh_from_db()
+        self.assertEqual(head_res.civil_status, 'Single')
+
+        self.client.force_authenticate(user=self.admin_user)
+        self.assertEqual(self.client.patch('/api/residents/bulk-validate/', {'ids': [head_res.id]}, format='json').status_code, 200)
+        self.client.force_authenticate(user=self.captain_user)
+        self.assertEqual(self.client.patch('/api/residents/bulk-approve/', {'ids': [head_res.id]}, format='json').status_code, 200)
+
+        head_res.refresh_from_db()
+        self.assertEqual(head_res.civil_status, 'Married')
+        self.assertEqual(head_res.occupation, 'Nurse')
+        self.assertEqual(head_res.request_status, 'NONE')
+
+    def test_excel_import_deduplicates_and_queues_for_validation(self):
+        Resident.objects.create(
+            first_name='Ana',
+            middle_name='L',
+            last_name='Torres',
+            birth_date=date(1980, 6, 20),
+            purok='Alley 3',
+            is_approved=True,
+            is_validated=True,
+        )
+
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = 'DATA'
+        ws.append([
+            'INHABITANT TYPE', 'LAST NAME', 'FIRST NAME', 'MIDDLE NAME', 'SUFFIX',
+            'BIRTH PLACE', 'BIRTHDATE (YYYY-MM-DD)', 'SEX', 'CIVIL STATUS', 'CITIZENSHIP',
+            'PROFESSION/ OCCUPATION', 'CONTACT NUMBER', 'EMAIL ADDRESS',
+            'HIGHEST EDUCATIONAL ATTAINMENT', "MOTHER'S FIRST NAME", "MOTHER'S MIDDLE NAME", "MOTHER'S LAST NAME"
+        ])
+        # Matches existing (case/whitespace normalized)
+        ws.append(['NON-MIGRANT', ' torres ', ' ANA ', 'l', '', 'Cavite', '1980-06-20', 'Female', 'Married', 'Filipino', 'Teacher', '09179999999', '', '', '', '', ''])
+        # Brand new row
+        ws.append(['NON-MIGRANT', 'Bautista', 'Carlo', 'D', '', 'Cavite', '2001-09-01', 'Male', 'Single', 'Filipino', 'Student', '', '', '', '', '', ''])
+        # Duplicate inside same file
+        ws.append(['NON-MIGRANT', 'bautista', 'carlo', 'd', '', 'Cavite', '2001-09-01', 'Male', 'Single', 'Filipino', 'IT Intern', '', '', '', '', '', ''])
+
+        buf = io.BytesIO()
+        wb.save(buf)
+        buf.seek(0)
+        excel_file = SimpleUploadedFile('residents.xlsx', buf.read(), content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+
+        self.client.force_authenticate(user=self.admin_user)
+        resp = self.client.post('/api/residents/import-excel/', {'file': excel_file}, format='multipart')
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(Resident.objects.count(), 2)
+        queued = Resident.objects.get(last_name='Bautista')
+        self.assertFalse(queued.is_approved)
+        self.assertEqual(queued.request_status, 'PENDING_VALIDATION')
+        self.assertEqual(queued.approval_type, 'IMPORT')
+        self.assertEqual(queued.occupation, 'IT Intern')
+
+    def test_edit_duplicate_blocked_and_strict_rbac_enforced(self):
+        r1 = Resident.objects.create(first_name='Jose', last_name='Rizal', birth_date=date(1992, 6, 19), purok='Alley 1', is_approved=True, is_validated=True)
+        r2 = Resident.objects.create(first_name='Andres', last_name='Bonifacio', birth_date=date(1993, 11, 30), purok='Alley 2', is_approved=True, is_validated=True)
+
+        # Admin editing r2 into r1's identity fails citing r1's RES-xxxxx
+        self.client.force_authenticate(user=self.admin_user)
+        edit_resp = self.client.patch(
+            f'/api/residents/{r2.id}/',
+            {'first_name': ' jose ', 'last_name': 'RIZAL', 'birth_date': '1992-06-19'},
+            format='json',
+        )
+        self.assertEqual(edit_resp.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn(format_resident_id(r1.id), str(edit_resp.data))
+
+        # RBAC enforcement
+        r1.is_approved = False
+        r1.request_status = 'PENDING_VALIDATION'
+        r1.save()
+
+        # Staff cannot validate or approve or import
+        self.client.force_authenticate(user=self.staff_user)
+        self.assertEqual(self.client.patch('/api/residents/bulk-validate/', {'ids': [r1.id]}, format='json').status_code, 403)
+        self.assertEqual(self.client.patch('/api/residents/bulk-approve/', {'ids': [r1.id]}, format='json').status_code, 403)
+
+        # Captain cannot validate
+        self.client.force_authenticate(user=self.captain_user)
+        self.assertEqual(self.client.patch('/api/residents/bulk-validate/', {'ids': [r1.id]}, format='json').status_code, 403)
+
+        # Admin cannot approve
+        self.client.force_authenticate(user=self.admin_user)
+        self.assertEqual(self.client.patch('/api/residents/bulk-approve/', {'ids': [r1.id]}, format='json').status_code, 403)
+
+        # Resident cannot access internal endpoints
+        self.client.force_authenticate(user=self.resident_user)
+        self.assertEqual(self.client.get('/api/residents/').status_code, 403)
+        self.assertEqual(self.client.get('/api/households/').status_code, 403)
+        self.assertEqual(self.client.get('/api/residents/export_excel/').status_code, 403)
+
+    def test_cancel_rejected_claim_and_rbi_form_c_excludes_unapproved(self):
+        census_res = Resident.objects.create(
+            first_name='Clara',
+            last_name='Ocampo',
+            birth_date=date(1998, 4, 22),
+            purok='Alley 4',
+            is_approved=True,
+            is_validated=True,
+        )
+
+        # Unapproved new registration should NOT be counted in RBI Form C
+        self.client.force_authenticate(user=self.other_resident_user)
+        new_resp = self.client.post(
+            '/api/user/profile/',
+            self._base_profile_payload(
+                first_name='Lucas',
+                last_name='Tan',
+                birth_date='1999-08-08',
+                purok='Alley 5',
+                household='',
+                relationship_to_head='Other',
+            ),
+            format='multipart',
+        )
+        self.assertEqual(new_resp.status_code, 201)
+
+        self.client.force_authenticate(user=self.admin_user)
+        rbi_resp = self.client.get('/api/reports/rbi-form-c/')
+        self.assertEqual(rbi_resp.status_code, 200)
+        self.assertEqual(rbi_resp.data['totals']['inhabitants'], 1)
+
+        # Resident claims Clara -> Admin rejects claim -> Resident cancels claim via DELETE
+        self.client.force_authenticate(user=self.resident_user)
+        self.assertEqual(
+            self.client.post(
+                '/api/user/profile/',
+                self._base_profile_payload(
+                    first_name='Clara',
+                    middle_name='',
+                    last_name='Ocampo',
+                    birth_date='1998-04-22',
+                    purok='Alley 4',
+                    household='',
+                    relationship_to_head='Head',
+                ),
+                format='multipart',
+            ).status_code,
+            201,
+        )
+        self.client.force_authenticate(user=self.admin_user)
+        self.assertEqual(
+            self.client.post(
+                '/api/residents/bulk-reject-validation/',
+                {'ids': [census_res.id], 'reason': 'Wrong middle name'},
+                format='json',
+            ).status_code,
+            200,
+        )
+        self.client.force_authenticate(user=self.resident_user)
+        del_resp = self.client.delete('/api/user/profile/')
+        self.assertEqual(del_resp.status_code, 200)
+        self.assertEqual(del_resp.data['approval_status'], 'UNLINKED')
+
+        census_res.refresh_from_db()
+        self.assertTrue(census_res.is_approved)
+        self.assertIsNone(census_res.pending_user)
+        self.assertEqual(census_res.request_status, 'NONE')
+
