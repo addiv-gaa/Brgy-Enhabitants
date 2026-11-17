@@ -15,8 +15,8 @@ from django.test import override_settings
 from rest_framework import status
 from rest_framework.test import APITestCase
 
-from .models import Household, Resident, UserProfile
-from .validators import format_resident_id
+from .models import BarangayOfficial, Household, OfficialTab, Resident, UserProfile
+from .validators import format_resident_id, natural_sort_key
 
 TEST_MEDIA_ROOT = tempfile.mkdtemp(prefix='brgy_test_media_')
 
@@ -535,4 +535,205 @@ class ResidentLifecycleAndDeduplicationTests(APITestCase):
             )
             self.assertEqual(fail_resp.status_code, status.HTTP_503_SERVICE_UNAVAILABLE)
             self.assertFalse(User.objects.filter(username='smtp_fail_user').exists())
+
+    def test_ph_mobile_number_strict_validation_and_legacy_tolerance(self):
+        # 1. Profile registration rejects short / non-09 / non-numeric mobile numbers
+        self.client.force_authenticate(user=self.resident_user)
+        for bad_phone in ('09171234', '9206896304', '08171234567', '0917123456a', ''):
+            bad_resp = self.client.post(
+                '/api/user/profile/',
+                self._base_profile_payload(contact_number=bad_phone),
+                format='multipart',
+            )
+            self.assertEqual(bad_resp.status_code, status.HTTP_400_BAD_REQUEST, msg=f"Expected 400 for {bad_phone!r}")
+
+        # 2. Direct contact PATCH on verified resident enforces 11-digit 09XXXXXXXXX
+        verified = Resident.objects.create(
+            user=self.resident_user,
+            first_name='Pedro',
+            last_name='Penduko',
+            birth_date=date(1992, 3, 10),
+            purok='Alley 1',
+            contact_number='09171234567',
+            is_approved=True,
+            is_validated=True,
+            request_status='NONE',
+        )
+        short_patch = self.client.patch('/api/user/profile/', {'contact_number': '0917123'}, format='json')
+        self.assertEqual(short_patch.status_code, status.HTTP_400_BAD_REQUEST)
+        good_patch = self.client.patch('/api/user/profile/', {'contact_number': '09181234567'}, format='json')
+        self.assertEqual(good_patch.status_code, status.HTTP_200_OK)
+        verified.refresh_from_db()
+        self.assertEqual(verified.contact_number, '09181234567')
+
+        # 3. Staff ResidentSerializer rejects edited bad phones, tolerates untouched legacy strings
+        legacy_res = Resident.objects.create(
+            first_name='Lola',
+            last_name='Basyang',
+            birth_date=date(1950, 1, 1),
+            purok='Alley 3',
+            contact_number='9206896304',
+            is_approved=True,
+            is_validated=True,
+        )
+        self.client.force_authenticate(user=self.admin_user)
+        # Unrelated update (occupation) without changing legacy phone succeeds
+        ok_legacy = self.client.patch(
+            f'/api/residents/{legacy_res.id}/',
+            {'occupation': 'Retired'},
+            format='json',
+        )
+        self.assertEqual(ok_legacy.status_code, status.HTTP_200_OK)
+        # Changing contact_number to another invalid phone fails with 400
+        bad_staff_edit = self.client.patch(
+            f'/api/residents/{legacy_res.id}/',
+            {'contact_number': '091712'},
+            format='json',
+        )
+        self.assertEqual(bad_staff_edit.status_code, status.HTTP_400_BAD_REQUEST)
+        good_staff_edit = self.client.patch(
+            f'/api/residents/{legacy_res.id}/',
+            {'contact_number': '09179998888'},
+            format='json',
+        )
+        self.assertEqual(good_staff_edit.status_code, status.HTTP_200_OK)
+
+        # 4. Barangay Officials: empty allowed (optional), invalid rejected, 11-digit 09 accepted
+        council_tab = OfficialTab.objects.create(name='Barangay Council', order=1)
+        bad_off = self.client.post(
+            '/api/barangay-officials/',
+            {'tab': council_tab.id, 'name': 'Kagawad Test', 'position': 'Kagawad', 'contact_number': '0917123'},
+            format='multipart',
+        )
+        self.assertEqual(bad_off.status_code, status.HTTP_400_BAD_REQUEST)
+        blank_off = self.client.post(
+            '/api/barangay-officials/',
+            {'tab': council_tab.id, 'name': 'Kagawad Blank', 'position': 'Kagawad', 'contact_number': ''},
+            format='multipart',
+        )
+        self.assertEqual(blank_off.status_code, status.HTTP_201_CREATED)
+
+    def test_barangay_official_committee_tabs_auto_sync_and_clear(self):
+        self.client.force_authenticate(user=self.admin_user)
+        council_tab = OfficialTab.objects.create(name='Barangay Council', order=1)
+        peace_tab = OfficialTab.objects.create(name='Barangay Peace and Order Committee', order=2)
+        bcpc_tab = OfficialTab.objects.create(name='Barangay Council for the Protection of Children', order=3)
+
+        # Add official with Primary Tab = Barangay Council and Committee Tabs = Peace + BCPC via multipart FormData
+        create_resp = self.client.post(
+            '/api/barangay-officials/',
+            {
+                'tab': str(council_tab.id),
+                'name': 'Hon. Allan Pedraza',
+                'position': 'Kagawad',
+                'contact_number': '09171112233',
+                'order': '2',
+                'committee_tabs_submitted': '1',
+                'committee_tabs': [str(peace_tab.id), str(bcpc_tab.id)],
+            },
+            format='multipart',
+        )
+        self.assertEqual(create_resp.status_code, status.HTTP_201_CREATED)
+        official_id = create_resp.data['id']
+        self.assertEqual(BarangayOfficial.objects.count(), 1)
+        self.assertEqual(sorted(create_resp.data['committee_tabs']), sorted([peace_tab.id, bcpc_tab.id]))
+        self.assertIn('Barangay Peace and Order Committee', create_resp.data['committee'])
+
+        # Filtering by committee tab automatically includes this official
+        peace_list = self.client.get(f'/api/barangay-officials/?tab={peace_tab.id}')
+        self.assertEqual(peace_list.status_code, status.HTTP_200_OK)
+        self.assertEqual([o['id'] for o in peace_list.data], [official_id])
+
+        bcpc_list = self.client.get(f'/api/barangay-officials/?tab={bcpc_tab.id}')
+        self.assertEqual([o['id'] for o in bcpc_list.data], [official_id])
+
+        # OfficialTab officials_count counts primary + committee membership accurately
+        tabs_resp = self.client.get('/api/official-tabs/')
+        counts = {t['id']: t['officials_count'] for t in tabs_resp.data}
+        self.assertEqual(counts[council_tab.id], 1)
+        self.assertEqual(counts[peace_tab.id], 1)
+        self.assertEqual(counts[bcpc_tab.id], 1)
+
+        # PUT FormData with committee_tabs_submitted=1 and no committee_tabs clears all committee memberships cleanly
+        clear_resp = self.client.put(
+            f'/api/barangay-officials/{official_id}/',
+            {
+                'tab': str(council_tab.id),
+                'name': 'Hon. Allan Pedraza',
+                'position': 'Kagawad',
+                'contact_number': '09171112233',
+                'order': '2',
+                'committee_tabs_submitted': '1',
+            },
+            format='multipart',
+        )
+        self.assertEqual(clear_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(clear_resp.data['committee_tabs'], [])
+        self.assertEqual(clear_resp.data['committee'], '')
+        self.assertEqual(self.client.get(f'/api/barangay-officials/?tab={peace_tab.id}').data, [])
+
+    def test_available_households_enriched_with_alleys_natural_sort_and_no_pii(self):
+        hh_ten = Household.objects.create(
+            address='House #10 Dummy St.',
+            location=Point(120.881, 14.381),
+            housing_status='Owned',
+            dwelling_type='Concrete',
+        )
+        hh_two = Household.objects.create(
+            address='House #2 Abbey Rd.',
+            location=Point(120.882, 14.382),
+            housing_status='Owned',
+            dwelling_type='Concrete',
+        )
+        # Approved resident on Alley 10 inside House #10 Dummy St. (address does NOT mention Alley)
+        Resident.objects.create(
+            household=hh_ten,
+            first_name='Secret',
+            last_name='NeighborTen',
+            birth_date=date(1985, 5, 5),
+            purok='Alley 10',
+            is_approved=True,
+            is_validated=True,
+        )
+        Resident.objects.create(
+            household=hh_two,
+            first_name='Secret',
+            last_name='NeighborTwo',
+            birth_date=date(1986, 6, 6),
+            purok='Alley 2',
+            is_approved=True,
+            is_validated=True,
+        )
+        # Unapproved draft in hh_two must NOT pollute approved alley metadata
+        Resident.objects.create(
+            household=hh_two,
+            first_name='Unapproved',
+            last_name='Draft',
+            birth_date=date(1999, 1, 1),
+            purok='Alley 12',
+            is_approved=False,
+        )
+
+        self.client.force_authenticate(user=self.resident_user)
+        resp = self.client.get('/api/user/profile/')
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        households = resp.data['available_households']
+
+        # Natural sort: House #2 < House #10 < 123 Rizal? Wait: digits first -> '123' then 'House #2' then 'House #10'
+        addresses = [h['address'] for h in households]
+        self.assertLess(addresses.index('House #2 Abbey Rd.'), addresses.index('House #10 Dummy St.'))
+        self.assertEqual(
+            natural_sort_key('Alley 2') < natural_sort_key('Alley 10'),
+            True,
+        )
+
+        by_id = {h['id']: h for h in households}
+        self.assertEqual(by_id[hh_ten.id]['alleys'], ['Alley 10'])
+        self.assertEqual(by_id[hh_ten.id]['alley_summary'], 'Alley 10')
+        self.assertEqual(by_id[hh_two.id]['alleys'], ['Alley 2'])
+        self.assertEqual(by_id[hh_two.id]['member_count'], 1)
+        # Privacy check: neighbor names must never appear in available_households
+        serialized = str(households)
+        self.assertNotIn('NeighborTen', serialized)
+        self.assertNotIn('NeighborTwo', serialized)
 
