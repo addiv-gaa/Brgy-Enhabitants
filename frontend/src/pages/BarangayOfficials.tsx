@@ -470,7 +470,7 @@ export default function BarangayOfficials() {
         const displayPosition = getEffectivePosition(o, activeTabId);
 
         return (
-            <div key={o.id} className="bg-white rounded-xl border border-gray-200 p-3.5 sm:p-5 flex items-center shadow-sm relative group transition-all hover:shadow-md hover:border-green-200">
+            <div key={o.id} className="h-full bg-white rounded-xl border border-gray-200 p-3.5 sm:p-5 flex items-center shadow-sm relative group transition-all hover:shadow-md hover:border-green-200">
                 <div className="w-14 h-14 sm:w-16 sm:h-16 rounded-full bg-gray-100 flex items-center justify-center mr-3.5 sm:mr-5 overflow-hidden shrink-0 border-2 border-gray-100 shadow-inner">
                     {o.image ? (
                         <img src={getImageUrl(o.image) || ''} alt={o.name} className="w-full h-full object-cover" />
@@ -699,8 +699,15 @@ export default function BarangayOfficials() {
                                         <div className="flex justify-center mb-6 mt-2">
                                             <div className="h-px bg-gray-200 w-full max-w-2xl"></div>
                                         </div>
-                                        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-                                            {rankOfficials.map(renderCard)}
+                                        <div className="flex flex-wrap justify-center gap-4">
+                                            {rankOfficials.map(o => (
+                                                <div
+                                                    key={o.id}
+                                                    className="w-full md:w-[calc(50%-0.5rem)] lg:w-[calc((100%-2rem)/3)]"
+                                                >
+                                                    {renderCard(o)}
+                                                </div>
+                                            ))}
                                         </div>
                                     </div>
                                 );
