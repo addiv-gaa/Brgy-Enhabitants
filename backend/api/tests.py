@@ -16,7 +16,7 @@ from django.test import override_settings
 from rest_framework import status
 from rest_framework.test import APITestCase
 
-from .models import BarangayOfficial, Household, OfficialTab, Resident, UserProfile
+from .models import Alley, BarangayOfficial, Household, OfficialTab, Resident, UserProfile
 from .validators import format_resident_id, natural_sort_key
 
 TEST_MEDIA_ROOT = tempfile.mkdtemp(prefix='brgy_test_media_')
@@ -806,4 +806,123 @@ class ResidentLifecycleAndDeduplicationTests(APITestCase):
         serialized = str(households)
         self.assertNotIn('NeighborTen', serialized)
         self.assertNotIn('NeighborTwo', serialized)
+
+    def test_alley_crud_permissions_case_insensitive_uniqueness_and_rename_cascade(self):
+        # 1. Seeded Alley 1..12 are returned naturally sorted (Alley 2 before Alley 10)
+        self.client.force_authenticate(user=None)
+        list_resp = self.client.get('/api/alleys/')
+        self.assertEqual(list_resp.status_code, status.HTTP_200_OK)
+        names = [item['name'] for item in list_resp.data]
+        self.assertIn('Alley 1', names)
+        self.assertLess(names.index('Alley 2'), names.index('Alley 10'))
+
+        # 2. Resident cannot create Alleys (403); Staff/Admin can
+        self.client.force_authenticate(user=self.resident_user)
+        res_create = self.client.post('/api/alleys/', {'name': 'Alley 13'}, format='json')
+        self.assertEqual(res_create.status_code, status.HTTP_403_FORBIDDEN)
+
+        self.client.force_authenticate(user=self.staff_user)
+        staff_create = self.client.post('/api/alleys/', {'name': 'Alley 13'}, format='json')
+        self.assertEqual(staff_create.status_code, status.HTTP_201_CREATED)
+        alley_id = staff_create.data['id']
+
+        # Case-insensitive duplicate & reserved 'Unassigned' rejected
+        dup_resp = self.client.post('/api/alleys/', {'name': '  alley   13 '}, format='json')
+        self.assertEqual(dup_resp.status_code, status.HTTP_400_BAD_REQUEST)
+        unassigned_resp = self.client.post('/api/alleys/', {'name': 'Unassigned'}, format='json')
+        self.assertEqual(unassigned_resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Staff cannot rename or delete existing Alleys
+        self.assertEqual(
+            self.client.patch(f'/api/alleys/{alley_id}/', {'name': 'Sitio New'}, format='json').status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+        self.assertEqual(self.client.delete(f'/api/alleys/{alley_id}/').status_code, status.HTTP_403_FORBIDDEN)
+
+        # 3. Assign Resident + Household to 'Alley 13', then Admin renames -> cascades to both!
+        hh_13 = Household.objects.create(
+            address='Lot 9 Phase 1',
+            purok='Alley 13',
+            location=Point(120.885, 14.385),
+            housing_status='Owned',
+            dwelling_type='Concrete',
+        )
+        res_13 = Resident.objects.create(
+            household=hh_13,
+            first_name='Marco',
+            last_name='Polo',
+            birth_date=date(1991, 4, 12),
+            purok='Alley 13',
+            is_approved=True,
+            is_validated=True,
+        )
+
+        self.client.force_authenticate(user=self.admin_user)
+        rename_resp = self.client.patch(
+            f'/api/alleys/{alley_id}/',
+            {'name': 'Sitio Maligaya'},
+            format='json',
+        )
+        self.assertEqual(rename_resp.status_code, status.HTTP_200_OK)
+        hh_13.refresh_from_db()
+        res_13.refresh_from_db()
+        self.assertEqual(hh_13.purok, 'Sitio Maligaya')
+        self.assertEqual(res_13.purok, 'Sitio Maligaya')
+
+        # Audit logs expose Alley target cleanly
+        audit_resp = self.client.get('/api/admin/audit-logs/?model=Alley')
+        self.assertEqual(audit_resp.status_code, status.HTTP_200_OK)
+        targets = [row['target'] for row in audit_resp.data['results']]
+        self.assertIn('Sitio Maligaya', targets)
+
+        # 4. Deleting a referenced Alley is blocked (400); deactivating works and hides from default list
+        del_blocked = self.client.delete(f'/api/alleys/{alley_id}/')
+        self.assertEqual(del_blocked.status_code, status.HTTP_400_BAD_REQUEST)
+        deact_resp = self.client.patch(f'/api/alleys/{alley_id}/', {'is_active': False}, format='json')
+        self.assertEqual(deact_resp.status_code, status.HTTP_200_OK)
+        active_names = [item['name'] for item in self.client.get('/api/alleys/').data]
+        self.assertNotIn('Sitio Maligaya', active_names)
+        all_names = [item['name'] for item in self.client.get('/api/alleys/?include_inactive=1').data]
+        self.assertIn('Sitio Maligaya', all_names)
+
+        # Unreferenced Alley can be deleted cleanly
+        temp_alley = Alley.objects.create(name='Temp Unused Alley')
+        self.assertEqual(self.client.delete(f'/api/alleys/{temp_alley.id}/').status_code, status.HTTP_204_NO_CONTENT)
+
+    def test_household_purok_persistence_filter_and_available_households_sync(self):
+        self.client.force_authenticate(user=self.staff_user)
+        create_hh = self.client.post(
+            '/api/households/',
+            {
+                'type': 'Feature',
+                'geometry': {'type': 'Point', 'coordinates': [120.889, 14.389]},
+                'properties': {
+                    'address': 'Block 7 Lot 12 Sunset St.',
+                    'purok': 'Alley 5',
+                    'housing_status': 'Owned',
+                    'dwelling_type': 'Concrete',
+                },
+            },
+            format='json',
+        )
+        self.assertEqual(create_hh.status_code, status.HTTP_201_CREATED)
+        hh_id = create_hh.data['id']
+        self.assertEqual(create_hh.data['properties']['purok'], 'Alley 5')
+
+        # Filter /api/households/?purok=Alley 5 returns strictly matching GeoJSON features
+        filtered = self.client.get('/api/households/?purok=Alley%205')
+        self.assertEqual(filtered.status_code, status.HTTP_200_OK)
+        returned_ids = [f['id'] for f in filtered.data['features']]
+        self.assertIn(hh_id, returned_ids)
+        self.assertNotIn(self.household.id, returned_ids)
+
+        # Resident profile payload includes curated available_alleys and household purok + primary_alley
+        self.client.force_authenticate(user=self.resident_user)
+        profile_resp = self.client.get('/api/user/profile/')
+        self.assertEqual(profile_resp.status_code, status.HTTP_200_OK)
+        self.assertIn('Alley 5', profile_resp.data['available_alleys'])
+        hh_by_id = {h['id']: h for h in profile_resp.data['available_households']}
+        self.assertEqual(hh_by_id[hh_id]['purok'], 'Alley 5')
+        self.assertEqual(hh_by_id[hh_id]['primary_alley'], 'Alley 5')
+        self.assertIn('Alley 5', hh_by_id[hh_id]['alleys'])
 
