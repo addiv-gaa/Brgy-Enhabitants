@@ -162,7 +162,7 @@ function Form({ route, method }: FormProps) {
                 sessionStorage.setItem("registrationUserId", String(newUserId));
 
                 setStep('verify');
-                setOtpMessage("Verification code sent! Check your email or terminal console.");
+                setOtpMessage("Verification code sent! Please check your email inbox (and Spam/Junk folder).");
                 setCountdown(60);
                 setCanResend(false);
             }

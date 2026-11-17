@@ -243,12 +243,12 @@ class ForgotPasswordView(APIView):
             
         import random
         from django.utils import timezone
-        from django.core.mail import send_mail
         from django.contrib.auth.hashers import make_password
         from .models import UserProfile
+        from .email_utils import send_otp_email
         import logging
         logger = logging.getLogger(__name__)
-        
+
         raw_otp = f"{random.randint(100000, 999999):06d}"
         profile, _ = UserProfile.objects.get_or_create(user=user)
         profile.email_otp = make_password(raw_otp)
@@ -256,19 +256,11 @@ class ForgotPasswordView(APIView):
         profile.otp_attempts = 0
         profile.save()
 
-        logger.debug("Password reset OTP generated for %s: %s", email, raw_otp)
-        
         try:
-            send_mail(
-                'Password Reset Verification Code',
-                f'Your 6-digit verification code is: {raw_otp}',
-                'no-reply@barangay.gov',
-                [user.email],
-                fail_silently=True, 
-            )
+            send_otp_email(user.email, raw_otp, purpose='password_reset')
         except Exception:
-            pass
-            
+            logger.exception("Failed to send password reset OTP email to %s", user.email)
+
         return Response({"message": "If an account exists with this email, an OTP has been sent."})
 
 class ResetPasswordView(APIView):
@@ -451,6 +443,8 @@ class RegisterWithEmailView(APIView):
             return Response({"error": "Password must be at least 6 characters long."}, status=status.HTTP_400_BAD_REQUEST)
 
         from django.contrib.auth.hashers import make_password
+        from django.db import transaction
+        from .email_utils import send_otp_email
         import logging
         logger = logging.getLogger(__name__)
 
@@ -464,46 +458,45 @@ class RegisterWithEmailView(APIView):
                 return Response({
                     "message": "If this email is not yet registered, a verification code has been sent. Please check your email."
                 }, status=status.HTTP_200_OK)
-            else:
-                if User.objects.filter(username__iexact=username).exclude(pk=user.pk).exists():
-                    return Response({"error": "This username is already taken. Please choose a different username."}, status=status.HTTP_400_BAD_REQUEST)
-                user.set_password(password)
-                user.username = username
-                user.save()
-                
-                profile, created = UserProfile.objects.get_or_create(user=user)
-                raw_otp = f"{random.randint(100000, 999999):06d}"
-                profile.email_otp = make_password(raw_otp)
-                profile.otp_created_at = timezone.now()
-                profile.otp_attempts = 0
-                profile.save()
-        else:
-            if User.objects.filter(username__iexact=username).exists():
-                return Response({"error": "This username is already taken. Please choose a different username."}, status=status.HTTP_400_BAD_REQUEST)
-            user = User.objects.create_user(username=username, email=email, password=password)
-            user.is_active = False
-            user.save()
-            
-            raw_otp = f"{random.randint(100000, 999999):06d}"
-            UserProfile.objects.create(
-                user=user,
-                email_otp=make_password(raw_otp),
-                otp_created_at=timezone.now(),
-                otp_attempts=0
-            )
-
-        logger.debug("Verification code generated for %s: %s", email, raw_otp)
 
         try:
-            send_mail(
-                'Your Barangay System Verification Code',
-                f'Your 6-digit verification code is: {raw_otp}',
-                'no-reply@barangay.gov',
-                [email],
-                fail_silently=True, 
+            with transaction.atomic():
+                if user_qs.exists():
+                    user = user_qs.first()
+                    if User.objects.filter(username__iexact=username).exclude(pk=user.pk).exists():
+                        return Response({"error": "This username is already taken. Please choose a different username."}, status=status.HTTP_400_BAD_REQUEST)
+                    user.set_password(password)
+                    user.username = username
+                    user.save()
+
+                    profile, _ = UserProfile.objects.get_or_create(user=user)
+                    raw_otp = f"{random.randint(100000, 999999):06d}"
+                    profile.email_otp = make_password(raw_otp)
+                    profile.otp_created_at = timezone.now()
+                    profile.otp_attempts = 0
+                    profile.save()
+                else:
+                    if User.objects.filter(username__iexact=username).exists():
+                        return Response({"error": "This username is already taken. Please choose a different username."}, status=status.HTTP_400_BAD_REQUEST)
+                    user = User.objects.create_user(username=username, email=email, password=password)
+                    user.is_active = False
+                    user.save()
+
+                    raw_otp = f"{random.randint(100000, 999999):06d}"
+                    UserProfile.objects.create(
+                        user=user,
+                        email_otp=make_password(raw_otp),
+                        otp_created_at=timezone.now(),
+                        otp_attempts=0
+                    )
+
+                send_otp_email(email, raw_otp, purpose='registration')
+        except Exception:
+            logger.exception("Failed to send verification OTP email to %s", email)
+            return Response(
+                {"error": "Unable to send the verification email right now. Please verify your email address or mail server configuration and try again."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
-        except Exception as e:
-            logger.warning("Could not send email: %s", e)
 
         return Response({
             "message": "Verification code sent. Please check your email.", 
@@ -571,27 +564,25 @@ class ResendOTPView(APIView):
             return Response({"error": "Account is already verified."}, status=status.HTTP_400_BAD_REQUEST)
 
         from django.contrib.auth.hashers import make_password
+        from django.db import transaction
+        from .email_utils import send_otp_email
         import logging
         logger = logging.getLogger(__name__)
 
         raw_otp = f"{random.randint(100000, 999999):06d}"
-        profile.email_otp = make_password(raw_otp)
-        profile.otp_created_at = timezone.now()
-        profile.otp_attempts = 0
-        profile.save()
-
-        logger.debug("Resent OTP for %s: %s", user.email, raw_otp)
-
         try:
-            send_mail(
-                'Your New Verification Code',
-                f'Your new 6-digit verification code is: {raw_otp}',
-                'no-reply@barangay.gov',
-                [user.email],
-                fail_silently=True, 
+            with transaction.atomic():
+                profile.email_otp = make_password(raw_otp)
+                profile.otp_created_at = timezone.now()
+                profile.otp_attempts = 0
+                profile.save()
+                send_otp_email(user.email, raw_otp, purpose='resend')
+        except Exception:
+            logger.exception("Failed to resend verification OTP email to %s", user.email)
+            return Response(
+                {"error": "Unable to resend verification email right now. Please try again shortly."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
-        except Exception as e:
-            logger.warning("Could not send email: %s", e)
 
         return Response({"message": "A new OTP has been sent."}, status=status.HTTP_200_OK)
 

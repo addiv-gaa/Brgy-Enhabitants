@@ -1,12 +1,15 @@
 import io
 import os
+import re
 import shutil
 import tempfile
 from datetime import date
+from unittest.mock import patch
 
 import openpyxl
 from django.contrib.auth.models import User
 from django.contrib.gis.geos import Point
+from django.core import mail
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import override_settings
 from rest_framework import status
@@ -484,4 +487,52 @@ class ResidentLifecycleAndDeduplicationTests(APITestCase):
         )
         self.assertEqual(active_email_resp.status_code, status.HTTP_200_OK)
         self.assertIn('message', active_email_resp.data)
+
+    def test_otp_emails_sent_and_verified_plus_smtp_failure_rollback(self):
+        mail.outbox.clear()
+        self.client.force_authenticate(user=None)
+
+        # 1. Registration sends email containing 6-digit OTP & HTML alternative
+        reg_resp = self.client.post(
+            '/api/auth/register/',
+            {'username': 'mail_tester', 'email': 'mailtester@test.local', 'password': 'Password123!'},
+            format='json',
+        )
+        self.assertEqual(reg_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(mail.outbox), 1)
+        sent_msg = mail.outbox[0]
+        self.assertEqual(sent_msg.to, ['mailtester@test.local'])
+        self.assertEqual(len(sent_msg.alternatives), 1)
+
+        # 2. Resend sends a newer OTP email
+        resend_resp = self.client.post('/api/auth/resend-otp/', {'user_id': reg_resp.data['user_id']}, format='json')
+        self.assertEqual(resend_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(mail.outbox), 2)
+
+        otp_match = re.search(r'Verification Code:\s*(\d{6})', mail.outbox[1].body)
+        self.assertIsNotNone(otp_match)
+        otp_code = otp_match.group(1)
+
+        # 3. Verify succeeds with emailed OTP
+        verify_resp = self.client.post(
+            '/api/auth/verify-otp/',
+            {'user_id': reg_resp.data['user_id'], 'otp': otp_code},
+            format='json',
+        )
+        self.assertEqual(verify_resp.status_code, status.HTTP_200_OK)
+
+        # 4. Forgot Password sends OTP email for active user
+        forgot_resp = self.client.post('/api/auth/forgot-password/', {'email': 'mailtester@test.local'}, format='json')
+        self.assertEqual(forgot_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(mail.outbox), 3)
+
+        # 5. Simulated SMTP failure on new registration rolls back user creation and returns 503
+        with patch('api.email_utils.EmailMultiAlternatives.send', side_effect=OSError('SMTP connection refused')):
+            fail_resp = self.client.post(
+                '/api/auth/register/',
+                {'username': 'smtp_fail_user', 'email': 'smtpfail@test.local', 'password': 'Password123!'},
+                format='json',
+            )
+            self.assertEqual(fail_resp.status_code, status.HTTP_503_SERVICE_UNAVAILABLE)
+            self.assertFalse(User.objects.filter(username='smtp_fail_user').exists())
 
