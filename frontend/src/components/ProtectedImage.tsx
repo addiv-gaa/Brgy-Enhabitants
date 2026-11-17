@@ -16,8 +16,17 @@ function resolveMediaPath(rawSrc: string): string {
         return rawSrc;
     }
     if (rawSrc.startsWith('http://') || rawSrc.startsWith('https://')) {
-        if (API_URL && rawSrc.startsWith(API_URL)) {
-            return rawSrc.slice(API_URL.length);
+        try {
+            const parsed = new URL(rawSrc);
+            // Strip any mismatched scheme/host (e.g. http:// behind HTTPS proxy) so Axios uses api.baseURL + auth headers
+            if (parsed.pathname.startsWith('/media/')) {
+                return `${parsed.pathname}${parsed.search}`;
+            }
+            if (API_URL && rawSrc.startsWith(API_URL)) {
+                return rawSrc.slice(API_URL.length) || '/';
+            }
+        } catch {
+            // Fall through cleanly if malformed URL
         }
         return rawSrc;
     }

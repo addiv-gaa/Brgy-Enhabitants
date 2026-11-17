@@ -222,24 +222,49 @@ export default function ResidentModal({ mode, resident, households, onClose, onS
                 </div>
 
                 <div className="flex-1 overflow-y-auto p-4 sm:p-6 bg-white">
-                    {hasPendingUpdates && (
-                        <div className="mb-6 bg-indigo-50 border border-indigo-200 rounded-xl p-4">
-                            <h3 className="text-xs font-bold text-indigo-900 uppercase tracking-wider mb-2">
-                                {reqType === 'CLAIM'
-                                    ? `Submitted Account Claim Details (Applicant: @${resident?.pending_user_username || 'resident'})`
-                                    : 'Proposed Profile Update Changes'}
-                            </h3>
-                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
-                                {Object.entries(pendingUpdates).map(([key, val]) => {
-                                    if (val === '' || val === null || val === undefined) return null;
-                                    const label = PENDING_FIELD_LABELS[key] || key.replace(/_/g, ' ');
-                                    return (
-                                        <div key={key} className="bg-white rounded-md p-2 border border-indigo-100 flex justify-between gap-2">
-                                            <span className="font-bold text-gray-600 capitalize">{label}:</span>
-                                            <span className="font-semibold text-indigo-900 text-right">{formatPendingValue(key, val)}</span>
+                    {(reqType || previewIdImage) && (
+                        <div className="mb-6 bg-indigo-50/80 border border-indigo-200 rounded-xl p-4 space-y-4">
+                            <div className="grid grid-cols-1 md:grid-cols-3 gap-4 items-start">
+                                <div className="md:col-span-2">
+                                    <h3 className="text-xs font-bold text-indigo-900 uppercase tracking-wider mb-2">
+                                        {reqType === 'CLAIM'
+                                            ? `Submitted Account Claim Details (Applicant: @${resident?.pending_user_username || 'resident'})`
+                                            : reqType === 'UPDATE'
+                                            ? 'Proposed Profile Update Changes'
+                                            : reqType === 'NEW'
+                                            ? 'New Resident Self-Registration Verification'
+                                            : 'Uploaded Valid ID / Proof of Residency'}
+                                    </h3>
+                                    {hasPendingUpdates ? (
+                                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                                            {Object.entries(pendingUpdates).map(([key, val]) => {
+                                                if (val === '' || val === null || val === undefined) return null;
+                                                const label = PENDING_FIELD_LABELS[key] || key.replace(/_/g, ' ');
+                                                return (
+                                                    <div key={key} className="bg-white rounded-md p-2 border border-indigo-100 flex justify-between gap-2">
+                                                        <span className="font-bold text-gray-600 capitalize">{label}:</span>
+                                                        <span className="font-semibold text-indigo-900 text-right">{formatPendingValue(key, val)}</span>
+                                                    </div>
+                                                );
+                                            })}
                                         </div>
-                                    );
-                                })}
+                                    ) : (
+                                        <p className="text-xs text-indigo-800">
+                                            Verify the attached Valid ID / Proof of Residency against the resident information below before validating or approving.
+                                        </p>
+                                    )}
+                                </div>
+
+                                <div className="md:col-span-1 bg-white p-3 rounded-lg border border-indigo-100">
+                                    <span className="block text-[11px] font-bold text-indigo-900 uppercase tracking-wider mb-2">
+                                        Valid ID / Proof of Residency
+                                    </span>
+                                    <ProtectedImage
+                                        src={previewIdImage}
+                                        alt="Resident Valid ID"
+                                        className="w-full max-h-48 object-contain rounded-md border border-gray-200 bg-gray-50"
+                                    />
+                                </div>
                             </div>
                         </div>
                     )}
@@ -416,11 +441,6 @@ export default function ResidentModal({ mode, resident, households, onClose, onS
                                 <input type="checkbox" name="is_out_of_school" checked={formData.is_out_of_school} onChange={handleChange} disabled={isViewOnly} className="w-4 h-4 text-green-600 rounded" />
                                 <span className="text-sm font-medium text-gray-700">Out of School (OSY/OSC)</span>
                             </label>
-                        </div>
-
-                        <h3 className={sectionHeaderClass}>Valid ID / Proof of Residency</h3>
-                        <div className="max-w-sm">
-                            <ProtectedImage src={previewIdImage} alt="Resident Valid ID" />
                         </div>
 
                     </form>
