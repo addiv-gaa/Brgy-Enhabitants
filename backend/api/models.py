@@ -188,9 +188,61 @@ class Resident(models.Model):
     ]
     employment_status = models.CharField(max_length=50, choices=EMPLOYMENT_STATUS_CHOICES, blank=True, null=True)
 
-    # --- Approval Queue Logic ---
-    is_approved = models.BooleanField(default=True)
-    submitted_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='submitted_residents')
+    # --- Verification, Two-Step Queue & Claim Lifecycle ---
+    REQUEST_STATUS_CHOICES = [
+        ('NONE', 'None'),
+        ('PENDING_VALIDATION', 'Pending Validation'),
+        ('PENDING_APPROVAL', 'Pending Approval'),
+        ('REJECTED', 'Rejected'),
+    ]
+    APPROVAL_TYPE_CHOICES = [
+        ('NONE', 'None'),
+        ('NEW', 'New Registration'),
+        ('CLAIM', 'Account Claim'),
+        ('UPDATE', 'Profile Update'),
+        ('IMPORT', 'Excel Import'),
+    ]
+
+    is_validated = models.BooleanField(default=False)
+    validated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='validated_residents'
+    )
+    validated_at = models.DateTimeField(null=True, blank=True)
+
+    is_approved = models.BooleanField(default=False)
+    approved_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='approved_residents'
+    )
+    approved_at = models.DateTimeField(null=True, blank=True)
+
+    submitted_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='submitted_residents'
+    )
+    pending_user = models.OneToOneField(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='pending_resident_claim'
+    )
+    pending_id_picture = models.ImageField(upload_to='residents/ids/', blank=True, null=True)
+    request_status = models.CharField(max_length=25, choices=REQUEST_STATUS_CHOICES, default='NONE')
+    approval_type = models.CharField(max_length=20, choices=APPROVAL_TYPE_CHOICES, default='NONE')
+    pending_updates = models.JSONField(default=dict, blank=True)
+    rejection_reason = models.TextField(blank=True, null=True)
+    household_notes = models.CharField(max_length=255, blank=True, null=True)
 
     email_address= models.EmailField(blank=True, null=True)
     highest_education = models.CharField(max_length=100, blank=True, null=True)
@@ -218,10 +270,16 @@ class Resident(models.Model):
     
     history = HistoricalRecords()
 
+    @property
+    def formatted_id(self):
+        return f"RES-{self.id:05d}" if self.id else None
+
     def __str__(self):
         name = f"{self.first_name} {self.last_name}"
         if self.suffix:
             name += f" {self.suffix}"
+        if self.id:
+            return f"[{self.formatted_id}] {name}"
         return name
 
 
