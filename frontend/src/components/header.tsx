@@ -72,28 +72,50 @@ const PageHeader = ({ toggleSidebar }: { toggleSidebar?: () => void }) => {
                 </div>
             </div>
             
-            {/* Right Side: Auth Button */}
-            <div className="flex items-center shrink-0">
+            {/* Right Side: Auth & Profile Buttons */}
+            <div className="flex items-center gap-2 shrink-0">
                 {isLoggedIn ? (
-                    <button 
-                        onClick={() => setIsConfirmingLogout(true)}
-                        className="flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3 py-1.5 bg-red-50 text-red-600 border border-red-200 rounded-md text-xs font-semibold hover:bg-red-100 transition-colors min-h-[36px]"
-                    >
-                        <svg xmlns="http://www.w3.org/2000/svg" className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-                            <path d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1" />
-                        </svg>
-                        Logout
-                    </button>
+                    <>
+                        <button
+                            type="button"
+                            onClick={ProfileClicked}
+                            className="flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 bg-green-50 text-green-700 border border-green-200 rounded-md text-xs font-semibold hover:bg-green-100 transition-colors min-h-[36px]"
+                        >
+                            <svg xmlns="http://www.w3.org/2000/svg" className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                                <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" />
+                                <circle cx="12" cy="7" r="4" />
+                            </svg>
+                            <span className="hidden xs:inline sm:inline">My Profile</span>
+                        </button>
+                        <button 
+                            onClick={() => setIsConfirmingLogout(true)}
+                            className="flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3 py-1.5 bg-red-50 text-red-600 border border-red-200 rounded-md text-xs font-semibold hover:bg-red-100 transition-colors min-h-[36px]"
+                        >
+                            <svg xmlns="http://www.w3.org/2000/svg" className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                                <path d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1" />
+                            </svg>
+                            Logout
+                        </button>
+                    </>
                 ) : (
-                    <button 
-                        onClick={() => navigate('/login')}
-                        className="flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3 py-1.5 bg-green-50 text-green-700 border border-green-200 rounded-md text-xs font-semibold hover:bg-green-100 transition-colors min-h-[36px]"
-                    >
-                        <svg xmlns="http://www.w3.org/2000/svg" className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-                            <path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4M10 17l5-5-5-5M15 12H3" />
-                        </svg>
-                        Login
-                    </button>
+                    <>
+                        <button
+                            type="button"
+                            onClick={() => navigate('/register')}
+                            className="flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 bg-white text-green-700 border border-green-200 rounded-md text-xs font-semibold hover:bg-green-50 transition-colors min-h-[36px]"
+                        >
+                            Register
+                        </button>
+                        <button 
+                            onClick={() => navigate('/login')}
+                            className="flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3 py-1.5 bg-green-50 text-green-700 border border-green-200 rounded-md text-xs font-semibold hover:bg-green-100 transition-colors min-h-[36px]"
+                        >
+                            <svg xmlns="http://www.w3.org/2000/svg" className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                                <path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4M10 17l5-5-5-5M15 12H3" />
+                            </svg>
+                            Login
+                        </button>
+                    </>
                 )}
             </div>
             {isConfirmingLogout && (

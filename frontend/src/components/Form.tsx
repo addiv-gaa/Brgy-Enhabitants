@@ -331,7 +331,17 @@ function Form({ route, method }: FormProps) {
                         
                         {/* TOGGLE LINKS */}
                         {method === "login" ? (
-                            <p className="text-center text-sm text-gray-500 mt-4"><span onClick={() => navigate("/")} className="font-semibold text-green-500 hover:text-green-400 cursor-pointer">Back to Home Page</span></p>
+                            <div className="space-y-2 mt-4">
+                                <p className="text-center text-sm text-gray-500">
+                                    Don't have a resident account?{" "}
+                                    <span onClick={() => navigate("/register")} className="font-semibold text-green-600 hover:text-green-500 cursor-pointer">
+                                        Register here
+                                    </span>
+                                </p>
+                                <p className="text-center text-sm text-gray-500">
+                                    <span onClick={() => navigate("/")} className="font-semibold text-green-500 hover:text-green-400 cursor-pointer">Back to Home Page</span>
+                                </p>
+                            </div>
                         ) : (
                             <p className="text-center text-sm text-gray-500 mt-4">Already have an account? <span onClick={() => navigate("/login")} className="font-semibold text-green-500 hover:text-green-400 cursor-pointer">Sign in</span></p>
                         )}

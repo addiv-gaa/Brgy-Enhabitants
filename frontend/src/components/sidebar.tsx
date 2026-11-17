@@ -110,6 +110,16 @@ const Sidebar = ({ isOpen = true }: { isOpen?: boolean }) => {
                 <div className="space-y-1">
                     {renderMenuSection(MENU_CONFIG.residentServices)}
 
+                    {auth?.user && (
+                        renderMenuSection([
+                            {
+                                label: "My Profile & Household",
+                                path: "/profile",
+                                icon: "M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z",
+                            },
+                        ])
+                    )}
+
                     {isCaptainOrSecretary && (
                         <>
                             <div className="px-6 mt-4 mb-2 text-[10px] font-bold text-green-300 uppercase tracking-wider">Administration</div>
@@ -121,12 +131,23 @@ const Sidebar = ({ isOpen = true }: { isOpen?: boolean }) => {
 
             {/* Bottom User Profile Section */}
             <div className="p-4 w-64 z-10 bg-[#1e7b2b]">
-                <div className="bg-[#44934e] rounded-lg p-3 flex items-center border border-[#2e8f3b]">
-                    <div className="flex flex-col">
-                        <span className="text-[10px] text-green-200 uppercase font-bold tracking-wider leading-none">Logged in as</span>
-                        <span className="text-sm font-semibold text-white leading-tight mt-0.5">{username}</span>
+                <button
+                    type="button"
+                    onClick={() => navigate(auth?.user ? '/profile' : '/login')}
+                    className="w-full text-left bg-[#44934e] hover:bg-[#3a8344] transition-colors rounded-lg p-3 flex items-center justify-between border border-[#2e8f3b] cursor-pointer"
+                >
+                    <div className="flex flex-col min-w-0">
+                        <span className="text-[10px] text-green-200 uppercase font-bold tracking-wider leading-none">
+                            {auth?.user ? 'Logged in as' : 'Guest Visitor'}
+                        </span>
+                        <span className="text-sm font-semibold text-white leading-tight mt-0.5 truncate">
+                            {auth?.user ? username : 'Sign in or Register'}
+                        </span>
                     </div>
-                </div>
+                    <span className="text-[10px] text-green-200 font-semibold shrink-0 ml-2">
+                        {auth?.user ? 'Profile →' : 'Login →'}
+                    </span>
+                </button>
             </div>
         </div>
     );

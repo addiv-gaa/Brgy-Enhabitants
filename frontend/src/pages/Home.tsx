@@ -47,6 +47,7 @@ export default function Home() {
 
     const [announcements, setAnnouncements] = useState<any[]>([]);
     const [emergencyContacts, setEmergencyContacts] = useState<any[]>([]);
+    const [residentStatus, setResidentStatus] = useState<any | null>(null);
 
     const fetchAnnouncements = useCallback(async () => {
         try {
@@ -86,11 +87,22 @@ export default function Home() {
                 } catch (error) {
                     console.error("Error fetching stats:", error);
                 }
+            } else if (auth?.user && isResident) {
+                try {
+                    const profRes = await api.get('/api/user/profile/');
+                    if (profRes.data) {
+                        setResidentStatus(profRes.data);
+                    }
+                } catch (error) {
+                    console.error("Error fetching resident onboarding status:", error);
+                }
+            } else {
+                setResidentStatus(null);
             }
         };
 
         fetchDashboardData();
-    }, [auth?.user, isCaptainOrSecretary, fetchAnnouncements, fetchEmergencyContacts]);
+    }, [auth?.user, isCaptainOrSecretary, isResident, fetchAnnouncements, fetchEmergencyContacts]);
 
     return (
         <div className="h-full w-full flex bg-gray-100 overflow-hidden text-gray-800">
@@ -130,6 +142,126 @@ export default function Home() {
                         {/* --- VIEW 2: RESIDENT PORTAL --- */}
                         {isResident && (
                             <>
+                                {/* RESIDENT ACCOUNT & PROFILE STATUS BANNER */}
+                                {auth?.user && residentStatus && (
+                                    <div className="w-full max-w-5xl mx-auto px-4 sm:px-8 md:px-12 mb-6">
+                                        {residentStatus.approval_status === 'UNLINKED' && (
+                                            <div className="bg-blue-50 border border-blue-200 rounded-xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-sm">
+                                                <div>
+                                                    <span className="inline-block px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-blue-100 text-blue-800 uppercase tracking-wider mb-1">
+                                                        Registration Required
+                                                    </span>
+                                                    <h3 className="font-bold text-blue-950 text-base">Complete Your Barangay Resident Profile</h3>
+                                                    <p className="text-xs sm:text-sm text-blue-800 mt-0.5">
+                                                        Submit your official RBI resident details and Valid ID to verify your residency or connect to your existing census record.
+                                                    </p>
+                                                </div>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => navigate('/profile')}
+                                                    className="px-4 py-2.5 bg-blue-600 text-white text-xs sm:text-sm font-bold rounded-lg hover:bg-blue-700 transition-colors shrink-0 shadow-sm"
+                                                >
+                                                    Complete RBI Form &rarr;
+                                                </button>
+                                            </div>
+                                        )}
+
+                                        {!residentStatus.is_verified_resident && residentStatus.approval_status === 'PENDING_VALIDATION' && (
+                                            <div className="bg-amber-50 border border-amber-200 rounded-xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-sm">
+                                                <div>
+                                                    <span className="inline-block px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 text-amber-800 uppercase tracking-wider mb-1">
+                                                        Step 1 of 2 &middot; Awaiting Admin Validation
+                                                    </span>
+                                                    <h3 className="font-bold text-amber-950 text-base">
+                                                        {residentStatus.approval_type === 'CLAIM'
+                                                            ? `Account Claim (${residentStatus.formatted_id}) Under Review`
+                                                            : `Resident Registration (${residentStatus.formatted_id || 'Pending'}) Submitted`}
+                                                    </h3>
+                                                    <p className="text-xs sm:text-sm text-amber-800 mt-0.5">
+                                                        Your profile is in the Validation Queue for Barangay Admin verification before final Punong Barangay approval.
+                                                    </p>
+                                                </div>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => navigate('/profile')}
+                                                    className="px-4 py-2.5 bg-white text-amber-800 border border-amber-300 text-xs sm:text-sm font-bold rounded-lg hover:bg-amber-100 transition-colors shrink-0"
+                                                >
+                                                    View Status
+                                                </button>
+                                            </div>
+                                        )}
+
+                                        {!residentStatus.is_verified_resident && residentStatus.approval_status === 'PENDING_APPROVAL' && (
+                                            <div className="bg-indigo-50 border border-indigo-200 rounded-xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-sm">
+                                                <div>
+                                                    <span className="inline-block px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-indigo-100 text-indigo-800 uppercase tracking-wider mb-1">
+                                                        Step 2 of 2 &middot; Validated by Admin ({residentStatus.request_validated_by_username || residentStatus.validated_by_username || 'Admin'})
+                                                    </span>
+                                                    <h3 className="font-bold text-indigo-950 text-base">
+                                                        Awaiting Punong Barangay Approval ({residentStatus.formatted_id})
+                                                    </h3>
+                                                    <p className="text-xs sm:text-sm text-indigo-800 mt-0.5">
+                                                        Your identity has been validated by Admin and is now in the Captain's Approval Queue.
+                                                    </p>
+                                                </div>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => navigate('/profile')}
+                                                    className="px-4 py-2.5 bg-white text-indigo-800 border border-indigo-300 text-xs sm:text-sm font-bold rounded-lg hover:bg-indigo-100 transition-colors shrink-0"
+                                                >
+                                                    View Status
+                                                </button>
+                                            </div>
+                                        )}
+
+                                        {residentStatus.approval_status === 'REJECTED' && (
+                                            <div className="bg-red-50 border border-red-200 rounded-xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-sm">
+                                                <div>
+                                                    <span className="inline-block px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-red-100 text-red-800 uppercase tracking-wider mb-1">
+                                                        Action Required &middot; Returned for Revision
+                                                    </span>
+                                                    <h3 className="font-bold text-red-950 text-base">Your Resident Profile Submission Needs Attention</h3>
+                                                    <p className="text-xs sm:text-sm text-red-800 mt-0.5">
+                                                        Reason: {residentStatus.rejection_reason || 'Please review your submitted information and valid ID.'}
+                                                    </p>
+                                                </div>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => navigate('/profile')}
+                                                    className="px-4 py-2.5 bg-red-600 text-white text-xs sm:text-sm font-bold rounded-lg hover:bg-red-700 transition-colors shrink-0 shadow-sm"
+                                                >
+                                                    Review &amp; Resubmit
+                                                </button>
+                                            </div>
+                                        )}
+
+                                        {residentStatus.is_verified_resident && (
+                                            <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-sm">
+                                                <div className="flex flex-wrap items-center gap-2.5">
+                                                    <span className="px-2.5 py-1 rounded-md text-xs font-bold bg-emerald-700 text-white font-mono">
+                                                        {residentStatus.formatted_id}
+                                                    </span>
+                                                    <div>
+                                                        <h3 className="font-bold text-emerald-950 text-sm sm:text-base">
+                                                            Verified Barangay Resident &mdash; {residentStatus.first_name} {residentStatus.last_name}
+                                                        </h3>
+                                                        <p className="text-xs text-emerald-800">
+                                                            Validated by <span className="font-semibold">{residentStatus.validated_by_username || 'System'}</span> &middot; Approved by <span className="font-semibold">{residentStatus.approved_by_username || 'Captain'}</span>
+                                                        </p>
+                                                    </div>
+                                                </div>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => navigate('/profile')}
+                                                    className="px-4 py-2 bg-white text-emerald-800 border border-emerald-300 text-xs sm:text-sm font-bold rounded-lg hover:bg-emerald-100 transition-colors shrink-0"
+                                                >
+                                                    My Profile &amp; Household
+                                                </button>
+                                            </div>
+                                        )}
+                                    </div>
+                                )}
+
                                 {/* PUNONG BARANGAY MESSAGE */}
                                 {settings && (
                                     <div className="flex flex-col md:flex-row items-center md:items-start gap-8 mb-12 mt-4 w-full max-w-5xl mx-auto px-4 sm:px-8 md:px-12">
