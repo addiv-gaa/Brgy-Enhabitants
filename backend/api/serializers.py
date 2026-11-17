@@ -1,4 +1,5 @@
 import datetime
+import json
 from django.db.models import Q
 from django.utils import timezone
 from django.contrib.auth.models import User
@@ -28,6 +29,7 @@ from .models import (
     AiQueryStatistic,
     EmergencyContact,
     BarangayOfficial,
+    OfficialCommitteeMembership,
     OfficialTab,
     BarangayFAQ,
 )
@@ -422,6 +424,14 @@ class AiQueryStatisticSerializer(serializers.ModelSerializer):
         model = AiQueryStatistic
         # We include 'created_at' as it's required for the chart's monthly buckets
         fields = ['id', 'user', 'prompt', 'response', 'created_at']
+class OfficialCommitteeMembershipSerializer(serializers.ModelSerializer):
+    tab_name = serializers.ReadOnlyField(source='tab.name')
+
+    class Meta:
+        model = OfficialCommitteeMembership
+        fields = ['tab', 'tab_name', 'order', 'position']
+
+
 class OfficialTabSerializer(serializers.ModelSerializer):
     officials_count = serializers.SerializerMethodField()
 
@@ -430,7 +440,9 @@ class OfficialTabSerializer(serializers.ModelSerializer):
         fields = ['id', 'name', 'description', 'order', 'is_active', 'officials_count', 'created_at']
 
     def get_officials_count(self, obj):
-        return BarangayOfficial.objects.filter(Q(tab=obj) | Q(committee_tabs=obj)).distinct().count()
+        return BarangayOfficial.objects.filter(
+            Q(tab=obj) | Q(committee_tabs=obj) | Q(committee_memberships__tab=obj)
+        ).distinct().count()
 
 
 class BarangayOfficialSerializer(serializers.ModelSerializer):
@@ -441,6 +453,7 @@ class BarangayOfficialSerializer(serializers.ModelSerializer):
         required=False,
     )
     committee_tab_names = serializers.SerializerMethodField()
+    committee_memberships = OfficialCommitteeMembershipSerializer(many=True, read_only=True)
 
     class Meta:
         model = BarangayOfficial
@@ -462,24 +475,109 @@ class BarangayOfficialSerializer(serializers.ModelSerializer):
             clean_ids = [val for val in mutable.getlist('committee_tabs') if str(val).strip() != '']
             mutable.setlist('committee_tabs', clean_ids)
             data = mutable
-        return super().to_internal_value(data)
+
+        ret = super().to_internal_value(data)
+
+        raw_assignments = data.get('committee_assignments') if hasattr(data, 'get') else None
+        if raw_assignments is not None:
+            if isinstance(raw_assignments, str):
+                try:
+                    loaded = json.loads(raw_assignments) if raw_assignments.strip() else []
+                except json.JSONDecodeError:
+                    raise serializers.ValidationError({'committee_assignments': 'Invalid JSON payload for committee assignments.'})
+            else:
+                loaded = raw_assignments
+
+            if not isinstance(loaded, list):
+                raise serializers.ValidationError({'committee_assignments': 'committee_assignments must be a list.'})
+
+            primary_tab = ret.get('tab', self.instance.tab if self.instance else None)
+            primary_tab_id = primary_tab.id if primary_tab else None
+            valid_tabs_by_id = {t.id: t for t in OfficialTab.objects.all()}
+            seen_tabs = set()
+            parsed_assignments = []
+
+            for entry in loaded:
+                if not isinstance(entry, dict):
+                    raise serializers.ValidationError({'committee_assignments': 'Each committee assignment must be an object.'})
+                try:
+                    tab_id = int(entry.get('tab'))
+                except (TypeError, ValueError):
+                    raise serializers.ValidationError({'committee_assignments': 'Invalid committee tab ID.'})
+                if tab_id not in valid_tabs_by_id:
+                    raise serializers.ValidationError({'committee_assignments': f'Committee tab ID {tab_id} does not exist.'})
+                if primary_tab_id and tab_id == primary_tab_id:
+                    continue
+                if tab_id in seen_tabs:
+                    continue
+                seen_tabs.add(tab_id)
+
+                raw_order = entry.get('order', 1)
+                try:
+                    order_val = int(raw_order)
+                except (TypeError, ValueError):
+                    raise serializers.ValidationError({'committee_assignments': f'Hierarchy order for tab {tab_id} must be an integer.'})
+                if order_val < 0:
+                    raise serializers.ValidationError({'committee_assignments': 'Hierarchy order cannot be negative.'})
+
+                pos_val = normalize_whitespace(entry.get('position') or '')[:100]
+                parsed_assignments.append({'tab_id': tab_id, 'order': order_val, 'position': pos_val})
+
+            ret['_committee_assignments'] = parsed_assignments
+            ret['committee_tabs'] = [valid_tabs_by_id[item['tab_id']] for item in parsed_assignments]
+
+        return ret
 
     def _sync_committee_label(self, instance):
         tabs = sorted(instance.committee_tabs.all(), key=lambda t: (natural_sort_key(t.name), t.id))
         instance.committee = ', '.join(t.name for t in tabs if t.name)
         instance.save(update_fields=['committee'])
 
+    def _sync_committee_memberships(self, instance, parsed_assignments, committee_tabs_provided):
+        if instance.tab_id:
+            OfficialCommitteeMembership.objects.filter(official=instance, tab_id=instance.tab_id).delete()
+            if instance.committee_tabs.filter(id=instance.tab_id).exists():
+                instance.committee_tabs.remove(instance.tab_id)
+
+        if parsed_assignments is not None:
+            target_tab_ids = {item['tab_id'] for item in parsed_assignments}
+            OfficialCommitteeMembership.objects.filter(official=instance).exclude(tab_id__in=target_tab_ids).delete()
+            for item in parsed_assignments:
+                OfficialCommitteeMembership.objects.update_or_create(
+                    official=instance,
+                    tab_id=item['tab_id'],
+                    defaults={'order': item['order'], 'position': item['position']},
+                )
+        elif committee_tabs_provided:
+            selected_tab_ids = {
+                t.id for t in instance.committee_tabs.all()
+                if not instance.tab_id or t.id != instance.tab_id
+            }
+            if instance.tab_id and instance.committee_tabs.filter(id=instance.tab_id).exists():
+                instance.committee_tabs.remove(instance.tab_id)
+            OfficialCommitteeMembership.objects.filter(official=instance).exclude(tab_id__in=selected_tab_ids).delete()
+            for tab_id in selected_tab_ids:
+                OfficialCommitteeMembership.objects.get_or_create(
+                    official=instance,
+                    tab_id=tab_id,
+                    defaults={'order': 1, 'position': ''},
+                )
+
     def create(self, validated_data):
+        parsed_assignments = validated_data.pop('_committee_assignments', None)
         committee_tabs_provided = 'committee_tabs' in validated_data
         instance = super().create(validated_data)
-        if committee_tabs_provided:
+        self._sync_committee_memberships(instance, parsed_assignments, committee_tabs_provided)
+        if parsed_assignments is not None or committee_tabs_provided:
             self._sync_committee_label(instance)
         return instance
 
     def update(self, instance, validated_data):
+        parsed_assignments = validated_data.pop('_committee_assignments', None)
         committee_tabs_provided = 'committee_tabs' in validated_data
         instance = super().update(instance, validated_data)
-        if committee_tabs_provided:
+        self._sync_committee_memberships(instance, parsed_assignments, committee_tabs_provided)
+        if parsed_assignments is not None or committee_tabs_provided:
             self._sync_committee_label(instance)
         return instance
 

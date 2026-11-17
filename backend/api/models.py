@@ -437,6 +437,21 @@ class BarangayOfficial(models.Model):
         return f'{self.name} - {self.position}'
 
 
+class OfficialCommitteeMembership(models.Model):
+    official = models.ForeignKey(BarangayOfficial, on_delete=models.CASCADE, related_name='committee_memberships')
+    tab = models.ForeignKey(OfficialTab, on_delete=models.CASCADE, related_name='committee_memberships')
+    order = models.IntegerField(default=1)
+    position = models.CharField(max_length=100, blank=True, default='')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        unique_together = ('official', 'tab')
+        ordering = ['order', 'tab__order', 'id']
+
+    def __str__(self):
+        return f"{self.official.name} -> {self.tab.name} (#{self.order})"
+
+
 
 class DemographicSnapshot(models.Model):
     snapshot_date = models.DateField(unique=True)
