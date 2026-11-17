@@ -1,4 +1,5 @@
 import io
+import json
 import os
 import re
 import shutil
@@ -671,6 +672,75 @@ class ResidentLifecycleAndDeduplicationTests(APITestCase):
         self.assertEqual(clear_resp.data['committee_tabs'], [])
         self.assertEqual(clear_resp.data['committee'], '')
         self.assertEqual(self.client.get(f'/api/barangay-officials/?tab={peace_tab.id}').data, [])
+
+    def test_barangay_official_per_tab_committee_hierarchy_and_role_override(self):
+        self.client.force_authenticate(user=self.admin_user)
+        council_tab = OfficialTab.objects.create(name='Barangay Council', order=1)
+        peace_tab = OfficialTab.objects.create(name='Barangay Peace and Order Committee', order=2)
+        bcpc_tab = OfficialTab.objects.create(name='Barangay Council for the Protection of Children', order=3)
+
+        # Kagawad is order=2 in Barangay Council, but order=1 (Committee Chairperson) in Peace & Order, and order=3 in BCPC
+        assignments = [
+            {'tab': peace_tab.id, 'order': 1, 'position': 'Committee Chairperson'},
+            {'tab': bcpc_tab.id, 'order': 3, 'position': ''},
+        ]
+        create_resp = self.client.post(
+            '/api/barangay-officials/',
+            {
+                'tab': str(council_tab.id),
+                'name': 'Hon. Cristopher Torres',
+                'position': 'Sangguniang Barangay Member',
+                'contact_number': '09172223344',
+                'order': '2',
+                'committee_tabs_submitted': '1',
+                'committee_assignments': json.dumps(assignments),
+            },
+            format='multipart',
+        )
+        self.assertEqual(create_resp.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(create_resp.data['order'], 2)
+        self.assertEqual(sorted(create_resp.data['committee_tabs']), sorted([peace_tab.id, bcpc_tab.id]))
+        memberships = {m['tab']: m for m in create_resp.data['committee_memberships']}
+        self.assertEqual(memberships[peace_tab.id]['order'], 1)
+        self.assertEqual(memberships[peace_tab.id]['position'], 'Committee Chairperson')
+        self.assertEqual(memberships[bcpc_tab.id]['order'], 3)
+        self.assertEqual(memberships[bcpc_tab.id]['position'], '')
+
+        # Invalid negative hierarchy order is rejected with 400
+        official_id = create_resp.data['id']
+        bad_resp = self.client.put(
+            f'/api/barangay-officials/{official_id}/',
+            {
+                'tab': str(council_tab.id),
+                'name': 'Hon. Cristopher Torres',
+                'position': 'Sangguniang Barangay Member',
+                'contact_number': '09172223344',
+                'order': '2',
+                'committee_assignments': json.dumps([{'tab': peace_tab.id, 'order': -1, 'position': ''}]),
+            },
+            format='multipart',
+        )
+        self.assertEqual(bad_resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Updating assignment hierarchy (0 allowed) and removing BCPC updates memberships & counts cleanly
+        update_resp = self.client.put(
+            f'/api/barangay-officials/{official_id}/',
+            {
+                'tab': str(council_tab.id),
+                'name': 'Hon. Cristopher Torres',
+                'position': 'Sangguniang Barangay Member',
+                'contact_number': '09172223344',
+                'order': '2',
+                'committee_assignments': json.dumps([{'tab': peace_tab.id, 'order': 0, 'position': 'Chair'}]),
+            },
+            format='multipart',
+        )
+        self.assertEqual(update_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(update_resp.data['committee_tabs'], [peace_tab.id])
+        updated_memberships = {m['tab']: m for m in update_resp.data['committee_memberships']}
+        self.assertEqual(updated_memberships[peace_tab.id]['order'], 0)
+        self.assertEqual(updated_memberships[peace_tab.id]['position'], 'Chair')
+        self.assertNotIn(bcpc_tab.id, updated_memberships)
 
     def test_available_households_enriched_with_alleys_natural_sort_and_no_pii(self):
         hh_ten = Household.objects.create(
