@@ -1,5 +1,14 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import ProtectedImage from './ProtectedImage';
+import { PH_MOBILE_LENGTH, sanitizePhoneInput, validatePhMobile } from '../utils/phoneHelpers';
+import {
+    CIVIL_STATUS_OPTIONS,
+    EMPLOYMENT_STATUS_OPTIONS,
+    INHABITANT_TYPE_OPTIONS,
+    RELATIONSHIP_OPTIONS,
+    SEX_OPTIONS,
+} from '../utils/residentOptions';
+import { sortByLabelNaturally } from '../utils/sortHelpers';
 
 export interface ResidentProperties {
     id?: number;
@@ -123,7 +132,13 @@ export default function ResidentModal({ mode, resident, households, onClose, onS
     const [formData, setFormData] = useState<ResidentProperties>(() =>
         resident ? { ...DEFAULT_FORM_STATE, ...resident } : DEFAULT_FORM_STATE
     );
+    const [phoneError, setPhoneError] = useState<string | null>(null);
     const isViewOnly = mode === 'view';
+
+    const sortedHouseholds = useMemo(
+        () => sortByLabelNaturally(households, h => `${h.address} HH-${String(h.id).padStart(5, '0')}`),
+        [households]
+    );
 
     const handleChange = (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => {
         const { name, value, type } = e.target;
@@ -132,16 +147,20 @@ export default function ResidentModal({ mode, resident, households, onClose, onS
             const checked = (e.target as HTMLInputElement).checked;
             setFormData((prev) => ({ ...prev, [name]: checked }));
         } else {
+            const nextValue = name === 'contact_number' ? sanitizePhoneInput(value) : value;
+            if (name === 'contact_number') {
+                setPhoneError(null);
+            }
             setFormData((prev) => {
                 const newData: ResidentProperties = {
                     ...prev,
-                    [name]: name === 'household' ? (value ? Number(value) : null) : value,
+                    [name]: name === 'household' ? (nextValue ? Number(nextValue) : null) : nextValue,
                 };
 
                 // Automatically check Senior Citizen if birthdate makes them 60+
-                if (name === 'birth_date' && value) {
+                if (name === 'birth_date' && nextValue) {
                     const today = new Date();
-                    const birthDate = new Date(value);
+                    const birthDate = new Date(nextValue);
                     let age = today.getFullYear() - birthDate.getFullYear();
                     const m = today.getMonth() - birthDate.getMonth();
                     if (m < 0 || (m === 0 && today.getDate() < birthDate.getDate())) {
@@ -157,6 +176,15 @@ export default function ResidentModal({ mode, resident, households, onClose, onS
 
     const handleSubmit = (e: React.FormEvent) => {
         e.preventDefault();
+        const phoneChanged = !resident || formData.contact_number !== (resident.contact_number || '');
+        if (phoneChanged) {
+            const err = validatePhMobile(formData.contact_number, false);
+            if (err) {
+                setPhoneError(err);
+                return;
+            }
+        }
+        setPhoneError(null);
         onSave(formData);
     };
 
@@ -276,9 +304,9 @@ export default function ResidentModal({ mode, resident, households, onClose, onS
                             <div className="md:col-span-1">
                                 <label className={labelClass}>Inhabitant Type *</label>
                                 <select name="inhabitant_type" value={formData.inhabitant_type} onChange={handleChange} required disabled={isViewOnly} className={inputClass}>
-                                    <option value="NON-MIGRANT">Non-Migrant</option>
-                                    <option value="MIGRANT">Migrant</option>
-                                    <option value="TRANSIENT">Transient</option>
+                                    {INHABITANT_TYPE_OPTIONS.map(opt => (
+                                        <option key={opt.value} value={opt.value}>{opt.label}</option>
+                                    ))}
                                 </select>
                             </div>
                             <div className="md:col-span-1">
@@ -288,17 +316,17 @@ export default function ResidentModal({ mode, resident, households, onClose, onS
                             <div className="md:col-span-1">
                                 <label className={labelClass}>Civil Status *</label>
                                 <select name="civil_status" value={formData.civil_status} onChange={handleChange} required disabled={isViewOnly} className={inputClass}>
-                                    <option value="Single">Single</option>
-                                    <option value="Married">Married</option>
-                                    <option value="Widowed">Widowed</option>
-                                    <option value="Separated">Separated</option>
+                                    {CIVIL_STATUS_OPTIONS.map(opt => (
+                                        <option key={opt} value={opt}>{opt}</option>
+                                    ))}
                                 </select>
                             </div>
                             <div className="md:col-span-1">
                                 <label className={labelClass}>Sex *</label>
                                 <select name="sex" value={formData.sex} onChange={handleChange} required disabled={isViewOnly} className={inputClass}>
-                                    <option value="Male">Male</option>
-                                    <option value="Female">Female</option>
+                                    {SEX_OPTIONS.map(opt => (
+                                        <option key={opt} value={opt}>{opt}</option>
+                                    ))}
                                 </select>
                             </div>
 
@@ -339,7 +367,21 @@ export default function ResidentModal({ mode, resident, households, onClose, onS
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                             <div>
                                 <label className={labelClass}>Contact Number</label>
-                                <input type="text" name="contact_number" value={formData.contact_number} onChange={handleChange} disabled={isViewOnly} className={inputClass} />
+                                <input
+                                    type="tel"
+                                    name="contact_number"
+                                    value={formData.contact_number}
+                                    onChange={handleChange}
+                                    disabled={isViewOnly}
+                                    inputMode="numeric"
+                                    minLength={!isViewOnly && (!resident || formData.contact_number !== (resident.contact_number || '')) && formData.contact_number ? PH_MOBILE_LENGTH : undefined}
+                                    maxLength={PH_MOBILE_LENGTH}
+                                    pattern={!isViewOnly && (!resident || formData.contact_number !== (resident.contact_number || '')) && formData.contact_number ? '09[0-9]{9}' : undefined}
+                                    placeholder="09171234567"
+                                    title="Enter an 11-digit mobile number starting with 09 (e.g., 09171234567)"
+                                    className={inputClass}
+                                />
+                                {phoneError && <p className="text-xs text-red-600 mt-1">{phoneError}</p>}
                             </div>
                             <div>
                                 <label className={labelClass}>Email Address</label>
@@ -352,9 +394,9 @@ export default function ResidentModal({ mode, resident, households, onClose, onS
                             <div>
                                 <label className={labelClass}>Employment Status</label>
                                 <select name="employment_status" value={formData.employment_status} onChange={handleChange} disabled={isViewOnly} className={inputClass}>
-                                    <option value="Employed">Employed</option>
-                                    <option value="Unemployed">Unemployed</option>
-                                    <option value="Not in Labor Force">Not in Labor Force</option>
+                                    {EMPLOYMENT_STATUS_OPTIONS.map(opt => (
+                                        <option key={opt} value={opt}>{opt}</option>
+                                    ))}
                                 </select>
                             </div>
                             <div>
@@ -389,7 +431,7 @@ export default function ResidentModal({ mode, resident, households, onClose, onS
                                 <label className={labelClass}>Link to Household (Optional)</label>
                                 <select name="household" value={formData.household || ''} onChange={handleChange} disabled={isViewOnly} className={inputClass}>
                                     <option value="">-- No Household --</option>
-                                    {households.map(h => (
+                                    {sortedHouseholds.map(h => (
                                         <option key={h.id} value={h.id}>HH-{String(h.id).padStart(5, '0')} &mdash; {h.address}</option>
                                     ))}
                                 </select>
@@ -397,12 +439,9 @@ export default function ResidentModal({ mode, resident, households, onClose, onS
                             <div>
                                 <label className={labelClass}>Relationship to Head</label>
                                 <select name="relationship_to_head" value={formData.relationship_to_head} onChange={handleChange} disabled={isViewOnly} className={inputClass}>
-                                    <option value="Head">Head of Household</option>
-                                    <option value="Spouse">Spouse</option>
-                                    <option value="Child">Child</option>
-                                    <option value="Parent">Parent</option>
-                                    <option value="Sibling">Sibling</option>
-                                    <option value="Other">Other / Non-Relative</option>
+                                    {RELATIONSHIP_OPTIONS.map(opt => (
+                                        <option key={opt.value} value={opt.value}>{opt.label}</option>
+                                    ))}
                                 </select>
                             </div>
                             <div className="md:col-span-3">

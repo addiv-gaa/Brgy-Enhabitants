@@ -1,7 +1,10 @@
-import React, { useState, useEffect, useContext, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useContext, useRef, useCallback, useMemo } from 'react';
 import { AuthContext } from '../components/AuthContext';
 import { User, Plus, Pencil, Trash2, X, Image as ImageIcon, Upload, Users, Layers, AlertCircle, ChevronLeft, ChevronRight } from 'lucide-react';
 import api from '../api';
+import { extractApiError } from '../utils/errorHelpers';
+import { PH_MOBILE_LENGTH, sanitizePhoneInput, validatePhMobile } from '../utils/phoneHelpers';
+import { sortByLabelNaturally } from '../utils/sortHelpers';
 
 const API_URL = import.meta.env.VITE_API_URL;
 
@@ -14,10 +17,17 @@ export interface OfficialTab {
     officials_count?: number;
 }
 
+export interface CommitteeTabSummary {
+    id: number;
+    name: string;
+}
+
 export interface BarangayOfficial {
     id: number;
     tab: number | null;
     tab_name?: string;
+    committee_tabs?: number[];
+    committee_tab_names?: CommitteeTabSummary[];
     name: string;
     position: string;
     committee: string;
@@ -96,14 +106,28 @@ export default function BarangayOfficials() {
     const [editingOfficial, setEditingOfficial] = useState<BarangayOfficial | null>(null);
     const [formData, setFormData] = useState<{
         tab: string;
+        committee_tabs: number[];
         name: string;
         position: string;
-        committee: string;
         contact_number: string;
         order: string;
     }>({
-        tab: '', name: '', position: 'Kagawad', committee: '', contact_number: '', order: '2'
+        tab: '', committee_tabs: [], name: '', position: 'Kagawad', contact_number: '', order: '2'
     });
+    const [formError, setFormError] = useState<string | null>(null);
+
+    const sortedTabsForDropdown = useMemo(
+        () => sortByLabelNaturally(tabs, t => t.name),
+        [tabs]
+    );
+
+    const selectedCommitteeTabObjects = useMemo(
+        () => sortByLabelNaturally(
+            tabs.filter(t => formData.committee_tabs.includes(t.id)),
+            t => t.name
+        ),
+        [tabs, formData.committee_tabs]
+    );
     
     const [imageFile, setImageFile] = useState<File | null>(null);
     const [imagePreview, setImagePreview] = useState<string | null>(null);
@@ -255,12 +279,13 @@ export default function BarangayOfficials() {
     // --- Official Modal Handlers ---
     const openModal = (official: BarangayOfficial | null = null) => {
         setEditingOfficial(official);
+        setFormError(null);
         if (official) {
             setFormData({
                 tab: official.tab ? official.tab.toString() : (tabs[0]?.id ? tabs[0].id.toString() : ''),
+                committee_tabs: official.committee_tabs ? [...official.committee_tabs] : [],
                 name: official.name,
                 position: official.position,
-                committee: official.committee || '',
                 contact_number: official.contact_number || '',
                 order: official.order.toString()
             });
@@ -270,9 +295,9 @@ export default function BarangayOfficials() {
             const defaultTabId = activeTabId !== 'all' ? activeTabId.toString() : (tabs[0]?.id ? tabs[0].id.toString() : '');
             setFormData({
                 tab: defaultTabId,
+                committee_tabs: [],
                 name: '',
                 position: 'Kagawad',
-                committee: '',
                 contact_number: '',
                 order: '2'
             });
@@ -285,10 +310,12 @@ export default function BarangayOfficials() {
     const closeModal = () => {
         setIsModalOpen(false);
         setEditingOfficial(null);
+        setFormError(null);
     };
 
     const executeSave = async () => {
         setIsSaving(true);
+        setFormError(null);
         const method = editingOfficial ? 'put' : 'post';
         const url = editingOfficial 
             ? `/api/barangay-officials/${editingOfficial.id}/`
@@ -297,12 +324,15 @@ export default function BarangayOfficials() {
         const data = new FormData();
         data.append('name', formData.name);
         data.append('position', formData.position);
-        data.append('committee', formData.committee);
         data.append('contact_number', formData.contact_number);
         data.append('order', formData.order);
         if (formData.tab) {
             data.append('tab', formData.tab);
         }
+        data.append('committee_tabs_submitted', '1');
+        formData.committee_tabs.forEach(tabId => {
+            data.append('committee_tabs', tabId.toString());
+        });
         
         if (imageFile) {
             data.append('image', imageFile);
@@ -321,11 +351,13 @@ export default function BarangayOfficials() {
                 closeModal();
                 setIsConfirmingSave(false);
             } else {
-                alert("Failed to save official.");
+                setFormError('Failed to save official.');
+                setIsConfirmingSave(false);
             }
-        } catch (error) {
+        } catch (error: unknown) {
             console.error("Error saving official:", error);
-            alert("Error saving official. Please verify the input.");
+            setFormError(extractApiError(error, 'Error saving official. Please verify the input.'));
+            setIsConfirmingSave(false);
         } finally {
             setIsSaving(false);
         }
@@ -333,6 +365,15 @@ export default function BarangayOfficials() {
 
     const handleSave = (e: React.FormEvent) => {
         e.preventDefault();
+        const phoneChanged = !editingOfficial || formData.contact_number !== (editingOfficial.contact_number || '');
+        if (phoneChanged) {
+            const phoneErr = validatePhMobile(formData.contact_number, false);
+            if (phoneErr) {
+                setFormError(phoneErr);
+                return;
+            }
+        }
+        setFormError(null);
         setIsConfirmingSave(true);
     };
 
@@ -364,6 +405,10 @@ export default function BarangayOfficials() {
     };
 
     const renderCard = (o: BarangayOfficial) => {
+        const committeeLabels = (o.committee_tab_names && o.committee_tab_names.length > 0)
+            ? o.committee_tab_names.map(ct => ct.name)
+            : (o.committee ? [o.committee] : []);
+
         return (
             <div key={o.id} className="bg-white rounded-xl border border-gray-200 p-3.5 sm:p-5 flex items-center shadow-sm relative group transition-all hover:shadow-md hover:border-green-200">
                 <div className="w-14 h-14 sm:w-16 sm:h-16 rounded-full bg-gray-100 flex items-center justify-center mr-3.5 sm:mr-5 overflow-hidden shrink-0 border-2 border-gray-100 shadow-inner">
@@ -376,9 +421,21 @@ export default function BarangayOfficials() {
                 <div className="flex-1 min-w-0">
                     <h4 className="font-bold text-gray-900 text-lg truncate">{o.name}</h4>
                     <p className="text-sm font-semibold text-green-700">{o.position}</p>
-                    {(o.committee || o.contact_number) && (
-                        <div className="mt-1.5 text-xs text-gray-500 space-y-0.5">
-                            {o.committee && <p className="truncate">Com on {o.committee}</p>}
+                    {(committeeLabels.length > 0 || o.contact_number) && (
+                        <div className="mt-1.5 text-xs text-gray-500 space-y-1">
+                            {committeeLabels.length > 0 && (
+                                <div className="flex flex-wrap gap-1">
+                                    {committeeLabels.map(label => (
+                                        <span
+                                            key={label}
+                                            className="inline-block px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 text-[11px] font-medium truncate max-w-full"
+                                            title={label}
+                                        >
+                                            {label}
+                                        </span>
+                                    ))}
+                                </div>
+                            )}
                             {o.contact_number && <p>{o.contact_number}</p>}
                         </div>
                     )}
@@ -402,7 +459,7 @@ export default function BarangayOfficials() {
     const sortedOfficials = [...officials].sort((a, b) => a.order - b.order);
     const displayedOfficials = activeTabId === 'all'
         ? sortedOfficials
-        : sortedOfficials.filter(o => o.tab === activeTabId);
+        : sortedOfficials.filter(o => o.tab === activeTabId || (o.committee_tabs ?? []).includes(activeTabId));
 
     const activeTab = tabs.find(t => t.id === activeTabId);
 
@@ -700,6 +757,12 @@ export default function BarangayOfficials() {
                         </div>
                         <div className="p-6 overflow-y-auto">
                             <form id="officialForm" onSubmit={handleSave} className="space-y-4">
+                                {formError && (
+                                    <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700 flex items-start gap-2">
+                                        <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+                                        <span>{formError}</span>
+                                    </div>
+                                )}
                                 <div className="flex items-center gap-4 mb-6">
                                     <div className="w-20 h-20 rounded-full bg-gray-100 flex flex-col items-center justify-center overflow-hidden border border-gray-200 relative group cursor-pointer shrink-0">
                                         {imagePreview ? (
@@ -723,7 +786,7 @@ export default function BarangayOfficials() {
                                     {/* Tab Assignment Dropdown */}
                                     <div className="col-span-2">
                                         <label className="block text-xs font-bold text-gray-700 mb-1.5">
-                                            Council / Committee Tab <span className="text-red-500">*</span>
+                                            Primary Council / Committee Tab <span className="text-red-500">*</span>
                                         </label>
                                         <select
                                             value={formData.tab}
@@ -732,11 +795,11 @@ export default function BarangayOfficials() {
                                             required
                                         >
                                             <option value="" disabled>Select a Tab</option>
-                                            {tabs.map(tab => (
+                                            {sortedTabsForDropdown.map(tab => (
                                                 <option key={tab.id} value={tab.id.toString()}>{tab.name}</option>
                                             ))}
                                         </select>
-                                        <p className="text-[10px] text-gray-500 mt-1">Organizes this official under the chosen tab in the council directory.</p>
+                                        <p className="text-[10px] text-gray-500 mt-1">Organizes this official under the chosen primary tab in the council directory.</p>
                                     </div>
 
                                     <div className="col-span-2">
@@ -773,24 +836,77 @@ export default function BarangayOfficials() {
                                         <p className="text-[10px] text-gray-500 mt-1">0 or 1 = Captain, 2 = Kagawad, 3+ = Other Officials</p>
                                     </div>
                                     <div className="col-span-2">
-                                        <label className="block text-xs font-bold text-gray-700 mb-1.5">Committee (Optional)</label>
-                                        <input 
-                                            type="text" 
-                                            value={formData.committee} 
-                                            onChange={e => setFormData({...formData, committee: e.target.value})}
-                                            className="w-full border border-gray-300 rounded-lg p-2.5 text-sm focus:ring-green-500 focus:border-green-500" 
-                                            placeholder="e.g. Peace & Order"
-                                        />
+                                        <label className="block text-xs font-bold text-gray-700 mb-1.5">
+                                            Committee Assignment (Optional — Auto-adds to Tab)
+                                        </label>
+                                        <select
+                                            value=""
+                                            onChange={e => {
+                                                const selectedId = Number(e.target.value);
+                                                if (!selectedId) return;
+                                                setFormData(prev => (
+                                                    prev.committee_tabs.includes(selectedId)
+                                                        ? prev
+                                                        : { ...prev, committee_tabs: [...prev.committee_tabs, selectedId] }
+                                                ));
+                                            }}
+                                            className="w-full border border-gray-300 rounded-lg p-2.5 text-sm focus:ring-green-500 focus:border-green-500 bg-white"
+                                        >
+                                            <option value="">Select a tab to add official to that committee...</option>
+                                            {sortedTabsForDropdown
+                                                .filter(tab => !formData.committee_tabs.includes(tab.id))
+                                                .map(tab => (
+                                                    <option key={tab.id} value={tab.id.toString()}>{tab.name}</option>
+                                                ))}
+                                        </select>
+                                        {selectedCommitteeTabObjects.length > 0 ? (
+                                            <div className="flex flex-wrap gap-1.5 mt-2">
+                                                {selectedCommitteeTabObjects.map(tab => (
+                                                    <span
+                                                        key={tab.id}
+                                                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200"
+                                                    >
+                                                        {tab.name}
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => setFormData(prev => ({
+                                                                ...prev,
+                                                                committee_tabs: prev.committee_tabs.filter(id => id !== tab.id),
+                                                            }))}
+                                                            className="text-emerald-600 hover:text-red-600 font-bold leading-none"
+                                                            aria-label={`Remove ${tab.name}`}
+                                                        >
+                                                            &times;
+                                                        </button>
+                                                    </span>
+                                                ))}
+                                            </div>
+                                        ) : (
+                                            <p className="text-[10px] text-gray-500 mt-1">
+                                                Selecting a committee from this dropdown automatically places the official in that tab.
+                                            </p>
+                                        )}
                                     </div>
                                     <div className="col-span-2">
                                         <label className="block text-xs font-bold text-gray-700 mb-1.5">Contact Number (Optional)</label>
                                         <input 
-                                            type="text" 
+                                            type="tel"
                                             value={formData.contact_number} 
-                                            onChange={e => setFormData({...formData, contact_number: e.target.value})}
+                                            onChange={e => {
+                                                setFormError(null);
+                                                setFormData({ ...formData, contact_number: sanitizePhoneInput(e.target.value) });
+                                            }}
+                                            inputMode="numeric"
+                                            minLength={(!editingOfficial || formData.contact_number !== (editingOfficial.contact_number || '')) && formData.contact_number ? PH_MOBILE_LENGTH : undefined}
+                                            maxLength={PH_MOBILE_LENGTH}
+                                            pattern={(!editingOfficial || formData.contact_number !== (editingOfficial.contact_number || '')) && formData.contact_number ? '09[0-9]{9}' : undefined}
                                             className="w-full border border-gray-300 rounded-lg p-2.5 text-sm focus:ring-green-500 focus:border-green-500" 
-                                            placeholder="e.g. 09123456789"
+                                            placeholder="e.g. 09171234567"
+                                            title="Enter an 11-digit mobile number starting with 09 (e.g., 09171234567)"
                                         />
+                                        <p className="text-[10px] text-gray-500 mt-1">
+                                            If entered, must be 11 numeric digits starting with 09 ({formData.contact_number.length}/{PH_MOBILE_LENGTH})
+                                        </p>
                                     </div>
                                 </div>
                             </form>

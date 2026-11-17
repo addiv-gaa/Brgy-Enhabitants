@@ -4,6 +4,8 @@ import { AuthContext } from '../components/AuthContext';
 import ResidentModal, { type ResidentProperties } from '../components/ResidentModal';
 import DialogModal, { type DialogModalProps } from '../components/DialogModal';
 import { extractApiError } from '../utils/errorHelpers';
+import { ALLEY_OPTIONS, CIVIL_STATUS_OPTIONS, SEX_OPTIONS } from '../utils/residentOptions';
+import { sortStringsNaturally } from '../utils/sortHelpers';
 
 export interface ResidentData {
     id: number;
@@ -528,10 +530,9 @@ export default function ResidentPage() {
         }
     };
 
-    const DEFAULT_ALLEYS = Array.from({ length: 12 }, (_, i) => `Alley ${i + 1}`);
-    const uniquePuroks = Array.from(new Set([...DEFAULT_ALLEYS, ...residents.map(r => r.purok)]))
-        .filter(Boolean)
-        .sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }));
+    const uniquePuroks = sortStringsNaturally(
+        Array.from(new Set([...ALLEY_OPTIONS, ...residents.map(r => r.purok)])).filter(Boolean)
+    );
 
     const handleFilterChange = (e: React.ChangeEvent<HTMLSelectElement | HTMLInputElement>) => {
         const { name, value, type } = e.target;
@@ -756,18 +757,14 @@ export default function ResidentPage() {
                                         <label className="block text-xs font-bold text-gray-600 uppercase tracking-wider mb-1">Sex</label>
                                         <select name="sex" value={filters.sex} onChange={handleFilterChange} className="w-full border border-gray-300 rounded-md p-2 text-sm bg-white">
                                             <option value="">All</option>
-                                            <option value="Male">Male</option>
-                                            <option value="Female">Female</option>
+                                            {SEX_OPTIONS.map(opt => <option key={opt} value={opt}>{opt}</option>)}
                                         </select>
                                     </div>
                                     <div>
                                         <label className="block text-xs font-bold text-gray-600 uppercase tracking-wider mb-1">Civil Status</label>
                                         <select name="civil_status" value={filters.civil_status} onChange={handleFilterChange} className="w-full border border-gray-300 rounded-md p-2 text-sm bg-white">
                                             <option value="">All</option>
-                                            <option value="Single">Single</option>
-                                            <option value="Married">Married</option>
-                                            <option value="Widowed">Widowed</option>
-                                            <option value="Separated">Separated</option>
+                                            {CIVIL_STATUS_OPTIONS.map(opt => <option key={opt} value={opt}>{opt}</option>)}
                                         </select>
                                     </div>
                                 </div>
@@ -1137,8 +1134,8 @@ export default function ResidentPage() {
                                                 className="w-full border border-gray-300 rounded-lg p-2 text-xs sm:text-sm focus:ring-2 focus:ring-green-500 focus:border-green-500 bg-gray-50 focus:bg-white transition-colors"
                                             >
                                                 <option value="null">Unchanged</option>
-                                                <option value="true">Set to True (Add)</option>
                                                 <option value="false">Set to False (Remove)</option>
+                                                <option value="true">Set to True (Add)</option>
                                             </select>
                                         </div>
                                     ))}

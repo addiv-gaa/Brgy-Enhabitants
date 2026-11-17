@@ -1,6 +1,8 @@
 import React, { useState, useEffect } from 'react';
 import api from '../api';
 import { extractApiError } from '../utils/errorHelpers';
+import { RELATIONSHIP_OPTIONS } from '../utils/residentOptions';
+import { sortByLabelNaturally } from '../utils/sortHelpers';
 
 interface ResidentSearchData {
     id: number;
@@ -42,7 +44,12 @@ export default function AssignResidentModal({ householdId, onClose, onAssignSucc
                 if (response.status === 200) {
                     const data = response.data;
                     const results = (data.results || data).filter((r: ResidentSearchData) => r.household !== householdId);
-                    setSearchResults(results);
+                    setSearchResults(
+                        sortByLabelNaturally(
+                            results,
+                            (r: ResidentSearchData) => `${r.first_name} ${r.last_name} ${r.formatted_id || `RES-${String(r.id).padStart(5, '0')}`}`
+                        )
+                    );
                 }
             } catch (error) {
                 console.error("Error searching residents:", error);
@@ -131,12 +138,11 @@ export default function AssignResidentModal({ householdId, onClose, onAssignSucc
                                         value={relationships[resident.id] || 'Other'}
                                         onChange={(e) => setRelationships(prev => ({ ...prev, [resident.id]: e.target.value }))}
                                     >
-                                        <option value="Head">Head</option>
-                                        <option value="Spouse">Spouse</option>
-                                        <option value="Child">Child</option>
-                                        <option value="Parent">Parent</option>
-                                        <option value="Sibling">Sibling</option>
-                                        <option value="Other">Other</option>
+                                        {RELATIONSHIP_OPTIONS.map(opt => (
+                                            <option key={opt.value} value={opt.value}>
+                                                {opt.value === 'Head' ? 'Head' : opt.value === 'Other' ? 'Other' : opt.label}
+                                            </option>
+                                        ))}
                                     </select>
                                     <button
                                         onClick={() => handleAssign(resident.id)}

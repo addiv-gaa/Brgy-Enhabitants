@@ -1,13 +1,26 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import api from '../api';
 import DialogModal, { type DialogModalProps } from '../components/DialogModal';
 import ProtectedImage from '../components/ProtectedImage';
 import { extractApiError } from '../utils/errorHelpers';
+import { PH_MOBILE_LENGTH, sanitizePhoneInput, validatePhMobile } from '../utils/phoneHelpers';
+import {
+    ALLEY_OPTIONS,
+    CIVIL_STATUS_OPTIONS,
+    EMPLOYMENT_STATUS_OPTIONS,
+    INHABITANT_TYPE_OPTIONS,
+    RELATIONSHIP_OPTIONS,
+    SEX_OPTIONS,
+} from '../utils/residentOptions';
+import { sortByLabelNaturally } from '../utils/sortHelpers';
 
 interface HouseholdOption {
     id: number;
     formatted_id: string;
     address: string;
+    alleys?: string[];
+    alley_summary?: string;
+    member_count?: number;
 }
 
 interface HouseholdMember {
@@ -151,8 +164,6 @@ const DEFAULT_FORM: FormState = {
     is_out_of_school: false,
 };
 
-const ALLEY_OPTIONS = Array.from({ length: 12 }, (_, idx) => `Alley ${idx + 1}`);
-
 function profileToForm(p: UserProfileResponse): FormState {
     return {
         inhabitant_type: p.inhabitant_type || 'NON-MIGRANT',
@@ -196,6 +207,8 @@ export default function Profile() {
     // Registration / Update Form State
     const [formData, setFormData] = useState<FormState>(DEFAULT_FORM);
     const [householdFilter, setHouseholdFilter] = useState('');
+    const [householdDropdownOpen, setHouseholdDropdownOpen] = useState(false);
+    const householdBoxRef = useRef<HTMLDivElement | null>(null);
     const [idFile, setIdFile] = useState<File | null>(null);
     const [idPreviewUrl, setIdPreviewUrl] = useState<string | null>(null);
 
@@ -258,14 +271,35 @@ export default function Profile() {
         };
     }, [idPreviewUrl]);
 
-    const filteredHouseholds = useMemo(() => {
+    useEffect(() => {
+        const handleClickOutside = (event: MouseEvent) => {
+            if (householdBoxRef.current && !householdBoxRef.current.contains(event.target as Node)) {
+                setHouseholdDropdownOpen(false);
+            }
+        };
+        document.addEventListener('mousedown', handleClickOutside);
+        return () => document.removeEventListener('mousedown', handleClickOutside);
+    }, []);
+
+    const sortedAvailableHouseholds = useMemo(() => {
         const list = profile?.available_households || [];
+        return sortByLabelNaturally(list, h => `${h.address} ${h.formatted_id}`);
+    }, [profile?.available_households]);
+
+    const filteredHouseholds = useMemo(() => {
         const q = householdFilter.trim().toLowerCase();
-        if (!q) return list;
-        return list.filter(
-            h => h.address.toLowerCase().includes(q) || h.formatted_id.toLowerCase().includes(q)
-        );
-    }, [profile?.available_households, householdFilter]);
+        if (!q) return sortedAvailableHouseholds;
+        const tokens = q.split(/\s+/).filter(Boolean);
+        return sortedAvailableHouseholds.filter(h => {
+            const combined = `${h.formatted_id} ${h.alley_summary || ''} ${(h.alleys || []).join(' ')} ${h.address}`.toLowerCase();
+            return tokens.every(token => combined.includes(token));
+        });
+    }, [sortedAvailableHouseholds, householdFilter]);
+
+    const selectedHouseholdObj = useMemo(() => {
+        if (!formData.household) return null;
+        return sortedAvailableHouseholds.find(h => String(h.id) === String(formData.household)) || null;
+    }, [sortedAvailableHouseholds, formData.household]);
 
     const handleFieldChange = (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) => {
         const { name, value, type } = e.target;
@@ -274,11 +308,12 @@ export default function Profile() {
             setFormData(prev => ({ ...prev, [name]: checked }));
             return;
         }
+        const nextValue = name === 'contact_number' ? sanitizePhoneInput(value) : value;
         setFormData(prev => {
-            const next = { ...prev, [name]: value };
-            if (name === 'birth_date' && value) {
+            const next = { ...prev, [name]: nextValue };
+            if (name === 'birth_date' && nextValue) {
                 const today = new Date();
-                const birthDate = new Date(value);
+                const birthDate = new Date(nextValue);
                 let age = today.getFullYear() - birthDate.getFullYear();
                 const m = today.getMonth() - birthDate.getMonth();
                 if (m < 0 || (m === 0 && today.getDate() < birthDate.getDate())) {
@@ -361,6 +396,16 @@ export default function Profile() {
 
     const handleSubmitRegistration = (e: React.FormEvent) => {
         e.preventDefault();
+        const phoneError = validatePhMobile(formData.contact_number, true);
+        if (phoneError) {
+            setDialog({
+                isOpen: true,
+                variant: 'warning',
+                title: 'Invalid Mobile Number',
+                message: phoneError,
+            });
+            return;
+        }
         const hasExistingId = Boolean(profile?.id_picture || profile?.pending_id_picture);
         if (!idFile && !hasExistingId) {
             setDialog({
@@ -417,6 +462,16 @@ export default function Profile() {
 
     const handleUpdateRequestSubmit = (e: React.FormEvent) => {
         e.preventDefault();
+        const phoneError = validatePhMobile(formData.contact_number, true);
+        if (phoneError) {
+            setDialog({
+                isOpen: true,
+                variant: 'warning',
+                title: 'Invalid Mobile Number',
+                message: phoneError,
+            });
+            return;
+        }
         setDialog({
             isOpen: true,
             variant: 'confirm',
@@ -429,6 +484,16 @@ export default function Profile() {
 
     const handleDirectContactSave = async (e: React.FormEvent) => {
         e.preventDefault();
+        const phoneError = validatePhMobile(contactNumber, true);
+        if (phoneError) {
+            setDialog({
+                isOpen: true,
+                variant: 'warning',
+                title: 'Invalid Mobile Number',
+                message: phoneError,
+            });
+            return;
+        }
         setSubmitting(true);
         try {
             const res = await api.patch('/api/user/profile/', {
@@ -524,7 +589,7 @@ export default function Profile() {
                     </span>
                     {profile.formatted_id && (
                         <span className="inline-flex items-center px-2.5 py-0.5 rounded-md text-xs font-bold bg-gray-900 text-white font-mono w-fit">
-                            Primary Key: {profile.formatted_id}
+                            Resident ID: {profile.formatted_id}
                         </span>
                     )}
                 </div>
@@ -598,9 +663,9 @@ export default function Profile() {
                     <div>
                         <label className={labelClass}>Inhabitant Type *</label>
                         <select name="inhabitant_type" value={formData.inhabitant_type} onChange={handleFieldChange} required className={inputClass}>
-                            <option value="NON-MIGRANT">Non-Migrant</option>
-                            <option value="MIGRANT">Migrant</option>
-                            <option value="TRANSIENT">Transient</option>
+                            {INHABITANT_TYPE_OPTIONS.map(opt => (
+                                <option key={opt.value} value={opt.value}>{opt.label}</option>
+                            ))}
                         </select>
                     </div>
                     <div>
@@ -610,17 +675,17 @@ export default function Profile() {
                     <div>
                         <label className={labelClass}>Civil Status *</label>
                         <select name="civil_status" value={formData.civil_status} onChange={handleFieldChange} required className={inputClass}>
-                            <option value="Single">Single</option>
-                            <option value="Married">Married</option>
-                            <option value="Widowed">Widowed</option>
-                            <option value="Separated">Separated</option>
+                            {CIVIL_STATUS_OPTIONS.map(opt => (
+                                <option key={opt} value={opt}>{opt}</option>
+                            ))}
                         </select>
                     </div>
                     <div>
                         <label className={labelClass}>Sex *</label>
                         <select name="sex" value={formData.sex} onChange={handleFieldChange} required disabled={isUpdateMode} className={`${inputClass} ${isUpdateMode ? 'bg-gray-100 text-gray-500' : ''}`}>
-                            <option value="Male">Male</option>
-                            <option value="Female">Female</option>
+                            {SEX_OPTIONS.map(opt => (
+                                <option key={opt} value={opt}>{opt}</option>
+                            ))}
                         </select>
                     </div>
 
@@ -665,8 +730,24 @@ export default function Profile() {
                 </h3>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                     <div>
-                        <label className={labelClass}>Mobile / Contact Number</label>
-                        <input type="text" name="contact_number" value={formData.contact_number} onChange={handleFieldChange} placeholder="0917..." className={inputClass} />
+                        <label className={labelClass}>Mobile / Contact Number *</label>
+                        <input
+                            type="tel"
+                            name="contact_number"
+                            value={formData.contact_number}
+                            onChange={handleFieldChange}
+                            inputMode="numeric"
+                            minLength={PH_MOBILE_LENGTH}
+                            maxLength={PH_MOBILE_LENGTH}
+                            pattern="09[0-9]{9}"
+                            required
+                            placeholder="09171234567"
+                            title="Enter an 11-digit mobile number starting with 09 (e.g., 09171234567)"
+                            className={inputClass}
+                        />
+                        <p className="text-[11px] text-gray-500 mt-1">
+                            11 digits required, starting with 09 ({formData.contact_number.length}/{PH_MOBILE_LENGTH})
+                        </p>
                     </div>
                     <div>
                         <label className={labelClass}>Email Address</label>
@@ -679,9 +760,9 @@ export default function Profile() {
                     <div>
                         <label className={labelClass}>Employment Status</label>
                         <select name="employment_status" value={formData.employment_status} onChange={handleFieldChange} className={inputClass}>
-                            <option value="Employed">Employed</option>
-                            <option value="Unemployed">Unemployed</option>
-                            <option value="Not in Labor Force">Not in Labor Force</option>
+                            {EMPLOYMENT_STATUS_OPTIONS.map(opt => (
+                                <option key={opt} value={opt}>{opt}</option>
+                            ))}
                         </select>
                     </div>
                     <div className="md:col-span-2">
@@ -727,33 +808,151 @@ export default function Profile() {
                     <div>
                         <label className={labelClass}>Relationship to Head of Household *</label>
                         <select name="relationship_to_head" value={formData.relationship_to_head} onChange={handleFieldChange} required className={inputClass}>
-                            <option value="Head">Head of Household</option>
-                            <option value="Spouse">Spouse</option>
-                            <option value="Child">Child</option>
-                            <option value="Parent">Parent</option>
-                            <option value="Sibling">Sibling</option>
-                            <option value="Other">Other / Non-Relative</option>
+                            {RELATIONSHIP_OPTIONS.map(opt => (
+                                <option key={opt.value} value={opt.value}>{opt.label}</option>
+                            ))}
                         </select>
                     </div>
 
-                    <div className="md:col-span-2 bg-gray-50 p-4 rounded-lg border border-gray-200 space-y-3">
+                    <div ref={householdBoxRef} className="md:col-span-2 bg-gray-50 p-4 rounded-lg border border-gray-200 space-y-3">
                         <div>
-                            <label className={labelClass}>Link to Mapped Household (Optional)</label>
-                            <input
-                                type="text"
-                                placeholder="Filter existing household addresses or HH ID..."
-                                value={householdFilter}
-                                onChange={(e) => setHouseholdFilter(e.target.value)}
-                                className={`${inputClass} mb-2`}
-                            />
-                            <select name="household" value={formData.household} onChange={handleFieldChange} className={inputClass}>
-                                <option value="">-- Not listed yet (Staff will link my household) --</option>
-                                {filteredHouseholds.map(hh => (
-                                    <option key={hh.id} value={hh.id}>
-                                        {hh.formatted_id} &mdash; {hh.address}
-                                    </option>
-                                ))}
-                            </select>
+                            <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+                                <label className="text-xs font-bold text-gray-600 uppercase">Link to Mapped Household (Optional)</label>
+                                <div className="flex items-center gap-2">
+                                    {formData.purok && (
+                                        <button
+                                            type="button"
+                                            onClick={() => {
+                                                const nextFilter = householdFilter.toLowerCase() === formData.purok.toLowerCase() ? '' : formData.purok;
+                                                setHouseholdFilter(nextFilter);
+                                                setHouseholdDropdownOpen(true);
+                                            }}
+                                            className={`text-[11px] font-semibold px-2.5 py-0.5 rounded-full border transition-colors ${
+                                                householdFilter.toLowerCase() === formData.purok.toLowerCase()
+                                                    ? 'bg-green-600 text-white border-green-600'
+                                                    : 'bg-white text-green-700 border-green-300 hover:bg-green-50'
+                                            }`}
+                                        >
+                                            {householdFilter.toLowerCase() === formData.purok.toLowerCase()
+                                                ? `Filtering by ${formData.purok} ×`
+                                                : `Match my ${formData.purok}`}
+                                        </button>
+                                    )}
+                                    <span className="text-[11px] text-gray-500 font-medium">
+                                        {filteredHouseholds.length} of {sortedAvailableHouseholds.length} households
+                                    </span>
+                                </div>
+                            </div>
+
+                            {selectedHouseholdObj && (
+                                <div className="mb-2 flex items-center justify-between gap-3 px-3 py-2 rounded-lg bg-emerald-50 border border-emerald-200 text-sm">
+                                    <div className="min-w-0">
+                                        <div className="flex flex-wrap items-center gap-1.5">
+                                            <span className="font-mono font-bold text-xs px-1.5 py-0.5 rounded bg-emerald-700 text-white">
+                                                {selectedHouseholdObj.formatted_id}
+                                            </span>
+                                            {selectedHouseholdObj.alley_summary && (
+                                                <span className="text-xs font-semibold px-2 py-0.5 rounded bg-emerald-100 text-emerald-800">
+                                                    {selectedHouseholdObj.alley_summary}
+                                                </span>
+                                            )}
+                                        </div>
+                                        <p className="text-emerald-950 font-medium truncate mt-0.5">
+                                            {selectedHouseholdObj.address}
+                                        </p>
+                                    </div>
+                                    <button
+                                        type="button"
+                                        onClick={() => setFormData(prev => ({ ...prev, household: '' }))}
+                                        className="shrink-0 text-xs font-semibold text-emerald-800 hover:text-red-600 px-2 py-1 rounded hover:bg-white transition-colors"
+                                    >
+                                        Clear
+                                    </button>
+                                </div>
+                            )}
+
+                            <div className="relative">
+                                <div className="flex gap-2">
+                                    <input
+                                        type="text"
+                                        placeholder="Search by Alley (e.g. Alley 1), street address, or HH ID..."
+                                        value={householdFilter}
+                                        onFocus={() => setHouseholdDropdownOpen(true)}
+                                        onChange={(e) => {
+                                            setHouseholdFilter(e.target.value);
+                                            setHouseholdDropdownOpen(true);
+                                        }}
+                                        className={inputClass}
+                                    />
+                                    <button
+                                        type="button"
+                                        onClick={() => setHouseholdDropdownOpen(prev => !prev)}
+                                        className="px-3 py-2 border border-gray-300 bg-white rounded-lg text-xs font-semibold text-gray-700 hover:bg-gray-100 shrink-0"
+                                    >
+                                        {householdDropdownOpen ? 'Hide List' : 'Browse'}
+                                    </button>
+                                </div>
+
+                                {householdDropdownOpen && (
+                                    <div className="mt-1.5 max-h-60 overflow-y-auto bg-white border border-gray-300 rounded-lg shadow-lg divide-y divide-gray-100">
+                                        <button
+                                            type="button"
+                                            onClick={() => {
+                                                setFormData(prev => ({ ...prev, household: '' }));
+                                                setHouseholdDropdownOpen(false);
+                                            }}
+                                            className={`w-full text-left px-3 py-2 text-xs font-semibold transition-colors ${
+                                                !formData.household
+                                                    ? 'bg-green-50 text-green-800'
+                                                    : 'text-gray-600 hover:bg-gray-50'
+                                            }`}
+                                        >
+                                            -- Not listed yet (Staff will link my household) --
+                                        </button>
+                                        {filteredHouseholds.length === 0 ? (
+                                            <div className="px-3 py-4 text-xs text-gray-500 text-center">
+                                                No mapped households match &quot;{householdFilter.trim()}&quot;. Leave unselected and describe your address below.
+                                            </div>
+                                        ) : (
+                                            filteredHouseholds.map(hh => {
+                                                const isSelected = String(hh.id) === String(formData.household);
+                                                return (
+                                                    <button
+                                                        key={hh.id}
+                                                        type="button"
+                                                        onClick={() => {
+                                                            setFormData(prev => ({ ...prev, household: String(hh.id) }));
+                                                            setHouseholdDropdownOpen(false);
+                                                        }}
+                                                        className={`w-full text-left px-3 py-2 text-sm transition-colors flex items-start justify-between gap-2 ${
+                                                            isSelected ? 'bg-green-50 text-green-900' : 'hover:bg-gray-50 text-gray-800'
+                                                        }`}
+                                                    >
+                                                        <div className="min-w-0">
+                                                            <div className="flex flex-wrap items-center gap-1.5">
+                                                                <span className="font-mono font-bold text-xs text-emerald-700">
+                                                                    {hh.formatted_id}
+                                                                </span>
+                                                                {hh.alley_summary && (
+                                                                    <span className="text-[11px] font-semibold px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800">
+                                                                        {hh.alley_summary}
+                                                                    </span>
+                                                                )}
+                                                            </div>
+                                                            <p className="text-xs text-gray-700 mt-0.5 break-words">{hh.address}</p>
+                                                        </div>
+                                                        {typeof hh.member_count === 'number' && hh.member_count > 0 && (
+                                                            <span className="shrink-0 text-[11px] text-gray-500 bg-gray-100 px-2 py-0.5 rounded-full">
+                                                                {hh.member_count} {hh.member_count === 1 ? 'member' : 'members'}
+                                                            </span>
+                                                        )}
+                                                    </button>
+                                                );
+                                            })
+                                        )}
+                                    </div>
+                                )}
+                            </div>
                         </div>
                         <div>
                             <label className={labelClass}>Street / House Address &amp; Head of Household Name (Notes for Verification)</label>
@@ -1154,14 +1353,23 @@ export default function Profile() {
                                                     </h3>
                                                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                                                         <div>
-                                                            <label className="block text-xs font-bold text-gray-600 uppercase mb-1">Active Mobile Number</label>
+                                                            <label className="block text-xs font-bold text-gray-600 uppercase mb-1">Active Mobile Number *</label>
                                                             <input
-                                                                type="text"
+                                                                type="tel"
                                                                 value={contactNumber}
-                                                                onChange={(e) => setContactNumber(e.target.value)}
-                                                                placeholder="e.g. 09171234567"
+                                                                onChange={(e) => setContactNumber(sanitizePhoneInput(e.target.value))}
+                                                                inputMode="numeric"
+                                                                minLength={PH_MOBILE_LENGTH}
+                                                                maxLength={PH_MOBILE_LENGTH}
+                                                                pattern="09[0-9]{9}"
+                                                                required
+                                                                placeholder="09171234567"
+                                                                title="Enter an 11-digit mobile number starting with 09 (e.g., 09171234567)"
                                                                 className={inputClass}
                                                             />
+                                                            <p className="text-[11px] text-gray-500 mt-1">
+                                                                11 digits required, starting with 09 ({contactNumber.length}/{PH_MOBILE_LENGTH})
+                                                            </p>
                                                         </div>
                                                         <div>
                                                             <label className="block text-xs font-bold text-gray-600 uppercase mb-1">Contact Email Address</label>

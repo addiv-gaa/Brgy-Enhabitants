@@ -1,4 +1,5 @@
 import React, { useEffect } from 'react';
+import { DWELLING_TYPE_OPTIONS, HOUSING_STATUS_OPTIONS } from '../utils/residentOptions';
 
 // Notice: No people data here anymore! Just the physical structure.
 export interface HouseholdSaveData {
@@ -79,10 +80,9 @@ export default function HouseholdModal({ mode, household, coords, onClose, onSav
                                 className="w-full border border-gray-300 rounded-lg p-2.5 text-sm focus:ring-green-500 focus:border-green-500" 
                                 defaultValue={household?.properties?.housing_status || 'Owned'}
                             >
-                                <option value="Owned">Owned</option>
-                                <option value="Rented">Rented</option>
-                                <option value="Informal Settler">Informal Settler</option>
-                                <option value="Caretaker">Caretaker</option>
+                                {HOUSING_STATUS_OPTIONS.map(opt => (
+                                    <option key={opt} value={opt}>{opt}</option>
+                                ))}
                             </select>
                         </div>
                         <div>
@@ -92,9 +92,9 @@ export default function HouseholdModal({ mode, household, coords, onClose, onSav
                                 className="w-full border border-gray-300 rounded-lg p-2.5 text-sm focus:ring-green-500 focus:border-green-500" 
                                 defaultValue={household?.properties?.dwelling_type || 'Concrete'}
                             >
-                                <option value="Concrete">Concrete</option>
-                                <option value="Semi-Concrete">Semi-Concrete</option>
-                                <option value="Light Materials">Light Materials (Wood/Nipa)</option>
+                                {DWELLING_TYPE_OPTIONS.map(opt => (
+                                    <option key={opt.value} value={opt.value}>{opt.label}</option>
+                                ))}
                             </select>
                         </div>
                     </div>
