@@ -1,8 +1,11 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useContext } from 'react';
 import { 
     UsersIcon, HeartHandshake, ShieldAlertIcon, MapIcon, CalendarIcon, MegaphoneIcon, Search 
 } from 'lucide-react';
 import api from '../api';
+import { AuthContext } from './AuthContext';
+import DemographicsAiAssistant from './DemographicsAiAssistant';
+import { extractPrimaryRole } from '../utils/menuConfig';
 import { 
     PieChart, Pie, Cell, 
     BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ReferenceLine, ResponsiveContainer, Legend, LabelList,
@@ -79,6 +82,8 @@ const CustomFemaleLabel = (props: any) => {
 };
 
 export default function DashboardAdminView() {
+    const auth = useContext(AuthContext);
+    const isAdmin = extractPrimaryRole(auth?.user).toUpperCase() === 'ADMIN';
     const [stats, setStats] = useState<any>(null);
     const [monthlyData, setMonthlyData] = useState<any[]>([]);
     
@@ -191,6 +196,9 @@ export default function DashboardAdminView() {
     }, [activeFilter, welfareFilters, page, searchQuery, purokFilter, sexFilter, civilStatusFilter]);
 
     const handleFilterClick = (filter: string) => {
+        if (filter === 'youth' && !isAdmin) {
+            return;
+        }
         if (activeFilter === filter) {
             setActiveFilter(null);
         } else {
@@ -247,6 +255,9 @@ export default function DashboardAdminView() {
     const countWidowed = getCount(stats.charts.civil_status, 'Widowed');
 
     const getResidentAgeGroup = (resident: any) => {
+        if (resident.pii_redacted && !resident.birth_date) {
+            return resident.is_senior_citizen ? 'Senior (60+)' : 'Hidden (DOB)';
+        }
         if (!resident.birth_date) {
             return resident.is_senior_citizen ? 'Senior (60+)' : (activeFilter === 'youth' ? 'Youth (15-30)' : 'Adult');
         }
@@ -267,7 +278,10 @@ export default function DashboardAdminView() {
 
     return (
         <div className="flex flex-col gap-8 w-full pb-8">
-            {/* TOP: Stat Cards */}
+            {/* TOP: Demographic Intelligence */}
+            <DemographicsAiAssistant className="mb-0" />
+
+            {/* Stat Cards */}
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
                 <StatCard 
                     title="Total Residents" 
@@ -294,11 +308,11 @@ export default function DashboardAdminView() {
                     colorKey="blue"
                 />
                 <StatCard 
-                    title="Youth (15-30)" 
+                    title={isAdmin ? "Youth (15-30)" : "Youth (15-30)"} 
                     value={stats.youth_residents.toLocaleString()} 
                     icon={<UsersIcon />} 
                     active={activeFilter === 'youth'}
-                    onClick={() => handleFilterClick('youth')}
+                    onClick={() => isAdmin && handleFilterClick('youth')}
                     colorKey="orange"
                 />
             </div>
@@ -341,9 +355,9 @@ export default function DashboardAdminView() {
             {/* MIDDLE: Resident Registry (Conditional) */}
             {activeFilter && (
                 <div className="bg-white rounded-xl shadow-sm border border-gray-200 overflow-hidden">
-                    <div className="px-6 py-4 border-b border-gray-200 bg-gray-50 flex justify-between items-center">
+                    <div className="px-6 py-4 border-b border-gray-200 bg-gray-50 flex justify-between items-center gap-3">
                         <h3 className="font-bold text-gray-800">Filtered Registry View</h3>
-                        <span className="text-xs font-semibold px-2 py-1 bg-blue-100 text-blue-800 rounded-full">Displaying 10 rows</span>
+                        <span className="inline-flex items-center justify-center text-center whitespace-nowrap shrink-0 text-xs font-semibold px-2.5 py-1 bg-blue-100 text-blue-800 rounded-full">Displaying 10 rows</span>
                     </div>
                     <div className="bg-white border-b border-gray-200 p-4">
                         <div className="flex flex-col md:flex-row gap-4">
@@ -351,7 +365,7 @@ export default function DashboardAdminView() {
                                 <Search className="w-5 h-5 absolute left-3 top-2.5 text-gray-400" />
                                 <input 
                                     type="text" 
-                                    placeholder="Search residents by name..." 
+                                    placeholder="Search residents by name or ID..." 
                                     value={searchQuery}
                                     onChange={e => { setSearchQuery(e.target.value); setPage(1); }}
                                     className="w-full pl-10 pr-4 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
@@ -396,6 +410,7 @@ export default function DashboardAdminView() {
                         <table className="w-full text-sm text-left">
                             <thead className="bg-gray-50 text-gray-600 uppercase text-xs">
                                 <tr>
+                                    <th className="px-6 py-3 whitespace-nowrap">Resident ID</th>
                                     <th className="px-6 py-3">Name</th>
                                     <th className="px-6 py-3">Alley</th>
                                     <th className="px-6 py-3">Sex</th>
@@ -405,10 +420,15 @@ export default function DashboardAdminView() {
                             </thead>
                             <tbody>
                                 {residents.length === 0 ? (
-                                    <tr><td colSpan={activeFilter === 'vulnerable' ? 5 : 4} className="px-6 py-4 text-center text-gray-500">No residents found.</td></tr>
+                                    <tr><td colSpan={activeFilter === 'vulnerable' ? 6 : 5} className="px-6 py-4 text-center text-gray-500">No residents found.</td></tr>
                                 ) : (
                                     residents.map(r => (
                                         <tr key={r.id} className="border-b border-gray-100 hover:bg-gray-50">
+                                            <td className="px-6 py-3 whitespace-nowrap">
+                                                <span className="inline-block px-2 py-0.5 rounded bg-gray-900 text-white text-xs font-bold font-mono">
+                                                    {r.formatted_id || `RES-${String(r.id).padStart(5, '0')}`}
+                                                </span>
+                                            </td>
                                             <td className="px-6 py-3 font-medium">{r.first_name} {r.last_name}</td>
                                             <td className="px-6 py-3">{r.purok}</td>
                                             <td className="px-6 py-3">{r.sex}</td>

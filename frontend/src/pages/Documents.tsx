@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from "react";
 import api from "../api";
+import { formatUserAttributionLabel } from "../utils/residentOptions";
 const API_URL = import.meta.env.VITE_API_URL;
 
 // --- Icons ---
@@ -360,7 +361,9 @@ export default function Documents() {
                                                             {doc.document_type}
                                                         </span>
                                                     </td>
-                                                    <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-700">{doc.uploaded_by_name}</td>
+                                                    <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-700">
+                                                        {formatUserAttributionLabel(doc.uploaded_by_display_name, doc.uploaded_by_username) || doc.uploaded_by_name}
+                                                    </td>
                                                     <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">{new Date(doc.uploaded_at).toLocaleDateString()}</td>
                                                     <td className="px-6 py-4 whitespace-nowrap text-right text-sm font-medium">
                                                         <div className="flex justify-end gap-2">

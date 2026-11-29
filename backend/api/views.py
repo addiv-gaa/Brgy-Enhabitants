@@ -1,10 +1,15 @@
 from django.conf import settings
+import json
+import logging
 import random
 import math
+import re
+import time
 from itertools import chain
 from operator import attrgetter
-from django.http import HttpResponse
+from django.http import HttpResponse, StreamingHttpResponse
 from django.utils import timezone
+from django.views.decorators.cache import never_cache
 from django.core.mail import send_mail
 from rest_framework import viewsets, status, filters
 from rest_framework.decorators import action, api_view
@@ -22,11 +27,35 @@ from datetime import datetime, timedelta
 from rest_framework.permissions import IsAuthenticated, AllowAny, IsAuthenticatedOrReadOnly
 from rest_framework.throttling import UserRateThrottle
 from .permissions import IsAdminUser, IsInternalUser
-from .validators import find_duplicate_resident, natural_sort_key, normalize_whitespace, parse_resident_id_query
+from .validators import (
+    apply_residency_promotion_if_eligible,
+    archive_announcement_as_system,
+    archive_due_announcements,
+    build_announcements_ai_context,
+    compute_years_of_residency,
+    extract_validation_error_message,
+    find_duplicate_resident,
+    format_household_id,
+    format_user_attribution,
+    get_custom_display_name,
+    maybe_promote_migrant_type,
+    natural_sort_key,
+    normalize_employment_and_reason,
+    normalize_whitespace,
+    parse_household_id_query,
+    parse_residency_start_date,
+    parse_resident_id_query,
+    promote_elapsed_migrants,
+    resolve_user_display_name,
+    validate_display_name,
+    validate_password_not_username,
+    validate_username,
+)
 from .resident_lifecycle import (
     approve_queue_resident,
     build_user_profile_payload,
     cancel_household_member_submission,
+    cancel_or_dismiss_household_member_update,
     create_household_member_submission,
     deny_queue_resident,
     get_user_role,
@@ -34,6 +63,7 @@ from .resident_lifecycle import (
     reset_or_cancel_profile_request,
     resubmit_household_member_submission,
     submit_resident_profile,
+    update_approved_household_member,
     validate_queue_resident,
 )
 from rest_framework.views import APIView
@@ -44,18 +74,30 @@ from rest_framework import permissions
 
 from django.shortcuts import render
 from django.contrib.auth.models import User
-from django.db import transaction
+from django.db import close_old_connections, transaction
 from django.db.models import Sum, Q, Count
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework import generics
 
+from .minor_adult_notifications import check_and_notify_unlinked_adult_members
+from .demographics_analytics import get_cached_demographics_analytics
+from .notification_service import (
+    notify_announcement_cancelled,
+    notify_announcement_created,
+    notify_calendar_event_created,
+    notify_captains_bulk_validation,
+    register_user_waiter,
+    unregister_user_waiter,
+)
 from .models import (
     Alley,
     AiQueryStatistic,  
     Announcement, 
     ReadAnnouncement, 
     Household,
+    Notification,
     Resident,
+    ResidentAttachment,
     Event,
     OfficialDocument,
     UserProfile,
@@ -70,6 +112,7 @@ from .serializers import (
     AlleySerializer,
     UserSerializer, 
     AnnouncementSerializer, 
+    NotificationSerializer,
     HouseholdSerializer,
     ResidentSerializer,
     EventSerializer,
@@ -82,6 +125,7 @@ from .serializers import (
     BarangayFAQSerializer,
 )
 
+logger = logging.getLogger(__name__)
 genai.configure(api_key=settings.GOOGLE_API_KEY)
 
 
@@ -90,6 +134,9 @@ genai.configure(api_key=settings.GOOGLE_API_KEY)
 # ==========================================
 class AiChatThrottle(UserRateThrottle):
     scope = 'ai_chat'
+
+class StaffAiThrottle(UserRateThrottle):
+    scope = 'staff_ai'
 
 class IncidentReportThrottle(UserRateThrottle):
     scope = 'incident_report'
@@ -181,6 +228,8 @@ class CustomTokenObtainPairView(TokenObtainPairView):
             'user': {
                 'username': user.username,
                 'first_name': user.first_name,
+                'display_name': resolve_user_display_name(user),
+                'custom_display_name': get_custom_display_name(user),
                 'role': role,
                 'must_change_password': must_change_password,
             }
@@ -320,6 +369,12 @@ class ResetPasswordView(APIView):
             profile.save()
             return Response({"error": "OTP has expired."}, status=400)
             
+        from rest_framework import serializers as drf_serializers
+        try:
+            validate_password_not_username(user.username, new_password)
+        except drf_serializers.ValidationError as exc:
+            return Response({"error": extract_validation_error_message(exc)}, status=400)
+
         user.set_password(new_password)
         user.save()
         
@@ -354,6 +409,12 @@ class ChangeTemporaryPasswordView(APIView):
             return Response({"error": "Password must be at least 6 characters long."}, status=status.HTTP_400_BAD_REQUEST)
 
         user = request.user
+        from rest_framework import serializers as drf_serializers
+        try:
+            validate_password_not_username(user.username, new_password)
+        except drf_serializers.ValidationError as exc:
+            return Response({"error": extract_validation_error_message(exc)}, status=400)
+
         user.set_password(new_password)
         user.save()
 
@@ -408,25 +469,57 @@ class GetCSRFTokenView(APIView):
 
 
 class CurrentUserView(APIView):
-    """Returns the currently authenticated user's info and ensures CSRF cookie (F-013)."""
+    """Returns or updates the currently authenticated user's info and ensures CSRF cookie (F-013)."""
+    permission_classes = [IsAuthenticated]
 
-    def get(self, request):
-        from django.middleware.csrf import get_token
-        get_token(request)
-
+    def _build_me_payload(self, user):
         try:
-            role = request.user.otp_profile.role
-            must_change_password = request.user.otp_profile.must_change_password
+            role = user.otp_profile.role
+            must_change_password = user.otp_profile.must_change_password
         except Exception:
             role = 'RESIDENT'
             must_change_password = False
 
-        return Response({
-            'username': request.user.username,
-            'first_name': request.user.first_name,
+        return {
+            'username': user.username,
+            'first_name': user.first_name,
+            'display_name': resolve_user_display_name(user),
+            'custom_display_name': get_custom_display_name(user),
             'role': role,
             'must_change_password': must_change_password,
-        })
+        }
+
+    def get(self, request):
+        from django.middleware.csrf import get_token
+        get_token(request)
+        return Response(self._build_me_payload(request.user))
+
+    def patch(self, request):
+        if 'display_name' not in request.data:
+            return Response(
+                {'display_name': 'Display name is required.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        from rest_framework import serializers as drf_serializers
+        try:
+            clean_dn = validate_display_name(
+                request.data.get('display_name'),
+                role=get_user_role(request.user),
+            )
+        except drf_serializers.ValidationError as exc:
+            return Response(
+                {'display_name': extract_validation_error_message(exc)},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        profile, _ = UserProfile.objects.get_or_create(user=request.user)
+        profile.display_name = clean_dn
+        profile._change_reason = "Updated account display name"
+        profile.save()
+        request.user.otp_profile = profile
+
+        return Response(self._build_me_payload(request.user), status=status.HTTP_200_OK)
 
 class CreateUserView(generics.CreateAPIView):
     queryset = User.objects.all()
@@ -438,15 +531,23 @@ class RegisterWithEmailView(APIView):
     permission_classes = [AllowAny]
 
     def post(self, request):
-        username = str(request.data.get('username') or '').strip()
+        raw_username = request.data.get('username')
         email = str(request.data.get('email') or '').strip().lower()
         password = request.data.get('password')
+        raw_display_name = request.data.get('display_name')
 
-        if not username or not email or not password:
+        if not str(raw_username or '').strip() or not email or not password:
             return Response({"error": "All fields are required."}, status=status.HTTP_400_BAD_REQUEST)
 
-        if len(str(password)) < 6:
-            return Response({"error": "Password must be at least 6 characters long."}, status=status.HTTP_400_BAD_REQUEST)
+        from rest_framework import serializers as drf_serializers
+        try:
+            username = validate_username(raw_username, allow_reserved=False, check_unique=False)
+            display_name = validate_display_name(raw_display_name, role='RESIDENT')
+            if len(str(password)) < 6:
+                return Response({"error": "Password must be at least 6 characters long."}, status=status.HTTP_400_BAD_REQUEST)
+            validate_password_not_username(username, password)
+        except drf_serializers.ValidationError as exc:
+            return Response({"error": extract_validation_error_message(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
         from django.contrib.auth.hashers import make_password
         from django.db import transaction
@@ -469,21 +570,25 @@ class RegisterWithEmailView(APIView):
             with transaction.atomic():
                 if user_qs.exists():
                     user = user_qs.first()
-                    if User.objects.filter(username__iexact=username).exclude(pk=user.pk).exists():
-                        return Response({"error": "This username is already taken. Please choose a different username."}, status=status.HTTP_400_BAD_REQUEST)
+                    username = validate_username(
+                        username,
+                        allow_reserved=False,
+                        check_unique=True,
+                        exclude_user_pk=user.pk,
+                    )
                     user.set_password(password)
                     user.username = username
                     user.save()
 
                     profile, _ = UserProfile.objects.get_or_create(user=user)
                     raw_otp = f"{random.randint(100000, 999999):06d}"
+                    profile.display_name = display_name
                     profile.email_otp = make_password(raw_otp)
                     profile.otp_created_at = timezone.now()
                     profile.otp_attempts = 0
                     profile.save()
                 else:
-                    if User.objects.filter(username__iexact=username).exists():
-                        return Response({"error": "This username is already taken. Please choose a different username."}, status=status.HTTP_400_BAD_REQUEST)
+                    username = validate_username(username, allow_reserved=False, check_unique=True)
                     user = User.objects.create_user(username=username, email=email, password=password)
                     user.is_active = False
                     user.save()
@@ -491,12 +596,15 @@ class RegisterWithEmailView(APIView):
                     raw_otp = f"{random.randint(100000, 999999):06d}"
                     UserProfile.objects.create(
                         user=user,
+                        display_name=display_name,
                         email_otp=make_password(raw_otp),
                         otp_created_at=timezone.now(),
                         otp_attempts=0
                     )
 
                 send_otp_email(email, raw_otp, purpose='registration')
+        except drf_serializers.ValidationError as exc:
+            return Response({"error": extract_validation_error_message(exc)}, status=status.HTTP_400_BAD_REQUEST)
         except Exception:
             logger.exception("Failed to send verification OTP email to %s", email)
             return Response(
@@ -596,10 +704,23 @@ class ResendOTPView(APIView):
 # ==========================================
 # 3. RESIDENT IDENTITY & PROFILES
 # ==========================================
+def _collect_uploaded_id_files(request):
+    collected = []
+    seen = set()
+    for key in ('id_documents', 'id_picture'):
+        for f in request.FILES.getlist(key):
+            if id(f) not in seen:
+                seen.add(id(f))
+                collected.append(f)
+    return collected
+
+
 class UserProfileView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
+        promote_elapsed_migrants()
+        check_and_notify_unlinked_adult_members(target_head_user=request.user)
         return Response(build_user_profile_payload(request.user), status=status.HTTP_200_OK)
 
     def post(self, request):
@@ -608,7 +729,7 @@ class UserProfileView(APIView):
             payload = submit_resident_profile(
                 user=request.user,
                 data=request.data,
-                uploaded_file=request.FILES.get('id_picture'),
+                uploaded_files=_collect_uploaded_id_files(request),
             )
             return Response(payload, status=status.HTTP_201_CREATED)
         except drf_serializers.ValidationError as exc:
@@ -620,7 +741,7 @@ class UserProfileView(APIView):
             payload = patch_verified_resident_profile(
                 user=request.user,
                 data=request.data,
-                uploaded_file=request.FILES.get('id_picture'),
+                uploaded_files=_collect_uploaded_id_files(request),
             )
             return Response(payload, status=status.HTTP_200_OK)
         except drf_serializers.ValidationError as exc:
@@ -644,7 +765,7 @@ class UserHouseholdMembersView(APIView):
             payload = create_household_member_submission(
                 user=request.user,
                 data=request.data,
-                uploaded_file=request.FILES.get('id_picture'),
+                uploaded_files=_collect_uploaded_id_files(request),
             )
             return Response(payload, status=status.HTTP_201_CREATED)
         except drf_serializers.ValidationError as exc:
@@ -657,12 +778,21 @@ class UserHouseholdMemberDetailView(APIView):
     def patch(self, request, member_id):
         from rest_framework import serializers as drf_serializers
         try:
-            payload = resubmit_household_member_submission(
-                user=request.user,
-                member_id=member_id,
-                data=request.data,
-                uploaded_file=request.FILES.get('id_picture'),
-            )
+            is_approved_target = Resident.objects.filter(pk=member_id, is_approved=True).exists()
+            if is_approved_target:
+                payload = update_approved_household_member(
+                    user=request.user,
+                    member_id=member_id,
+                    data=request.data,
+                    uploaded_files=_collect_uploaded_id_files(request),
+                )
+            else:
+                payload = resubmit_household_member_submission(
+                    user=request.user,
+                    member_id=member_id,
+                    data=request.data,
+                    uploaded_files=_collect_uploaded_id_files(request),
+                )
             return Response(payload, status=status.HTTP_200_OK)
         except drf_serializers.ValidationError as exc:
             return Response(exc.detail, status=status.HTTP_400_BAD_REQUEST)
@@ -670,10 +800,17 @@ class UserHouseholdMemberDetailView(APIView):
     def delete(self, request, member_id):
         from rest_framework import serializers as drf_serializers
         try:
-            payload = cancel_household_member_submission(
-                user=request.user,
-                member_id=member_id,
-            )
+            is_approved_target = Resident.objects.filter(pk=member_id, is_approved=True).exists()
+            if is_approved_target:
+                payload = cancel_or_dismiss_household_member_update(
+                    user=request.user,
+                    member_id=member_id,
+                )
+            else:
+                payload = cancel_household_member_submission(
+                    user=request.user,
+                    member_id=member_id,
+                )
             return Response(payload, status=status.HTTP_200_OK)
         except drf_serializers.ValidationError as exc:
             return Response(exc.detail, status=status.HTTP_400_BAD_REQUEST)
@@ -701,81 +838,238 @@ class ResidentPagination(PageNumberPagination):
         return super().paginate_queryset(queryset, request, view)
 
 
+def _can_query_sensitive_resident_fields(request, view=None):
+    """
+    Returns True when caller may search, filter, or sort on the 4 sensitive PII groups:
+    - superuser or ADMIN
+    - CAPTAIN inspecting Approval Queue (?queue=approval), excluding export_excel
+      because Excel exports filter approved rows only.
+    """
+    user = getattr(request, 'user', None)
+    if not user or not user.is_authenticated:
+        return False
+    if user.is_superuser:
+        return True
+    role = get_user_role(user)
+    if role == 'ADMIN':
+        return True
+    if role == 'CAPTAIN':
+        if getattr(view, 'action', None) == 'export_excel':
+            return False
+        params = getattr(request, 'query_params', getattr(request, 'GET', {}))
+        return str(params.get('queue', '')).strip().lower() == 'approval'
+    return False
+
+
+class RoleAwareOrderingFilter(OrderingFilter):
+    """Strips birth_date ordering for non-Admin callers outside Captain's Approval Queue."""
+
+    def get_ordering(self, request, queryset, view):
+        ordering = super().get_ordering(request, queryset, view)
+        if not ordering or _can_query_sensitive_resident_fields(request, view):
+            return ordering
+        return [field for field in ordering if field.lstrip('-') != 'birth_date'] or list(
+            getattr(view, 'ordering', ['-id'])
+        )
+
+
 class ResidentSearchFilter(filters.SearchFilter):
     """
-    Search filter supporting Resident Primary Key (RES-00104, #104, 104),
-    names, purok/alley, and flexible birthdate queries.
+    Role-scoped multi-field search supporting Resident/Household IDs, non-PII profile/
+    location/socioeconomic fields, welfare keyword phrases/tokens, and role-gated PII fields
+    (blocked for non-Admin except Captain's Approval Queue list/retrieve).
     """
+
+    DATE_FORMATS = (
+        '%Y-%m-%d', '%m/%d/%Y', '%d/%m/%Y', '%m-%d-%Y', '%d-%m-%Y',
+        '%B %d, %Y', '%b %d, %Y', '%B %d %Y', '%b %d %Y',
+        '%d %B %Y', '%d %b %Y',
+    )
+    NAMED_DATE_REGEX = re.compile(
+        r'\b(?:'
+        r'(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|'
+        r'Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)'
+        r'\s+\d{1,2},?\s+\d{4}'
+        r'|'
+        r'\d{1,2}\s+'
+        r'(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|'
+        r'Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)'
+        r'\s+\d{4}'
+        r')\b',
+        re.IGNORECASE,
+    )
+    PUBLIC_TEXT_FIELDS = (
+        'first_name',
+        'middle_name',
+        'last_name',
+        'suffix',
+        'purok',
+        'household__address',
+        'household_notes',
+        'relationship_to_head',
+        'occupation',
+        'highest_education',
+        'employment_status',
+        'not_in_labor_force_reason',
+        'civil_status',
+        'citizenship',
+        'user__username',
+        'user__otp_profile__display_name',
+        'user__first_name',
+        'user__last_name',
+        'pending_user__username',
+        'pending_user__otp_profile__display_name',
+        'pending_user__first_name',
+        'pending_user__last_name',
+        'submitted_by__username',
+        'submitted_by__otp_profile__display_name',
+        'submitted_by__first_name',
+        'submitted_by__last_name',
+        'update_requested_by__username',
+        'update_requested_by__otp_profile__display_name',
+        'update_requested_by__first_name',
+        'update_requested_by__last_name',
+    )
+    PII_TEXT_FIELDS = (
+        'birth_place',
+        'contact_number',
+        'email_address',
+        'mothers_first_name',
+        'mothers_middle_name',
+        'mothers_last_name',
+    )
+    EXACT_PHRASE_MAP = (
+        ('not in labor force', {'employment_status__iexact': 'Not in Labor Force'}),
+        ('registered voter', {'is_registered_voter': True}),
+        ('indigenous person', {'is_indigenous': True}),
+        ('senior citizen', {'is_senior_citizen': True}),
+        ('out of school', {'is_out_of_school': True}),
+        ('solo parent', {'is_solo_parent': True}),
+        ('non migrant', {'inhabitant_type__iexact': 'NON-MIGRANT'}),
+    )
+    WELFARE_TOKEN_MAP = {
+        'pwd': 'is_pwd',
+        '4ps': 'is_4ps_beneficiary',
+        '4p': 'is_4ps_beneficiary',
+        'ofw': 'is_ofw',
+        'senior': 'is_senior_citizen',
+        'solo': 'is_solo_parent',
+        'indigenous': 'is_indigenous',
+        'osy': 'is_out_of_school',
+        'osc': 'is_out_of_school',
+        'voter': 'is_registered_voter',
+    }
+
+    @classmethod
+    def _parse_date_candidates(cls, raw_text):
+        cleaned = normalize_whitespace(raw_text)
+        candidates = set()
+        for fmt in cls.DATE_FORMATS:
+            try:
+                candidates.add(datetime.strptime(cleaned, fmt).date())
+            except ValueError:
+                pass
+        return candidates
+
+    def _extract_phrase_conditions(self, raw_search, can_query_pii):
+        from django.db.models import Q
+
+        conditions = []
+        remainder = raw_search
+
+        for match in self.NAMED_DATE_REGEX.finditer(raw_search):
+            span_text = match.group(0)
+            date_candidates = self._parse_date_candidates(span_text)
+            if date_candidates:
+                date_q = Q(residency_start_date__in=date_candidates)
+                if can_query_pii:
+                    date_q |= Q(birth_date__in=date_candidates)
+                conditions.append(date_q)
+                remainder = re.sub(re.escape(span_text), ' ', remainder, count=1)
+
+        for phrase, kwargs in self.EXACT_PHRASE_MAP:
+            pattern = re.compile(rf'\b{re.escape(phrase)}\b', re.IGNORECASE)
+            if pattern.search(remainder):
+                phrase_q = Q(**kwargs) | Q(household_notes__icontains=phrase) | Q(occupation__icontains=phrase)
+                conditions.append(phrase_q)
+                remainder = pattern.sub(' ', remainder)
+
+        return conditions, remainder
+
+    def _build_term_q(self, term, can_query_pii):
+        from django.db.models import Q
+
+        term_q = Q()
+        for field_name in self.PUBLIC_TEXT_FIELDS:
+            term_q |= Q(**{f'{field_name}__icontains': term})
+
+        lowered = term.lower()
+        if lowered in ('male', 'female'):
+            term_q |= Q(sex__iexact=term)
+
+        if lowered in ('migrant', 'non-migrant', 'transient'):
+            term_q |= Q(inhabitant_type__iexact=lowered.upper())
+        else:
+            term_q |= Q(inhabitant_type__icontains=term)
+
+        if lowered in self.WELFARE_TOKEN_MAP:
+            term_q |= Q(**{self.WELFARE_TOKEN_MAP[lowered]: True})
+
+        term_pk = parse_resident_id_query(term)
+        if term_pk is not None:
+            term_q |= Q(id=term_pk)
+
+        term_hh_pk = parse_household_id_query(term)
+        if term_hh_pk is not None:
+            term_q |= Q(household_id=term_hh_pk)
+
+        term_dates = self._parse_date_candidates(term)
+        term_q |= Q(residency_start_date__icontains=term)
+        if term_dates:
+            term_q |= Q(residency_start_date__in=term_dates)
+
+        if can_query_pii:
+            for field_name in self.PII_TEXT_FIELDS:
+                term_q |= Q(**{f'{field_name}__icontains': term})
+            term_q |= Q(birth_date__icontains=term)
+            if term_dates:
+                term_q |= Q(birth_date__in=term_dates)
+
+            stripped_phone = re.sub(r'[\s\-()]+', '', term)
+            if stripped_phone:
+                if stripped_phone != term:
+                    term_q |= Q(contact_number__icontains=stripped_phone)
+                if re.fullmatch(r'09\d+', stripped_phone):
+                    term_q |= Q(contact_number__icontains=f'+63{stripped_phone[1:]}')
+
+        return term_q
+
     def filter_queryset(self, request, queryset, view):
-        raw_search = request.query_params.get(self.search_param, '').strip()
+        raw_search = normalize_whitespace(request.query_params.get(self.search_param, ''))
         if not raw_search:
             return queryset
 
         from django.db.models import Q
-        import datetime
 
-        # 0. Exact Primary Key prefix search (e.g. RES-00104, #104)
-        parsed_pk = parse_resident_id_query(raw_search)
-        if parsed_pk and (raw_search.upper().startswith('RES') or raw_search.startswith('#')):
-            return queryset.filter(Q(id=parsed_pk))
+        can_query_pii = _can_query_sensitive_resident_fields(request, view)
 
-        # 1. Check if the full raw search string parses as a date
-        raw_date_candidates = set()
-        for fmt in [
-            '%Y-%m-%d', '%m/%d/%Y', '%d/%m/%Y', '%m-%d-%Y', '%d-%m-%Y',
-            '%B %d, %Y', '%b %d, %Y', '%B %d %Y', '%b %d %Y',
-            '%d %B %Y', '%d %b %Y'
-        ]:
-            try:
-                parsed = datetime.datetime.strptime(raw_search, fmt).date()
-                raw_date_candidates.add(parsed)
-            except ValueError:
-                pass
+        # Standalone RES-00104 / #104 or HH-00026 lookup shortcuts
+        upper_raw = raw_search.upper()
+        if upper_raw.startswith('RES') or raw_search.startswith('#'):
+            parsed_pk = parse_resident_id_query(raw_search)
+            if parsed_pk is not None:
+                return queryset.filter(Q(id=parsed_pk))
+        if upper_raw.startswith('HH'):
+            parsed_hh_pk = parse_household_id_query(raw_search)
+            if parsed_hh_pk is not None:
+                return queryset.filter(Q(household_id=parsed_hh_pk))
 
-        if raw_date_candidates:
-            date_q = Q()
-            for d in raw_date_candidates:
-                date_q |= Q(birth_date=d)
-            text_q = (
-                Q(first_name__icontains=raw_search) |
-                Q(last_name__icontains=raw_search) |
-                Q(purok__icontains=raw_search)
-            )
-            return queryset.filter(date_q | text_q)
+        conditions, remainder = self._extract_phrase_conditions(raw_search, can_query_pii)
+        remaining_tokens = [tok.strip(',') for tok in remainder.split() if tok.strip(',')]
+        for token in remaining_tokens:
+            conditions.append(self._build_term_q(token, can_query_pii))
 
-        # 2. Otherwise process search terms individually
-        search_terms = self.get_search_terms(request)
-        if not search_terms:
-            return queryset
-
-        base_conditions = []
-        for term in search_terms:
-            term_q = (
-                Q(first_name__icontains=term) |
-                Q(last_name__icontains=term) |
-                Q(purok__icontains=term) |
-                Q(birth_date__icontains=term)
-            )
-
-            term_pk = parse_resident_id_query(term)
-            if term_pk is not None:
-                term_q |= Q(id=term_pk)
-
-            # Year match (e.g. 1995)
-            if term.isdigit() and len(term) == 4 and 1900 <= int(term) <= 2100:
-                term_q |= Q(birth_date__year=int(term))
-
-            # Partial/full date formats for individual terms
-            for fmt in ['%Y-%m-%d', '%m/%d/%Y', '%d/%m/%Y', '%m-%d-%Y', '%d-%m-%Y']:
-                try:
-                    d = datetime.datetime.strptime(term, fmt).date()
-                    term_q |= Q(birth_date=d)
-                except ValueError:
-                    pass
-
-            base_conditions.append(term_q)
-
-        for condition in base_conditions:
+        for condition in conditions:
             queryset = queryset.filter(condition)
 
         return queryset
@@ -784,12 +1078,18 @@ class ResidentSearchFilter(filters.SearchFilter):
 class ResidentViewSet(viewsets.ModelViewSet):
     permission_classes = [IsInternalUser]
     queryset = Resident.objects.select_related(
-        'household', 'validated_by', 'approved_by', 'submitted_by', 'user', 'pending_user'
-    ).all()
+        'household',
+        'validated_by', 'validated_by__otp_profile', 'validated_by__resident_profile',
+        'approved_by', 'approved_by__otp_profile', 'approved_by__resident_profile',
+        'submitted_by', 'submitted_by__otp_profile', 'submitted_by__resident_profile',
+        'update_requested_by', 'update_requested_by__otp_profile', 'update_requested_by__resident_profile',
+        'user', 'user__otp_profile', 'user__resident_profile',
+        'pending_user', 'pending_user__otp_profile', 'pending_user__resident_profile',
+    ).prefetch_related('attachments').all()
     serializer_class = ResidentSerializer
     pagination_class = ResidentPagination
-    filter_backends = [ResidentSearchFilter, DjangoFilterBackend, OrderingFilter]
-    search_fields = ['id', 'first_name', 'last_name', 'purok', 'birth_date']
+    # Role-aware field search matrix is implemented directly in ResidentSearchFilter
+    filter_backends = [ResidentSearchFilter, DjangoFilterBackend, RoleAwareOrderingFilter]
     filterset_fields = [
         'purok',
         'household',
@@ -801,6 +1101,19 @@ class ResidentViewSet(viewsets.ModelViewSet):
     ]
     ordering_fields = ['first_name', 'last_name', 'purok', 'birth_date', 'id']
     ordering = ['-id']
+
+    def get_permissions(self):
+        if self.action in ['update', 'partial_update', 'destroy', 'bulk_update_welfare']:
+            return [IsAdminUser()]
+        return [IsInternalUser()]
+
+    def list(self, request, *args, **kwargs):
+        promote_elapsed_migrants()
+        return super().list(request, *args, **kwargs)
+
+    def retrieve(self, request, *args, **kwargs):
+        promote_elapsed_migrants()
+        return super().retrieve(request, *args, **kwargs)
 
     def create(self, request, *args, **kwargs):
         return Response(
@@ -838,11 +1151,10 @@ class ResidentViewSet(viewsets.ModelViewSet):
         else:
             qs = qs.filter(is_approved=True)
 
-        # 1. Youth Filter
+        # 1. Youth Filter (gated for non-Admin since it filters directly on birth_date)
         is_youth = self.request.query_params.get('is_youth')
-        if is_youth == 'true':
-            from datetime import date
-            today = date.today()
+        if is_youth == 'true' and _can_query_sensitive_resident_fields(self.request):
+            today = timezone.localdate()
             def sub_years(d, years):
                 try: return d.replace(year=d.year - years)
                 except ValueError: return d.replace(year=d.year - years, day=d.day - 1)
@@ -887,10 +1199,13 @@ class ResidentViewSet(viewsets.ModelViewSet):
         validated_count = 0
         try:
             for resident in residents:
-                validate_queue_resident(resident, request.user)
+                validate_queue_resident(resident, request.user, notify_captains=False)
                 validated_count += 1
         except drf_serializers.ValidationError as exc:
             return Response(exc.detail, status=status.HTTP_400_BAD_REQUEST)
+
+        if validated_count:
+            notify_captains_bulk_validation(validated_count, actor_user=request.user)
 
         return Response(
             {"message": f"{validated_count} resident submission(s) validated and forwarded to the Captain's Approval Queue."},
@@ -1070,6 +1385,16 @@ class ResidentViewSet(viewsets.ModelViewSet):
                         is_auto_senior = True
 
                 try:
+                    raw_residing_since = row_data.get('RESIDING SINCE (YYYY-MM-DD)') or row_data.get('RESIDING SINCE')
+                    residency_start_obj = None
+                    if isinstance(raw_residing_since, datetime):
+                        residency_start_obj = parse_residency_start_date(raw_residing_since.date())
+                    elif raw_residing_since not in (None, ''):
+                        residency_start_obj = parse_residency_start_date(raw_residing_since)
+
+                    raw_emp = row_data.get('EMPLOYMENT STATUS')
+                    raw_nilf_reason = row_data.get('NOT IN LABOR FORCE REASON') or row_data.get('LABOR FORCE REASON')
+
                     existing_resident = find_duplicate_resident(
                         first_name=clean_first,
                         middle_name=clean_middle,
@@ -1088,6 +1413,8 @@ class ResidentViewSet(viewsets.ModelViewSet):
                             'civil_status': row_data.get('CIVIL STATUS'),
                             'citizenship': row_data.get('CITIZENSHIP'),
                             'occupation': row_data.get('PROFESSION/ OCCUPATION'),
+                            'employment_status': raw_emp,
+                            'not_in_labor_force_reason': raw_nilf_reason,
                             'contact_number': row_data.get('CONTACT NUMBER'),
                             'email_address': row_data.get('EMAIL ADDRESS'),
                             'highest_education': row_data.get('HIGHEST EDUCATIONAL ATTAINMENT'),
@@ -1105,24 +1432,56 @@ class ResidentViewSet(viewsets.ModelViewSet):
                                     if field in ('sex', 'civil_status'):
                                         val_str = val_str.capitalize()
                                     setattr(existing_resident, field, val_str)
+
+                        if residency_start_obj is not None:
+                            existing_resident.residency_start_date = residency_start_obj
+
+                        norm_emp, norm_reason, norm_occ = normalize_employment_and_reason(
+                            existing_resident.employment_status,
+                            existing_resident.not_in_labor_force_reason,
+                            existing_resident.occupation,
+                        )
+                        existing_resident.employment_status = norm_emp
+                        existing_resident.not_in_labor_force_reason = norm_reason
+                        existing_resident.occupation = norm_occ
+
+                        if existing_resident.is_approved:
+                            apply_residency_promotion_if_eligible(existing_resident)
+                        else:
+                            existing_resident.inhabitant_type = maybe_promote_migrant_type(
+                                existing_resident.inhabitant_type, None
+                            )[0]
+
                         if is_auto_senior:
                             existing_resident.is_senior_citizen = True
                         existing_resident._change_reason = "Updated via RBI Excel import deduplication"
                         existing_resident.save()
                         updated_count += 1
                     else:
+                        inh_type_val = maybe_promote_migrant_type(
+                            row_data.get('INHABITANT TYPE') or 'NON-MIGRANT', None
+                        )[0]
+                        emp_default = normalize_whitespace(raw_emp) if raw_emp is not None else 'Not in Labor Force'
+                        norm_emp, norm_reason, norm_occ = normalize_employment_and_reason(
+                            emp_default or 'Not in Labor Force',
+                            raw_nilf_reason,
+                            row_data.get('PROFESSION/ OCCUPATION') or '',
+                        )
                         new_data = {
                             'first_name': clean_first,
                             'last_name': clean_last,
                             'birth_date': birth_date,
-                            'inhabitant_type': normalize_whitespace(row_data.get('INHABITANT TYPE') or 'NON-MIGRANT'),
+                            'inhabitant_type': inh_type_val,
+                            'residency_start_date': residency_start_obj,
                             'middle_name': clean_middle,
                             'suffix': clean_suffix,
                             'birth_place': normalize_whitespace(row_data.get('BIRTH PLACE') or ''),
                             'sex': normalize_whitespace(row_data.get('SEX') or 'Male').capitalize(),
                             'civil_status': normalize_whitespace(row_data.get('CIVIL STATUS') or 'Single').capitalize(),
                             'citizenship': normalize_whitespace(row_data.get('CITIZENSHIP') or 'Filipino'),
-                            'occupation': normalize_whitespace(row_data.get('PROFESSION/ OCCUPATION') or ''),
+                            'employment_status': norm_emp,
+                            'not_in_labor_force_reason': norm_reason,
+                            'occupation': norm_occ,
                             'contact_number': normalize_whitespace(row_data.get('CONTACT NUMBER') or ''),
                             'email_address': normalize_whitespace(row_data.get('EMAIL ADDRESS') or ''),
                             'highest_education': normalize_whitespace(row_data.get('HIGHEST EDUCATIONAL ATTAINMENT') or ''),
@@ -1154,44 +1513,147 @@ class ResidentViewSet(viewsets.ModelViewSet):
         except Exception as e:
             return Response({"error": f"Failed to process file: {str(e)}"}, status=status.HTTP_400_BAD_REQUEST)
 
+    EXPORT_FIELD_CATALOG = (
+        ('inhabitant_type', 'INHABITANT TYPE', False),
+        ('last_name', 'LAST NAME', False),
+        ('first_name', 'FIRST NAME', False),
+        ('middle_name', 'MIDDLE NAME', False),
+        ('suffix', 'SUFFIX', False),
+        ('birth_place', 'BIRTH PLACE', True),
+        ('birth_date', 'BIRTHDATE (YYYY-MM-DD)', True),
+        ('sex', 'SEX', False),
+        ('civil_status', 'CIVIL STATUS', False),
+        ('citizenship', 'CITIZENSHIP', False),
+        ('occupation', 'PROFESSION/ OCCUPATION', False),
+        ('contact_number', 'CONTACT NUMBER', True),
+        ('email_address', 'EMAIL ADDRESS', True),
+        ('highest_education', 'HIGHEST EDUCATIONAL ATTAINMENT', False),
+        ('mothers_first_name', "MOTHER'S FIRST NAME", True),
+        ('mothers_middle_name', "MOTHER'S MIDDLE NAME", True),
+        ('mothers_last_name', "MOTHER'S LAST NAME", True),
+        ('formatted_id', 'RESIDENT ID', False),
+        ('purok', 'ALLEY', False),
+        ('employment_status', 'EMPLOYMENT STATUS', False),
+        ('not_in_labor_force_reason', 'NOT IN LABOR FORCE REASON', False),
+        ('residency_start_date', 'RESIDING SINCE (YYYY-MM-DD)', False),
+        ('years_of_residency', 'YEARS OF RESIDENCY', False),
+        ('is_registered_voter', 'REGISTERED VOTER', False),
+        ('household', 'HOUSEHOLD ID', False),
+        ('relationship_to_head', 'RELATIONSHIP TO HEAD', False),
+        ('is_4ps_beneficiary', '4PS BENEFICIARY', False),
+        ('is_senior_citizen', 'SENIOR CITIZEN', False),
+        ('is_pwd', 'PWD', False),
+        ('is_solo_parent', 'SOLO PARENT', False),
+        ('is_indigenous', 'INDIGENOUS PERSON', False),
+        ('is_ofw', 'OFW', False),
+        ('is_out_of_school', 'OUT OF SCHOOL', False),
+        ('validated_by', 'VALIDATED BY', False),
+        ('approved_by', 'APPROVED BY', False),
+    )
+
+    RBI_TEMPLATE_FIELD_KEYS = [item[0] for item in EXPORT_FIELD_CATALOG[:17]]
+    NON_PII_DEFAULT_EXPORT_KEYS = [
+        'formatted_id', 'inhabitant_type', 'last_name', 'first_name', 'middle_name', 'suffix',
+        'sex', 'civil_status', 'citizenship', 'employment_status', 'not_in_labor_force_reason',
+        'occupation', 'highest_education', 'purok', 'residency_start_date', 'years_of_residency',
+        'is_registered_voter', 'is_4ps_beneficiary', 'is_senior_citizen', 'is_pwd',
+        'is_solo_parent', 'is_indigenous', 'is_ofw', 'is_out_of_school',
+    ]
+
+    def _format_export_cell(self, res, key):
+        if key == 'formatted_id':
+            return res.formatted_id or f"RES-{res.id:05d}"
+        if key == 'inhabitant_type':
+            return getattr(res, 'inhabitant_type', 'NON-MIGRANT') or 'NON-MIGRANT'
+        if key == 'citizenship':
+            return getattr(res, 'citizenship', 'Filipino') or 'Filipino'
+        if key in ('birth_date', 'residency_start_date'):
+            val = getattr(res, key, None)
+            return val.strftime('%Y-%m-%d') if val else ''
+        if key == 'years_of_residency':
+            yrs = compute_years_of_residency(res.residency_start_date)
+            return yrs if yrs is not None else ''
+        if key == 'household':
+            return format_household_id(res.household_id) or ''
+        if key in ('validated_by', 'approved_by'):
+            user_obj = getattr(res, key, None)
+            return format_user_attribution(user_obj) or ''
+        if key in (
+            'is_registered_voter', 'is_4ps_beneficiary', 'is_senior_citizen', 'is_pwd',
+            'is_solo_parent', 'is_indigenous', 'is_ofw', 'is_out_of_school',
+        ):
+            return 'Yes' if getattr(res, key, False) else 'No'
+        val = getattr(res, key, '')
+        return '' if val is None else val
+
     @action(detail=False, methods=['get', 'post'], permission_classes=[IsInternalUser])
     def export_excel(self, request):
+        promote_elapsed_migrants()
+
+        catalog_map = {key: (header, is_pii) for key, header, is_pii in self.EXPORT_FIELD_CATALOG}
+        is_admin_caller = request.user.is_superuser or get_user_role(request.user) == 'ADMIN'
+
+        raw_fields = None
+        if request.method == 'POST' and isinstance(request.data, dict):
+            raw_fields = request.data.get('fields')
+        if raw_fields is None:
+            fields_param = request.query_params.get('fields', '').strip()
+            if fields_param:
+                raw_fields = [f.strip() for f in fields_param.split(',') if f.strip()]
+
+        if raw_fields is None:
+            selected_fields = list(
+                self.RBI_TEMPLATE_FIELD_KEYS if is_admin_caller else self.NON_PII_DEFAULT_EXPORT_KEYS
+            )
+        else:
+            if not isinstance(raw_fields, (list, tuple)) or len(raw_fields) == 0:
+                return Response(
+                    {"error": "Please select at least one export field."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            selected_fields = []
+            seen = set()
+            for f_key in raw_fields:
+                key_str = str(f_key).strip()
+                if key_str not in catalog_map:
+                    return Response(
+                        {"error": f"Invalid export field: '{key_str}'."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                if key_str not in seen:
+                    seen.add(key_str)
+                    selected_fields.append(key_str)
+
+        has_pii_fields = any(catalog_map[k][1] for k in selected_fields)
+        if has_pii_fields and not is_admin_caller:
+            return Response(
+                {"error": "Only the Barangay Admin can export sensitive PII fields (Contact, Email, Birth Details, Mother's Maiden Name)."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
         wb = openpyxl.Workbook()
         ws = wb.active
         ws.title = "DATA"
 
-        # Exact headers extracted from Import-Inhabitant-Template-v1.4.2-13.xlsx
-        headers = [
-            'INHABITANT TYPE', 
-            'LAST NAME', 
-            'FIRST NAME', 
-            'MIDDLE NAME', 
-            'SUFFIX', 
-            'BIRTH PLACE', 
-            'BIRTHDATE (YYYY-MM-DD)', 
-            'SEX', 
-            'CIVIL STATUS', 
-            'CITIZENSHIP', 
-            'PROFESSION/ OCCUPATION', 
-            'CONTACT NUMBER', 
-            'EMAIL ADDRESS', 
-            'HIGHEST EDUCATIONAL ATTAINMENT', 
-            "MOTHER'S FIRST NAME", 
-            "MOTHER'S MIDDLE NAME", 
-            "MOTHER'S LAST NAME"
-        ]
+        headers = [catalog_map[k][0] for k in selected_fields]
         ws.append(headers)
-
-        # Style the header row to be bold
         for cell in ws[1]:
             cell.font = openpyxl.styles.Font(bold=True)
 
-        # Fetch approved residents (filtered by selected IDs if provided via POST body or GET query params)
-        residents = Resident.objects.filter(is_approved=True)
+        residents = (
+            Resident.objects.select_related(
+                'household',
+                'validated_by', 'validated_by__otp_profile', 'validated_by__resident_profile',
+                'approved_by', 'approved_by__otp_profile', 'approved_by__resident_profile',
+                'submitted_by', 'submitted_by__otp_profile', 'submitted_by__resident_profile',
+                'user', 'user__otp_profile', 'user__resident_profile',
+                'pending_user', 'pending_user__otp_profile', 'pending_user__resident_profile',
+            )
+            .filter(is_approved=True)
+        )
 
-        raw_ids = None
-        if request.method == 'POST' and isinstance(request.data, dict):
-            raw_ids = request.data.get('ids')
+        body_data = request.data if (request.method == 'POST' and isinstance(request.data, dict)) else {}
+        raw_ids = body_data.get('ids')
         if not raw_ids:
             ids_param = request.query_params.get('ids', '')
             if ids_param:
@@ -1207,36 +1669,71 @@ class ResidentViewSet(viewsets.ModelViewSet):
 
         if selected_ids:
             residents = residents.filter(id__in=selected_ids)
+        else:
+            def _param(name):
+                val = body_data.get(name) if name in body_data else request.query_params.get(name)
+                return val
 
-        residents = residents.order_by('last_name', 'first_name')
-        
+            search_val = normalize_whitespace(_param('search') or '')
+            if search_val:
+                # Re-use ResidentSearchFilter rules (enforcing non-Admin DOB search lock)
+                saved_get = request.GET
+                try:
+                    if 'search' not in request.GET:
+                        qd = request.GET.copy()
+                        qd['search'] = search_val
+                        request._request.GET = qd
+                    residents = ResidentSearchFilter().filter_queryset(request, residents, self)
+                finally:
+                    request._request.GET = saved_get
+
+            for exact_field in ('purok', 'sex', 'civil_status', 'inhabitant_type'):
+                val = normalize_whitespace(_param(exact_field) or '')
+                if val:
+                    residents = residents.filter(**{exact_field: val})
+
+            welfare_q = Q()
+            has_welfare = False
+            for flag_param in (
+                'is_pwd', 'is_senior_citizen', 'is_solo_parent', 'is_4ps_beneficiary',
+                'is_indigenous', 'is_ofw', 'is_out_of_school',
+            ):
+                flag_val = _param(flag_param)
+                if flag_val in (True, 'True', 'true', '1', 1):
+                    welfare_q |= Q(**{flag_param: True})
+                    has_welfare = True
+            if has_welfare:
+                residents = residents.filter(welfare_q)
+
+            voter_val = _param('is_registered_voter')
+            if voter_val in (True, 'True', 'true', '1', 1):
+                residents = residents.filter(is_registered_voter=True)
+
+            if _param('is_youth') in (True, 'True', 'true', '1', 1) and is_admin_caller:
+                today = timezone.localdate()
+                def sub_years(d, years):
+                    try: return d.replace(year=d.year - years)
+                    except ValueError: return d.replace(year=d.year - years, day=d.day - 1)
+                residents = residents.filter(birth_date__lte=sub_years(today, 15), birth_date__gt=sub_years(today, 31))
+
+        ordering_param = normalize_whitespace(
+            (body_data.get('ordering') if 'ordering' in body_data else request.query_params.get('ordering')) or ''
+        )
+        allowed_order_fields = {'first_name', 'last_name', 'purok', 'birth_date', 'id'}
+        if ordering_param and ordering_param.lstrip('-') in allowed_order_fields:
+            if ordering_param.lstrip('-') == 'birth_date' and not is_admin_caller:
+                residents = residents.order_by('last_name', 'first_name')
+            else:
+                residents = residents.order_by(ordering_param)
+        else:
+            residents = residents.order_by('last_name', 'first_name')
+
         for res in residents:
-            birthdate_str = res.birth_date.strftime('%Y-%m-%d') if res.birth_date else ""
-            
-            row = [
-                getattr(res, 'inhabitant_type', 'Resident'), # Default to Resident if field doesn't exist
-                res.last_name,
-                res.first_name,
-                res.middle_name,
-                getattr(res, 'suffix', ''),
-                getattr(res, 'birth_place', ''),
-                birthdate_str,
-                res.sex,
-                res.civil_status,
-                getattr(res, 'citizenship', 'Filipino'), # Default citizenship
-                getattr(res, 'occupation', ''),
-                getattr(res, 'contact_number', ''),
-                getattr(res, 'email_address', ''),
-                getattr(res, 'highest_education', ''),
-                getattr(res, 'mothers_first_name', ''),
-                getattr(res, 'mothers_middle_name', ''),
-                getattr(res, 'mothers_last_name', ''),
-            ]
+            row = [self._format_export_cell(res, key) for key in selected_fields]
             ws.append(row)
 
         from io import BytesIO
         from django.core.files.base import ContentFile
-        from django.utils import timezone
         from .models import OfficialDocument
 
         buffer = BytesIO()
@@ -1258,7 +1755,8 @@ class ResidentViewSet(viewsets.ModelViewSet):
                 title=doc_title,
                 file=ContentFile(excel_bytes, name=filename),
                 document_type='Report',
-                uploaded_by=uploader
+                uploaded_by=uploader,
+                admin_only=has_pii_fields,
             )
         except Exception as e:
             import logging
@@ -1348,7 +1846,12 @@ class EventViewSet(viewsets.ModelViewSet):
 
 
     def perform_create(self, serializer):
-        serializer.save(organizer=self.request.user)
+        event = serializer.save(organizer=self.request.user)
+        notify_calendar_event_created(event, actor_user=self.request.user)
+
+    def perform_update(self, serializer):
+        serializer.save()
+        archive_due_announcements()
 
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import AllowAny
@@ -1390,67 +1893,228 @@ def calendar_feed(request):
 # ==========================================
 # 8. ANNOUNCEMENTS, DASHBOARDS & DOCUMENTS
 # ==========================================
+def _is_internal_archive_reader(user) -> bool:
+    return bool(
+        user
+        and user.is_authenticated
+        and (user.is_superuser or get_user_role(user) in {'ADMIN', 'STAFF', 'CAPTAIN'})
+    )
+
+
 class AnnouncementViewSet(viewsets.ModelViewSet):
     queryset = Announcement.objects.all()
     serializer_class = AnnouncementSerializer
 
     def get_permissions(self):
-        # FIX: Allow absolutely anyone (public/unauthenticated users) to view announcements
+        # Public/unauthenticated users may view active announcements; archive & mutations require internal staff
         if self.action in ['list', 'retrieve']:
             return [AllowAny()]
-        
-        # Keep staff-only restriction for creating, updating, or deleting
         return [IsInternalUser()]
 
     def get_queryset(self):
-        qs = Announcement.objects.all().order_by('-created_at')
-        
-        # Detail operations (retrieve, update, partial_update, destroy, archive, unarchive)
-        # must be able to target both active and archived announcements.
-        if getattr(self, 'detail', False) or self.action in ['retrieve', 'update', 'partial_update', 'destroy', 'archive', 'unarchive']:
-            return qs
-            
-        if self.request.query_params.get('archived') == 'true':
-            return qs.filter(is_archived=True)
-        return qs.filter(is_archived=False)
+        qs = Announcement.objects.select_related(
+            'author',
+            'author__otp_profile',
+            'author__resident_profile',
+            'cancelled_by',
+            'cancelled_by__otp_profile',
+            'cancelled_by__resident_profile',
+            'linked_event',
+        ).all()
+
+        # Detail operations & mutations target both active and archived records
+        if getattr(self, 'detail', False) or self.action in [
+            'retrieve', 'update', 'partial_update', 'destroy', 'archive', 'unarchive', 'cancel'
+        ]:
+            return qs.order_by('-created_at', '-id')
+
+        wants_archived = str(self.request.query_params.get('archived', '')).lower() in ('true', '1')
+        if wants_archived:
+            if not _is_internal_archive_reader(self.request.user):
+                raise PermissionDenied("Only internal barangay officials may access archived announcements.")
+            qs = qs.filter(is_archived=True)
+        else:
+            qs = qs.filter(is_archived=False)
+
+        raw_year = self.request.query_params.get('year')
+        if raw_year not in (None, ''):
+            try:
+                year_val = int(raw_year)
+                if 1900 <= year_val <= 2100:
+                    qs = qs.filter(created_at__year=year_val)
+            except (TypeError, ValueError):
+                pass
+
+        raw_month = self.request.query_params.get('month')
+        if raw_month not in (None, ''):
+            try:
+                month_val = int(raw_month)
+                if 1 <= month_val <= 12:
+                    qs = qs.filter(created_at__month=month_val)
+            except (TypeError, ValueError):
+                pass
+
+        raw_category = normalize_whitespace(self.request.query_params.get('category'))
+        if raw_category:
+            qs = qs.filter(categories__contains=[raw_category])
+
+        sort_param = str(self.request.query_params.get('sort', '')).strip().lower()
+        if sort_param == 'oldest':
+            return qs.order_by('created_at', 'id')
+        return qs.order_by('-created_at', '-id')
+
+    def list(self, request, *args, **kwargs):
+        archive_due_announcements()
+        return super().list(request, *args, **kwargs)
+
+    def retrieve(self, request, *args, **kwargs):
+        archive_due_announcements()
+        instance = self.get_object()
+        if instance.is_archived and not _is_internal_archive_reader(request.user):
+            raise PermissionDenied("Only internal barangay officials may view archived announcements.")
+        serializer = self.get_serializer(instance)
+        return Response(serializer.data)
+
+    def update(self, request, *args, **kwargs):
+        self.get_object()
+        return Response(
+            {'error': 'Announcements cannot be edited once posted. Cancel an active announcement instead if needed.'},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    @action(detail=False, methods=['get'], permission_classes=[IsInternalUser], url_path='archive-facets')
+    def archive_facets(self, request):
+        archive_due_announcements()
+        archived_rows = Announcement.objects.filter(is_archived=True).values_list('created_at', 'categories')
+        years_set = set()
+        months_by_year_sets = {}
+        categories_set = {choice[0] for choice in Announcement.CATEGORY_CHOICES}
+
+        for created_at, cats in archived_rows:
+            if created_at:
+                local_dt = timezone.localtime(created_at)
+                yr = local_dt.year
+                mo = local_dt.month
+                years_set.add(yr)
+                months_by_year_sets.setdefault(str(yr), set()).add(mo)
+            if isinstance(cats, list):
+                for cat in cats:
+                    clean_cat = normalize_whitespace(cat)
+                    if clean_cat:
+                        categories_set.add(clean_cat)
+
+        months_by_year = {
+            yr_key: sorted(months)
+            for yr_key, months in months_by_year_sets.items()
+        }
+        return Response({
+            'years': sorted(years_set, reverse=True),
+            'months_by_year': months_by_year,
+            'categories': sorted(categories_set),
+        })
 
     @action(detail=True, methods=['post'], permission_classes=[IsInternalUser])
     def archive(self, request, pk=None):
-        announcement = self.get_object()
-        announcement.is_archived = True
-        announcement.save()
-        return Response({'status': 'archived'})
+        self.get_object()
+        return Response(
+            {'error': 'Manual archiving is disabled. Announcements archive automatically after their event or cancellation notice ends.'},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
 
     @action(detail=True, methods=['post'], permission_classes=[IsInternalUser])
     def unarchive(self, request, pk=None):
-        announcement = self.get_object()
-        announcement.is_archived = False
-        announcement.save()
-        return Response({'status': 'unarchived'})
+        self.get_object()
+        return Response(
+            {'error': 'Archived announcements cannot be restored to the live feed.'},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
 
+    @action(detail=True, methods=['post'], permission_classes=[IsInternalUser])
+    def cancel(self, request, pk=None):
+        obj = self.get_object()
+        archive_due_announcements()
 
+        reason_raw = request.data.get('cancellation_reason', '') if hasattr(request.data, 'get') else ''
+        clean_reason = normalize_whitespace(reason_raw)[:500]
+
+        with transaction.atomic():
+            ann = (
+                Announcement.objects.select_related('linked_event')
+                .select_for_update(of=('self',))
+                .get(pk=obj.pk)
+            )
+            now = timezone.now()
+
+            if ann.is_archived:
+                return Response(
+                    {'error': 'Archived announcements cannot be cancelled.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if ann.is_cancelled:
+                return Response(
+                    {'error': 'This announcement has already been cancelled.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            if ann.linked_event_id and ann.linked_event and ann.linked_event.end_time <= now:
+                archive_announcement_as_system(
+                    ann,
+                    ann.linked_event.end_time,
+                    "Auto-archived after linked event schedule ended",
+                )
+                return Response(
+                    {'error': 'Cannot cancel an announcement whose linked event has already ended.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            deadline_24h = now + timedelta(hours=24)
+            event_to_delete = None
+            update_fields = [
+                'is_cancelled',
+                'cancelled_at',
+                'cancelled_by',
+                'cancellation_reason',
+                'auto_archive_at',
+            ]
+            if ann.linked_event_id and ann.linked_event:
+                event_to_delete = ann.linked_event
+                ann.cancelled_event_start = event_to_delete.start_time
+                ann.cancelled_event_end = event_to_delete.end_time
+                ann.auto_archive_at = min(event_to_delete.end_time, deadline_24h)
+                ann.linked_event = None
+                update_fields.extend(['cancelled_event_start', 'cancelled_event_end', 'linked_event'])
+            else:
+                ann.auto_archive_at = deadline_24h
+
+            ann.is_cancelled = True
+            ann.cancelled_at = now
+            ann.cancelled_by = request.user
+            ann.cancellation_reason = clean_reason
+            ann._change_reason = "Cancelled announcement"
+            ann.save(update_fields=update_fields)
+
+            if event_to_delete is not None and not Announcement.objects.filter(linked_event=event_to_delete).exists():
+                event_to_delete.delete()
+
+            notify_announcement_cancelled(ann, actor_user=request.user)
+
+        refreshed = self.get_queryset().get(pk=ann.pk)
+        serializer = self.get_serializer(refreshed)
+        return Response(serializer.data, status=status.HTTP_200_OK)
 
     def perform_create(self, serializer):
         user = self.request.user
-        
-        try:
-            role = user.otp_profile.role.upper()
-        except Exception:
-            role = 'RESIDENT'
-            
-        blocked_roles = ['RESIDENT', 'TANOD']
-        
-        if role in blocked_roles:
+        if not _is_internal_archive_reader(user):
             raise PermissionDenied("You do not have permission to post announcements.")
 
-        serializer.save(author=user)
+        announcement = serializer.save(author=user)
+        notify_announcement_created(announcement, actor_user=user)
 
 class DashboardStatsView(APIView):
     permission_classes = [IsAuthenticated] 
 
     def get(self, request):
-        from datetime import date
-        today = date.today()
+        today = timezone.localdate()
         
         def sub_years(d, years):
             try:
@@ -1585,182 +2249,229 @@ class DashboardStatsView(APIView):
         }
         return Response(stats)
 
-def get_demographics_snapshot():
-    total_residents = Resident.objects.filter(is_approved=True).count()
-    if total_residents == 0:
-        return "No residents currently registered in the database."
-
-    # Sex distribution
-    sex_counts = dict(Resident.objects.filter(is_approved=True).values_list('sex').annotate(count=Count('id')))
-
-    # Purok distribution
-    purok_counts = dict(Resident.objects.filter(is_approved=True).values_list('purok').annotate(count=Count('id')))
-
-    # Welfare and Status statistics
-    status_stats = Resident.objects.filter(is_approved=True).aggregate(
-        four_ps=Count('id', filter=Q(is_4ps_beneficiary=True)),
-        seniors=Count('id', filter=Q(is_senior_citizen=True)),
-        pwd=Count('id', filter=Q(is_pwd=True)),
-        solo_parents=Count('id', filter=Q(is_solo_parent=True)),
-        indigenous=Count('id', filter=Q(is_indigenous=True)),
-        ofw=Count('id', filter=Q(is_ofw=True)),
-        out_of_school=Count('id', filter=Q(is_out_of_school=True)),
-        registered_voter=Count('id', filter=Q(is_registered_voter=True)),
+def _is_staff_analytics_user(user) -> bool:
+    return bool(
+        user
+        and user.is_authenticated
+        and (user.is_superuser or get_user_role(user) in {'ADMIN', 'STAFF', 'SECRETARY', 'CAPTAIN'})
     )
 
-    # Age brackets
-    today = date.today()
-    # Age calculation approximations based on birth_date
-    children = Resident.objects.filter(is_approved=True, birth_date__gt=today.replace(year=today.year - 15)).count()
-    youth = Resident.objects.filter(
-        is_approved=True,
-        birth_date__lte=today.replace(year=today.year - 15),
-        birth_date__gt=today.replace(year=today.year - 31)
-    ).count()
-    seniors_age = Resident.objects.filter(is_approved=True, birth_date__lte=today.replace(year=today.year - 60)).count()
-    adults = total_residents - (children + youth + seniors_age)
 
-    return f"""
-    BARANGAY DEMOGRAPHIC SNAPSHOT (LIVE DATA):
-    - Total Registered Residents: {total_residents}
-    - Gender Breakdown: {sex_counts}
-    - Distribution by Purok / Zone: {purok_counts}
-    - Age Group Distribution:
-        * Children (0-14): {children}
-        * Youth / SK Age (15-30): {youth}
-        * Working-age Adults (31-59): {max(adults, 0)}
-        * Senior Citizens (60+): {seniors_age}
-    - Social Welfare Programs & Vulnerabilities:
-        * 4Ps Beneficiaries: {status_stats['four_ps']}
-        * PWD (Persons with Disabilities): {status_stats['pwd']}
-        * Solo Parents: {status_stats['solo_parents']}
-        * Tagged Senior Citizens: {status_stats['seniors']}
-        * Indigenous Peoples (IP): {status_stats['indigenous']}
-        * Overseas Filipino Workers (OFW): {status_stats['ofw']}
-        * Out of School Youth (OSY): {status_stats['out_of_school']}
-    - Civic Status:
-        * Registered Voters: {status_stats['registered_voter']}
-    """
+def _normalize_ai_history(raw_history):
+    """Sanitizes up to the last 12 multi-turn messages for Gemini contents format."""
+    if not isinstance(raw_history, list):
+        return []
+    contents = []
+    for entry in raw_history[-12:]:
+        if not isinstance(entry, dict):
+            continue
+        raw_role = str(entry.get('role', '')).strip().lower()
+        text = normalize_whitespace(entry.get('text', ''))[:1200]
+        if not text:
+            continue
+        if raw_role in ('user', 'human'):
+            gemini_role = 'user'
+        elif raw_role in ('assistant', 'model', 'bot'):
+            gemini_role = 'model'
+        else:
+            continue
+        contents.append({'role': gemini_role, 'parts': [text]})
+    return contents
+
+
+def _extract_gemini_reply(chat_response) -> str:
+    """Safely extracts response text without raising ValueError on blocked/empty candidates."""
+    candidates = getattr(chat_response, 'candidates', None) or []
+    for candidate in candidates:
+        content = getattr(candidate, 'content', None)
+        parts = getattr(content, 'parts', None) or []
+        chunks = [str(getattr(part, 'text', '')) for part in parts if getattr(part, 'text', '')]
+        joined = '\n'.join(chunks).strip()
+        if joined:
+            return joined
+    try:
+        return str(chat_response.text or '').strip()
+    except (ValueError, AttributeError):
+        return ''
+
+
+def _validate_ai_prompt_and_key(request, *, unconfigured_error):
+    user_prompt = normalize_whitespace(request.data.get('prompt', ''))
+    if not user_prompt:
+        return None, Response({"error": "Prompt is required."}, status=status.HTTP_400_BAD_REQUEST)
+    if len(user_prompt) > 1000:
+        return None, Response(
+            {"error": "Prompt must be 1000 characters or fewer."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    if not getattr(settings, 'GOOGLE_API_KEY', None):
+        return None, Response(
+            {"error": unconfigured_error},
+            status=status.HTTP_503_SERVICE_UNAVAILABLE,
+        )
+    return user_prompt, None
+
+
+def _run_gemini_chat(request, *, user_prompt, system_instruction, log_label, generic_error):
+    """Executes a validated single- or multi-turn Gemini request with uniform timeout and error mapping."""
+    try:
+        history_contents = _normalize_ai_history(request.data.get('history'))
+        contents = [*history_contents, {'role': 'user', 'parts': [user_prompt]}]
+        model = genai.GenerativeModel(
+            model_name="gemini-3.5-flash-lite",
+            system_instruction=system_instruction,
+        )
+        chat_response = model.generate_content(
+            contents,
+            request_options={'timeout': 25},
+        )
+        reply_text = _extract_gemini_reply(chat_response)
+        if not reply_text:
+            return None, Response(
+                {"error": "Unable to generate a response for that query. Please rephrase and try again."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+        return reply_text, None
+    except Exception as exc:
+        err_lower = str(exc).lower()
+        if 'resourceexhausted' in exc.__class__.__name__.lower() or '429' in err_lower or 'quota' in err_lower:
+            logger.warning("%s rate-limited upstream: %s", log_label, exc)
+            return None, Response(
+                {"error": "AI service quota is temporarily busy. Please wait a moment and try again."},
+                status=status.HTTP_429_TOO_MANY_REQUESTS,
+            )
+        logger.exception("%s Error", log_label)
+        return None, Response(
+            {"error": generic_error},
+            status=status.HTTP_503_SERVICE_UNAVAILABLE,
+        )
+
 
 class StaffDemographicsAiView(APIView):
-    # Only authenticated users with staff tokens can access this endpoint
     permission_classes = [IsAuthenticated]
 
+    def get_throttles(self):
+        if getattr(self.request, 'method', 'GET') == 'POST':
+            return [StaffAiThrottle()]
+        return []
+
+    def _require_staff(self, request):
+        if not _is_staff_analytics_user(request.user):
+            raise PermissionDenied(
+                "Access denied. Demographics intelligence is restricted to administrative staff."
+            )
+
+    def get(self, request):
+        self._require_staff(request)
+        analytics = get_cached_demographics_analytics()
+        return Response(analytics['briefing'])
+
     def post(self, request):
-        user = request.user
-        
-        # Verify staff role
-        try:
-            role = user.otp_profile.role.upper()
-        except Exception:
-            role = 'RESIDENT'
+        self._require_staff(request)
 
-        authorized_roles = ['ADMIN', 'STAFF', 'SECRETARY', 'CAPTAIN']
-        if role not in authorized_roles:
-            raise PermissionDenied("Access denied. Demographics intelligence is restricted to administrative staff.")
-
-        user_prompt = request.data.get('prompt')
-        if not user_prompt:
-            return Response({"error": "Prompt is required."}, status=400)
+        user_prompt, err_resp = _validate_ai_prompt_and_key(
+            request,
+            unconfigured_error="Demographic Intelligence AI is not configured on this server.",
+        )
+        if err_resp:
+            return err_resp
 
         try:
-            from .models import DemographicSnapshot
-            demographics_data = get_demographics_snapshot()
-
-            snapshots = DemographicSnapshot.objects.all().order_by('snapshot_date')
-            historical_context = "HISTORICAL MONTHLY SNAPSHOTS (Use this for trend and comparison questions):\\n"
-            for s in snapshots:
-                month_name = s.snapshot_date.strftime("%B %Y")
-                historical_context += f"""
-[{month_name} Snapshot - As of {s.snapshot_date}]
-Total Residents: {s.total_residents}
-Age Groups: Children={s.children}, Youth={s.youth}, Adults={s.adults}, Seniors={s.seniors}
-Sectors: 4Ps={s.four_ps}, PWD={s.pwd}, Solo Parents={s.solo_parents}, OFW={s.ofw}, OSY={s.out_of_school}, Indigenous={s.indigenous}
-Registered Voters: {s.registered_voters}
-Gender: Male={s.male}, Female={s.female}
-Alley data: {s.purok_data}
-"""
+            analytics = get_cached_demographics_analytics()
+            context_block = analytics['prompt_context']
 
             system_instruction = f"""
-            You are the Barangay Executive Data Analyst for Barangay officials (Captains and Secretaries).
-            Your purpose is to answer analytical, statistical, and operational questions based strictly on the barangay census data provided.
+You are the Barangay Executive Data Analyst assisting Barangay Officials (Punong Barangay, Secretary, Staff, and Administrators).
+Answer analytical, demographic, labor-force, housing, and planning questions based strictly on the verified aggregate census data below.
 
-            Here is the CURRENT LIVE resident census data (use this for "current" or "now" questions):
-            {demographics_data}
-            
-            {historical_context}
+{context_block}
 
-            CRITICAL Guidelines:
-            - Answer the questions accurately based ONLY on the provided demographic snapshots.
-            - If asked for yearly demographic figures (e.g. "population for 2026"), ALWAYS use the December snapshot of that year. Do NOT sum the months together.
-            - If asked for trends or changes (e.g. "from January to June"), compare the data between those specific monthly snapshots.
-            - Offer actionable community planning insights when requested.
-            - Maintain a formal, executive, objective tone.
-            - If asked about individuals, state that individual PII is strictly protected and cannot be retrieved.
-            """
-
-            model = genai.GenerativeModel(
-                model_name="gemini-3.5-flash-lite",
-                system_instruction=system_instruction
-            )
-            chat_response = model.generate_content(user_prompt)
-
-            return Response({"reply": chat_response.text})
-
-        except Exception as e:
-            print(f"Staff AI Analytics Error: {e}")
+CRITICAL GUIDELINES:
+- Quote ONLY figures present in the sections above; NEVER invent, extrapolate, or guess numbers not provided.
+- Notice [RBI FORM C PARITY METRICS] matches the official RBI Form C table directly. Cite exact percentages, rates, and pre-ranked Alley hotspots when relevant.
+- Yearly vs. monthly snapshot rule: For completed past years, use the December snapshot of that year; for the current in-progress year, cite [LIVE CENSUS] and/or the latest available monthly snapshot with exact dates—NEVER sum monthly snapshots together.
+- Structure detailed responses cleanly using Markdown headings (###), bulleted lists (- **Metric:** value), and numbered Recommended Barangay Actions. Do NOT use Markdown pipe tables (`| ... |`).
+- Strict Privacy Policy: If asked about specific individuals or household addresses, state that individual PII is protected under the Data Privacy Act (RA 10173) and only aggregate figures are accessible.
+"""
+        except Exception:
+            logger.exception("Staff AI Context Build Error")
             return Response(
                 {"error": "Failed to analyze demographic data. Please try again later."},
-                status=500
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
+
+        reply_text, chat_err = _run_gemini_chat(
+            request,
+            user_prompt=user_prompt,
+            system_instruction=system_instruction,
+            log_label="Staff AI Analytics",
+            generic_error="Failed to analyze demographic data. Please try again later.",
+        )
+        if chat_err:
+            return chat_err
+
+        return Response({
+            "reply": reply_text,
+            "as_of_date": analytics['briefing']['as_of_date'],
+        })
 
 class AiAssistantView(APIView):
     permission_classes = [AllowAny]
     throttle_classes = [AiChatThrottle]
 
     def post(self, request):
-        user_prompt = request.data.get('prompt')
-        if not user_prompt:
-            return Response({"error": "Prompt is required"}, status=400)
+        user_prompt, err_resp = _validate_ai_prompt_and_key(
+            request,
+            unconfigured_error="The AI assistant is not configured on this server.",
+        )
+        if err_resp:
+            return err_resp
 
         try:
             from .models import BarangaySettings, EmergencyContact, BarangayOfficial, BarangayFAQ
-            
+
+            settings_obj = BarangaySettings.objects.first()
+            if settings_obj and not getattr(settings_obj, 'ai_chatbot_enabled', True):
+                return Response(
+                    {"error": "AI Assistant is temporarily disabled by the barangay administration."},
+                    status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                )
+
             # 1. Fetch live context from the database
-            settings = BarangaySettings.objects.first()
             contacts = EmergencyContact.objects.all().order_by('category', 'order')
             officials = BarangayOfficial.objects.filter(is_active=True).order_by('order')
             faqs = BarangayFAQ.objects.filter(is_active=True).order_by('category', 'order', 'id')
+            announcements_context = build_announcements_ai_context()
 
             # 2. Build Context Strings
-            b_name = settings.barangay_name if settings else "the Barangay"
-            
+            b_name = settings_obj.barangay_name if settings_obj else "the Barangay"
+
             settings_context = ""
-            if settings:
-                operating_hrs = getattr(settings, 'operating_hours', 'Monday – Friday: 8:00 AM – 5:00 PM')
-                advisory_msg = settings.advisory_banner_text if getattr(settings, 'show_advisory_banner', False) and getattr(settings, 'advisory_banner_text', '') else 'No active emergency advisory.'
+            if settings_obj:
+                operating_hrs = getattr(settings_obj, 'operating_hours', 'Monday – Friday: 8:00 AM – 5:00 PM')
+                advisory_msg = settings_obj.advisory_banner_text if getattr(settings_obj, 'show_advisory_banner', False) and getattr(settings_obj, 'advisory_banner_text', '') else 'No active emergency advisory.'
                 active_alleys = sorted(
                     Alley.objects.filter(is_active=True).values_list('name', flat=True),
                     key=natural_sort_key,
                 )
-                purok_summary = ", ".join(active_alleys) if active_alleys else settings.number_of_puroks
+                purok_summary = ", ".join(active_alleys) if active_alleys else settings_obj.number_of_puroks
                 settings_context = f"""
-                Barangay Name: {settings.barangay_name}
-                Address: {settings.barangay_hall_address}
-                Contact Number: {settings.official_contact_number}
-                Contact Email: {settings.official_contact_email}
+                Barangay Name: {settings_obj.barangay_name}
+                Address: {settings_obj.barangay_hall_address}
+                Contact Number: {settings_obj.official_contact_number}
+                Contact Email: {settings_obj.official_contact_email}
                 Operating Hours / Schedule: {operating_hrs}
                 Active Advisory: {advisory_msg}
-                Classification: {settings.barangay_classification}, {settings.barangay_city}, {settings.barangay_province}, {settings.barangay_region}
+                Classification: {settings_obj.barangay_classification}, {settings_obj.barangay_city}, {settings_obj.barangay_province}, {settings_obj.barangay_region}
                 Alleys / Puroks: {purok_summary}
-                Registered Residents: {settings.registered_residents_override if settings.registered_residents_override and settings.registered_residents_override > 0 else Resident.objects.filter(is_approved=True).count()}
+                Registered Residents: {settings_obj.registered_residents_override if settings_obj.registered_residents_override and settings_obj.registered_residents_override > 0 else Resident.objects.filter(is_approved=True).count()}
                 
-                History: {settings.history_text}
-                Location & Geography: {settings.location_geography_text}
-                Community & Culture: {settings.community_culture_text}
-                Services & Facilities: {settings.services_facilities_text}
+                History: {settings_obj.history_text}
+                Location & Geography: {settings_obj.location_geography_text}
+                Community & Culture: {settings_obj.community_culture_text}
+                Services & Facilities: {settings_obj.services_facilities_text}
                 """
-                
+
             contacts_context = "\n".join([f"- {c.name} ({c.category}): {c.phone} - {c.description}" for c in contacts])
             officials_context = "\n".join([f"- {o.name} (Position: {o.position}, Committee: {o.committee})" for o in officials])
             faqs_context = "\n".join([f"- [{f.get_category_display()}] Q: {f.question}\n  A: {f.answer}" for f in faqs])
@@ -1770,7 +2481,7 @@ class AiAssistantView(APIView):
             # 3. Construct System Instruction
             system_instruction = f"""
             You are the official AI Assistant for {b_name}. 
-            Your job is to help residents with local government services, inquiries, and information.
+            Your job is to help residents with local government services, inquiries, and posted barangay announcements.
             
             Here is the official, live data for your barangay. You MUST use this data to answer questions accurately. Do not invent information.
             
@@ -1785,9 +2496,17 @@ class AiAssistantView(APIView):
 
             [OFFICIAL KNOWLEDGE BASE & FAQS (FEES, CLEARANCES, REQUIREMENTS & PROCEDURES)]
             {faqs_context}
+
+            [ACTIVE BARANGAY ANNOUNCEMENTS & UPCOMING EVENTS]
+            {announcements_context}
             
             Guidelines:
-            - Answer questions accurately using the official context provided above.
+            - STRICT ANNOUNCEMENT & EVENT GROUNDING RULE: When answering ANY question about barangay announcements, upcoming or ongoing events, event schedules, event details, urgent advisories, or cancellations, you MUST base your answer EXCLUSIVELY on the records listed inside [ACTIVE BARANGAY ANNOUNCEMENTS & UPCOMING EVENTS] above.
+            - NEVER invent, guess, or assume venues, dates, times, eligibility rules, fees, contacts, or requirements not explicitly written in an active announcement above.
+            - If a matching announcement omits a requested detail (for example, venue or exact registration requirements), explicitly state that the posted announcement does not specify that detail (and mention that an attachment is available on the Announcements page if noted above).
+            - If no active announcement covers an event or topic a resident asks about, clearly state that there is currently no active announcement regarding it.
+            - NEVER tell a resident that a [CANCELLED] announcement's event is proceeding; clearly state it is CANCELLED and share the recorded cancellation reason and original schedule if present.
+            - Do NOT apply [OFFICIAL KNOWLEDGE BASE & FAQS] answers to questions specifically asking about posted announcements or upcoming events unless an active announcement explicitly states it.
             - If residents ask about clearances, certificate fees, or requirements, refer strictly to the Knowledge Base & FAQs section above. Give the specific fee (e.g. ₱50.00 for employment, free for first-time jobseekers, ₱0 for indigency) and requirements.
             - If residents ask about operating hours or office schedule, provide the official hours from the details above.
             - If there is an active emergency advisory, remind residents if relevant to their inquiry.
@@ -1797,30 +2516,32 @@ class AiAssistantView(APIView):
             - You may reply in English or Tagalog/Filipino depending on the language used by the resident.
             - If someone asks a question completely unrelated to the barangay or local government, politely decline to answer and redirect them to barangay services.
             """
-            
-            model = genai.GenerativeModel(
-                model_name="gemini-3.5-flash-lite",
-                system_instruction=system_instruction
-            )
-            chat_response = model.generate_content(user_prompt)
-            ai_response_text = chat_response.text
-
-            # --- Only attach the user if they are actually logged in ---
-            user_instance = request.user if request.user.is_authenticated else None
-
-            AiQueryStatistic.objects.create(
-                user=user_instance, # This will safely be NULL for public residents
-                prompt=user_prompt,
-                response=ai_response_text
-            )
-            return Response({"reply": ai_response_text})
-
-        except Exception as e:
-            print(f"Gemini API Error: {e}")
+        except Exception:
+            logger.exception("AI Assistant Context Build Error")
             return Response(
-                {"error": "The AI is currently unavailable. Please try again later."}, 
-                status=503
+                {"error": "The AI is currently unavailable. Please try again later."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
+
+        reply_text, chat_err = _run_gemini_chat(
+            request,
+            user_prompt=user_prompt,
+            system_instruction=system_instruction,
+            log_label="Resident AI Assistant",
+            generic_error="The AI is currently unavailable. Please try again later.",
+        )
+        if chat_err:
+            return chat_err
+
+        # --- Only attach the user if they are actually logged in ---
+        user_instance = request.user if request.user.is_authenticated else None
+
+        AiQueryStatistic.objects.create(
+            user=user_instance, # This will safely be NULL for public residents
+            prompt=user_prompt,
+            response=reply_text
+        )
+        return Response({"reply": reply_text})
 
 
 
@@ -1845,7 +2566,19 @@ class OfficialDocumentViewSet(viewsets.ModelViewSet):
 
     
     def get_queryset(self):
-        return OfficialDocument.objects.all().order_by('-uploaded_at')
+        qs = OfficialDocument.objects.select_related(
+            'uploaded_by', 'uploaded_by__otp_profile', 'uploaded_by__resident_profile'
+        ).all().order_by('-uploaded_at')
+        if not (self.request.user.is_superuser or get_user_role(self.request.user) == 'ADMIN'):
+            qs = qs.filter(admin_only=False)
+        return qs
+
+    def perform_destroy(self, instance):
+        from django.core.files.storage import default_storage
+        file_name = instance.file.name if instance.file else ''
+        instance.delete()
+        if file_name:
+            transaction.on_commit(lambda name=file_name: default_storage.delete(name))
 
     @action(detail=True, methods=['post'], permission_classes=[IsInternalUser])
     def archive(self, request, pk=None):
@@ -1859,17 +2592,21 @@ class OfficialDocumentViewSet(viewsets.ModelViewSet):
 
     @action(detail=False, methods=['post'], permission_classes=[IsInternalUser])
     def bulk_delete(self, request):
+        from django.core.files.storage import default_storage
         ids = request.data.get('ids', [])
-        documents = OfficialDocument.objects.filter(id__in=ids)
+        documents = list(self.get_queryset().filter(id__in=ids))
         for doc in documents:
+            file_name = doc.file.name if doc.file else ''
             doc._change_reason = "Bulk Deleted from Archives"
             doc.delete()
+            if file_name:
+                transaction.on_commit(lambda name=file_name: default_storage.delete(name))
         return Response(status=204)
 
     @action(detail=False, methods=['post'], permission_classes=[IsInternalUser])
     def bulk_archive(self, request):
         ids = request.data.get('ids', [])
-        documents = OfficialDocument.objects.filter(id__in=ids)
+        documents = self.get_queryset().filter(id__in=ids)
         for doc in documents:
             doc.is_archived = True
             doc._change_reason = "Bulk Archived"
@@ -1916,9 +2653,19 @@ class AdminAuditLogAPIView(APIView):
                     queryset = queryset.filter(history_type=action_map_reverse[action_filter])
             if user_filter:
                 if is_session_log:
-                    queryset = queryset.filter(user__username__icontains=user_filter)
+                    queryset = queryset.filter(
+                        Q(user__username__icontains=user_filter)
+                        | Q(user__otp_profile__display_name__icontains=user_filter)
+                        | Q(user__resident_profile__first_name__icontains=user_filter)
+                        | Q(user__resident_profile__last_name__icontains=user_filter)
+                    )
                 else:
-                    queryset = queryset.filter(history_user__username__icontains=user_filter)
+                    queryset = queryset.filter(
+                        Q(history_user__username__icontains=user_filter)
+                        | Q(history_user__otp_profile__display_name__icontains=user_filter)
+                        | Q(history_user__resident_profile__first_name__icontains=user_filter)
+                        | Q(history_user__resident_profile__last_name__icontains=user_filter)
+                    )
             return queryset
 
         # 1. Fetch the logs from all tracked models based on model_filter
@@ -1970,18 +2717,38 @@ class AdminAuditLogAPIView(APIView):
             paginated_logs = combined_logs
             total_pages = 1
 
+        # Batch-load Users (with otp_profile and resident_profile) referenced on this page to avoid N+1 queries
+        needed_user_ids = set()
+        for record in paginated_logs:
+            model_name = record.__class__.__name__.replace('Historical', '')
+            if model_name == 'SessionLog' and getattr(record, 'user_id', None):
+                needed_user_ids.add(record.user_id)
+            else:
+                if getattr(record, 'history_user_id', None):
+                    needed_user_ids.add(record.history_user_id)
+                if model_name == 'UserProfile' and getattr(record, 'user_id', None):
+                    needed_user_ids.add(record.user_id)
+
+        user_map = {
+            u.id: u
+            for u in User.objects.select_related('otp_profile', 'resident_profile').filter(id__in=needed_user_ids)
+        } if needed_user_ids else {}
+
         log_data = []
         for record in paginated_logs:
             action_map = {'+': 'Created', '~': 'Updated', '-': 'Deleted', '*': 'Session Event'}
             model_name = record.__class__.__name__.replace('Historical', '')
             
             if model_name == 'SessionLog':
-                action_user = record.user.username if record.user else "Deleted User"
+                session_user = user_map.get(getattr(record, 'user_id', None))
+                action_user = format_user_attribution(session_user) if session_user else "Deleted User"
                 log_data.append({
                     "id": record.history_id,
                     "model": "Session",
                     "action": "Session Event",
                     "user": action_user,
+                    "user_username": session_user.username if session_user else None,
+                    "user_display_name": resolve_user_display_name(session_user) if session_user else None,
                     "target": "Authentication",
                     "date": record.history_date.isoformat(),
                     "details": record.action,
@@ -2005,14 +2772,17 @@ class AdminAuditLogAPIView(APIView):
             elif record.history_type == '-':
                 details = "Record deleted permanently"
 
+            change_reason = (getattr(record, 'history_change_reason', None) or '').strip()
+            if change_reason:
+                details = f"[Reason: {change_reason}] {details}".strip() if details else f"[Reason: {change_reason}]"
+
             # Dynamic Target Extraction
             target_info = f"ID: {getattr(record, 'id', record.history_id)}"
             
             try:
                 if model_name == "UserProfile":
-                    from django.contrib.auth.models import User
-                    u = User.objects.filter(id=getattr(record, 'user_id', None)).first()
-                    target_info = u.username if u else f"User #{getattr(record, 'user_id', getattr(record, 'id', '?'))}"
+                    u = user_map.get(getattr(record, 'user_id', None))
+                    target_info = format_user_attribution(u) if u else f"User #{getattr(record, 'user_id', getattr(record, 'id', '?'))}"
                 elif model_name == "Resident":
                     target_info = f"{getattr(record, 'first_name', '')} {getattr(record, 'last_name', '')}".strip()
                 elif model_name == "Household":
@@ -2033,12 +2803,20 @@ class AdminAuditLogAPIView(APIView):
             if not target_info:
                 target_info = f"ID: {record.history_id}"
 
-            action_user = "System"
-            try:
-                if record.history_user:
-                    action_user = record.history_user.username
-            except Exception:
+            history_user_id = getattr(record, 'history_user_id', None)
+            history_user_obj = user_map.get(history_user_id) if history_user_id else None
+            if history_user_obj:
+                action_user = format_user_attribution(history_user_obj)
+                user_username = history_user_obj.username
+                user_display_name = resolve_user_display_name(history_user_obj)
+            elif history_user_id:
                 action_user = "Deleted User"
+                user_username = None
+                user_display_name = None
+            else:
+                action_user = "System"
+                user_username = None
+                user_display_name = "System"
 
             display_model = "Council Tab" if model_name == "OfficialTab" else ("Barangay FAQ" if model_name == "BarangayFAQ" else model_name)
 
@@ -2048,6 +2826,8 @@ class AdminAuditLogAPIView(APIView):
                 "target": target_info,
                 "action": action_map.get(record.history_type, 'Unknown'),
                 "user": action_user,
+                "user_username": user_username,
+                "user_display_name": user_display_name,
                 "date": record.history_date.isoformat(),
                 "details": details,
             })
@@ -2074,14 +2854,19 @@ class StaffManagementAPIView(APIView):
     permission_classes = [IsAdminUser]
 
     def get(self, request):
-        
-        staff_profiles = UserProfile.objects.exclude(role='RESIDENT').select_related('user').order_by('-user__date_joined')
+        staff_profiles = (
+            UserProfile.objects.exclude(role='RESIDENT')
+            .select_related('user', 'user__otp_profile', 'user__resident_profile')
+            .order_by('-user__date_joined')
+        )
         
         staff_data = []
         for profile in staff_profiles:
             staff_data.append({
                 "id": profile.user.id,
                 "username": profile.user.username,
+                "display_name": resolve_user_display_name(profile.user),
+                "custom_display_name": get_custom_display_name(profile.user),
                 "email": profile.user.email,
                 "role": profile.role,
                 "is_active": profile.user.is_active,
@@ -2092,16 +2877,17 @@ class StaffManagementAPIView(APIView):
 
     def post(self, request):
 
-        username = request.data.get('username')
+        raw_username = request.data.get('username')
         password = request.data.get('password')
-        email = request.data.get('email')
+        email = str(request.data.get('email') or '').strip().lower()
         staff_role = request.data.get('role')
+        raw_display_name = request.data.get('display_name')
 
-        if not all([username, password, email, staff_role]):
+        if not all([str(raw_username or '').strip(), password, email, staff_role]):
             return Response({"error": "All fields are required."}, status=status.HTTP_400_BAD_REQUEST)
 
         # --- SECURITY FIX: Strict Whitelist ---
-        staff_role_upper = staff_role.upper()
+        staff_role_upper = str(staff_role).upper()
         allowed_roles = ['STAFF', 'CAPTAIN']
         
         if staff_role_upper not in allowed_roles:
@@ -2110,6 +2896,16 @@ class StaffManagementAPIView(APIView):
                 status=status.HTTP_403_FORBIDDEN
             )
         # --------------------------------------
+
+        from rest_framework import serializers as drf_serializers
+        try:
+            username = validate_username(raw_username, allow_reserved=True, check_unique=True)
+            display_name = validate_display_name(raw_display_name, role=staff_role_upper)
+            if len(str(password)) < 6:
+                return Response({"error": "Password must be at least 6 characters long."}, status=status.HTTP_400_BAD_REQUEST)
+            validate_password_not_username(username, password)
+        except drf_serializers.ValidationError as exc:
+            return Response({"error": extract_validation_error_message(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
         # Enforce single active Punong Barangay (CAPTAIN)
         if staff_role_upper == 'CAPTAIN' and UserProfile.objects.filter(role='CAPTAIN', user__is_active=True).exists():
@@ -2123,9 +2919,17 @@ class StaffManagementAPIView(APIView):
             if staff_role_upper in ['ADMIN', 'STAFF', 'CAPTAIN', 'SECRETARY']:
                 new_user.is_staff = True
                 new_user.save()
-            UserProfile.objects.create(user=new_user, role=staff_role_upper, must_change_password=True)
+            UserProfile.objects.create(
+                user=new_user,
+                role=staff_role_upper,
+                display_name=display_name,
+                must_change_password=True,
+            )
             from .models import SessionLog
-            SessionLog.objects.create(user=request.user, action=f"Created {staff_role_upper} Account: {username}")
+            SessionLog.objects.create(
+                user=request.user,
+                action=f"Created {staff_role_upper} Account: {username}"[:50],
+            )
             return Response({"message": f"{staff_role_upper} account created successfully."}, status=status.HTTP_201_CREATED)
         except Exception as e:
             return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
@@ -2184,6 +2988,13 @@ class StaffManagementAPIView(APIView):
                 new_password = request.data.get('new_password')
                 if not new_password:
                     return Response({"error": "New password is required."}, status=status.HTTP_400_BAD_REQUEST)
+                if len(str(new_password)) < 6:
+                    return Response({"error": "Password must be at least 6 characters long."}, status=status.HTTP_400_BAD_REQUEST)
+                from rest_framework import serializers as drf_serializers
+                try:
+                    validate_password_not_username(target_user.username, new_password)
+                except drf_serializers.ValidationError as exc:
+                    return Response({"error": extract_validation_error_message(exc)}, status=status.HTTP_400_BAD_REQUEST)
                 target_user.set_password(new_password)
                 target_user.save()
                 if target_profile:
@@ -2225,6 +3036,28 @@ class StaffManagementAPIView(APIView):
                 target_profile.save()
                 return Response({"message": f"Role updated to {new_role} successfully."}, status=status.HTTP_200_OK)
 
+            elif action_type == 'update_display_name':
+                from rest_framework import serializers as drf_serializers
+                target_role = target_profile.role if target_profile else 'RESIDENT'
+                try:
+                    clean_dn = validate_display_name(request.data.get('display_name'), role=target_role)
+                except drf_serializers.ValidationError as exc:
+                    return Response({"error": extract_validation_error_message(exc)}, status=status.HTTP_400_BAD_REQUEST)
+                profile_obj, _ = UserProfile.objects.get_or_create(user=target_user)
+                profile_obj.display_name = clean_dn
+                profile_obj._change_reason = f"Admin updated display name for {target_user.username}"[:100]
+                profile_obj.save()
+                target_user.otp_profile = profile_obj
+                SessionLog.objects.create(
+                    user=request.user,
+                    action=f"Renamed {target_user.username}: {clean_dn or '(Cleared)'}"[:50],
+                )
+                return Response({
+                    "message": "Display name updated successfully.",
+                    "display_name": resolve_user_display_name(target_user),
+                    "custom_display_name": clean_dn,
+                }, status=status.HTTP_200_OK)
+
             return Response({"error": "Invalid action type."}, status=status.HTTP_400_BAD_REQUEST)
 
         except User.DoesNotExist:
@@ -2256,6 +3089,10 @@ class SystemSettingsView(APIView):
         settings, created = BarangaySettings.objects.get_or_create(pk=1)
         save_data = request.data.copy() if hasattr(request.data, 'copy') else dict(request.data)
 
+        if 'migrant_to_nonmigrant_years' in save_data:
+            if role != 'ADMIN' and not request.user.is_superuser:
+                raise PermissionDenied("Only the Barangay Admin can modify the residency auto-promotion threshold.")
+
         # Handle removing barangay_seal or captain_image if sent as empty string or 'null'
         if 'barangay_seal' in save_data and not request.FILES.get('barangay_seal'):
             val = str(save_data.get('barangay_seal') or '').strip().lower()
@@ -2285,6 +3122,8 @@ class SystemSettingsView(APIView):
         
         if serializer.is_valid():
             serializer.save()
+            if 'migrant_to_nonmigrant_years' in save_data:
+                promote_elapsed_migrants()
             return Response({"message": "System settings updated successfully."}, status=status.HTTP_200_OK)
         
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
@@ -2306,7 +3145,19 @@ class EmergencyContactViewSet(viewsets.ModelViewSet):
         return [IsInternalUser()]
 
 
-class OfficialTabViewSet(viewsets.ModelViewSet):
+class AtomicWriteMixin:
+    """Wraps create and update operations in a database transaction."""
+
+    def create(self, request, *args, **kwargs):
+        with transaction.atomic():
+            return super().create(request, *args, **kwargs)
+
+    def update(self, request, *args, **kwargs):
+        with transaction.atomic():
+            return super().update(request, *args, **kwargs)
+
+
+class OfficialTabViewSet(AtomicWriteMixin, viewsets.ModelViewSet):
     queryset = OfficialTab.objects.all().order_by('order', 'id')
     serializer_class = OfficialTabSerializer
 
@@ -2316,10 +3167,10 @@ class OfficialTabViewSet(viewsets.ModelViewSet):
         return [IsAdminUser()]
 
 
-class BarangayOfficialViewSet(viewsets.ModelViewSet):
+class BarangayOfficialViewSet(AtomicWriteMixin, viewsets.ModelViewSet):
     queryset = (
-        BarangayOfficial.objects.select_related('tab')
-        .prefetch_related('committee_tabs', 'committee_memberships__tab')
+        BarangayOfficial.objects.select_related('tab', 'reports_to')
+        .prefetch_related('committee_tabs', 'committee_memberships__tab', 'committee_memberships__reports_to')
         .all()
         .order_by('order', 'id')
     )
@@ -2397,13 +3248,68 @@ class ProtectedMediaView(APIView):
                 role = ''
 
             normalized_target = safe_path.replace('\\', '/')
+            doc_record = OfficialDocument.objects.filter(file__iexact=normalized_target).first()
+            is_admin_only_doc = (
+                (doc_record is not None and doc_record.admin_only)
+                or (doc_record is None and lower_path.startswith('official_documents/resident_registry_export_'))
+            )
+            if is_admin_only_doc:
+                if not (request.user.is_superuser or role == 'ADMIN'):
+                    return Response(
+                        {"detail": "Only Barangay Admins may access sensitive PII exports."},
+                        status=status.HTTP_403_FORBIDDEN,
+                    )
+
             is_owner = Resident.objects.filter(
-                (Q(user=request.user) & (Q(id_picture=normalized_target) | Q(pending_id_picture=normalized_target)))
-                | (Q(pending_user=request.user) & Q(pending_id_picture=normalized_target))
-                | (Q(submitted_by=request.user, user__isnull=True, approval_type='NEW') & Q(id_picture=normalized_target))
+                (
+                    Q(user=request.user)
+                    & (
+                        Q(id_picture=normalized_target)
+                        | Q(pending_id_picture=normalized_target)
+                        | Q(attachments__file=normalized_target)
+                    )
+                )
+                | (
+                    Q(pending_user=request.user)
+                    & (
+                        Q(pending_id_picture=normalized_target)
+                        | Q(attachments__file=normalized_target, attachments__scope='PENDING')
+                    )
+                )
+                | (
+                    Q(submitted_by=request.user, user__isnull=True, approval_type='NEW')
+                    & (
+                        Q(id_picture=normalized_target)
+                        | Q(attachments__file=normalized_target)
+                    )
+                )
+                | (
+                    Q(update_requested_by=request.user, approval_type='UPDATE')
+                    & (
+                        Q(pending_id_picture=normalized_target)
+                        | Q(attachments__file=normalized_target, attachments__scope='PENDING')
+                    )
+                )
             ).exists()
 
-            if not (is_owner or request.user.is_superuser or request.user.is_staff or role in ['ADMIN', 'STAFF', 'CAPTAIN', 'SECRETARY']):
+            if lower_path.startswith('residents/'):
+                is_captain_approval_review = (
+                    role == 'CAPTAIN'
+                    and Resident.objects.filter(
+                        Q(request_status='PENDING_APPROVAL')
+                        & (
+                            Q(id_picture=normalized_target)
+                            | Q(pending_id_picture=normalized_target)
+                            | Q(attachments__file=normalized_target)
+                        )
+                    ).exists()
+                )
+                if not (is_owner or request.user.is_superuser or role == 'ADMIN' or is_captain_approval_review):
+                    return Response(
+                        {"detail": "Access denied to protected resident identity document."},
+                        status=status.HTTP_403_FORBIDDEN,
+                    )
+            elif not (is_owner or request.user.is_superuser or request.user.is_staff or role in ['ADMIN', 'STAFF', 'CAPTAIN', 'SECRETARY']):
                 return Response(
                     {"detail": "Access denied to protected document."}, 
                     status=status.HTTP_403_FORBIDDEN
@@ -2477,6 +3383,140 @@ class AlleyViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST,
             )
         return super().destroy(request, *args, **kwargs)
+
+
+# ==========================================
+# LIVE NOTIFICATIONS & SSE STREAM
+# ==========================================
+class NotificationListView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        if str(request.query_params.get('catchup', '')).lower() in ('1', 'true', 'yes'):
+            check_and_notify_unlinked_adult_members(target_head_user=request.user)
+
+        base_qs = Notification.objects.filter(recipient=request.user)
+        unread_count = base_qs.filter(is_read=False).count()
+        items = list(base_qs.order_by('-created_at', '-id')[:30])
+        return Response({
+            'unread_count': unread_count,
+            'results': NotificationSerializer(items, many=True).data,
+        })
+
+
+class NotificationMarkReadView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, notif_id):
+        notif = Notification.objects.filter(pk=notif_id, recipient=request.user).first()
+        if not notif:
+            return Response({'error': 'Notification not found.'}, status=status.HTTP_404_NOT_FOUND)
+        if not notif.is_read:
+            notif.is_read = True
+            notif.read_at = timezone.now()
+            notif.save(update_fields=['is_read', 'read_at'])
+        unread_count = Notification.objects.filter(recipient=request.user, is_read=False).count()
+        return Response({'status': 'ok', 'unread_count': unread_count})
+
+
+class NotificationMarkAllReadView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        Notification.objects.filter(recipient=request.user, is_read=False).update(
+            is_read=True,
+            read_at=timezone.now(),
+        )
+        return Response({'status': 'ok', 'unread_count': 0})
+
+
+@never_cache
+def notification_stream_view(request):
+    """
+    Bounded Server-Sent Events (SSE) endpoint backed by in-process Condition wakeups +
+    indexed PostgreSQL cursor checks. Bypasses DRF content negotiation (avoiding HTTP 406
+    for Accept: text/event-stream) while sharing CookieJWTAuthentication.
+    """
+    from django.db import connections
+    from .authentication import CookieJWTAuthentication
+
+    if request.method != 'GET':
+        return HttpResponse(status=405)
+
+    user = None
+    try:
+        auth_result = CookieJWTAuthentication().authenticate(request)
+        if auth_result is not None:
+            user = auth_result[0]
+    except Exception:
+        user = None
+
+    if not user or not getattr(user, 'is_authenticated', False) or not getattr(user, 'is_active', False):
+        return HttpResponse(
+            json.dumps({'detail': 'Authentication required.'}),
+            status=401,
+            content_type='application/json',
+        )
+
+    try:
+        after_id = max(int(request.GET.get('after_id') or 0), 0)
+    except (TypeError, ValueError):
+        after_id = 0
+
+    once_only = str(request.GET.get('once', '')).lower() in ('1', 'true', 'yes')
+    user_id = user.pk
+
+    def _format_sse(event_name: str, payload: dict) -> str:
+        return f"event: {event_name}\ndata: {json.dumps(payload)}\n\n"
+
+    def event_stream():
+        waiter = register_user_waiter(user_id)
+        last_id = after_id
+        try:
+            missed_qs = Notification.objects.filter(recipient_id=user_id, id__gt=last_id).order_by('id')[:20]
+            missed = list(missed_qs)
+            if missed:
+                last_id = max(last_id, missed[-1].id)
+            unread_count = Notification.objects.filter(recipient_id=user_id, is_read=False).count()
+            yield _format_sse('snapshot', {
+                'unread_count': unread_count,
+                'notifications': NotificationSerializer(missed, many=True).data,
+            })
+
+            if once_only:
+                return
+
+            deadline = time.monotonic() + 45.0
+            last_heartbeat = time.monotonic()
+
+            while time.monotonic() < deadline:
+                if all(not conn.in_atomic_block for conn in connections.all()):
+                    close_old_connections()
+                triggered = waiter.wait(timeout=2.5)
+                waiter.clear()
+
+                new_items = list(Notification.objects.filter(recipient_id=user_id, id__gt=last_id).order_by('id')[:20])
+                if new_items:
+                    last_id = max(last_id, new_items[-1].id)
+                    unread_count = Notification.objects.filter(recipient_id=user_id, is_read=False).count()
+                    yield _format_sse('notifications', {
+                        'unread_count': unread_count,
+                        'notifications': NotificationSerializer(new_items, many=True).data,
+                    })
+                    last_heartbeat = time.monotonic()
+                elif triggered or (time.monotonic() - last_heartbeat >= 15.0):
+                    unread_count = Notification.objects.filter(recipient_id=user_id, is_read=False).count()
+                    yield _format_sse('heartbeat', {'unread_count': unread_count})
+                    last_heartbeat = time.monotonic()
+        finally:
+            unregister_user_waiter(user_id, waiter)
+            if not once_only and all(not conn.in_atomic_block for conn in connections.all()):
+                close_old_connections()
+
+    response = StreamingHttpResponse(event_stream(), content_type='text/event-stream')
+    response['Cache-Control'] = 'no-cache, no-transform'
+    response['X-Accel-Buffering'] = 'no'
+    return response
 
 
 # ==========================================

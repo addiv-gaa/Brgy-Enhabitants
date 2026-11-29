@@ -1,25 +1,34 @@
-import React, { useEffect, useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import api from '../api';
 import PhoneCountryInput from './PhoneCountryInput';
-import ProtectedImage from './ProtectedImage';
+import ResidentAttachmentsUploader from './ResidentAttachmentsUploader';
+import { useSettings } from './SettingsContext';
 import { extractApiError } from '../utils/errorHelpers';
 import { validateContactNumber } from '../utils/phoneHelpers';
 import {
     CIVIL_STATUS_OPTIONS,
     EMPLOYMENT_STATUS_OPTIONS,
-    ID_FILE_ACCEPT,
     INHABITANT_TYPE_OPTIONS,
+    NOT_IN_LABOR_FORCE_REASON_OPTIONS,
     RELATIONSHIP_OPTIONS,
     SEX_OPTIONS,
     WELFARE_SECTOR_OPTIONS,
     computeIsSeniorCitizen,
-    validateUploadedIdFile,
+    computeYearsOfResidency,
+    getLocalTodayIso,
+    hasIdentityFieldsChanged,
+    mergePendingUpdatesIntoFields,
+    type ResidentAttachmentItem,
 } from '../utils/residentOptions';
+
+export type MemberModalActionKind = 'create' | 'resubmit_draft' | 'update_member' | 'resubmit_update';
 
 export interface HouseholdMemberSubmission {
     id: number;
     formatted_id?: string | null;
     inhabitant_type?: string;
+    residency_start_date?: string | null;
+    years_of_residency?: number | null;
     first_name: string;
     middle_name?: string;
     last_name: string;
@@ -35,6 +44,7 @@ export interface HouseholdMemberSubmission {
     purok?: string;
     occupation?: string;
     employment_status?: string;
+    not_in_labor_force_reason?: string;
     highest_education?: string;
     mothers_first_name?: string;
     mothers_middle_name?: string;
@@ -43,6 +53,12 @@ export interface HouseholdMemberSubmission {
     relationship_to_head: string;
     household_notes?: string;
     id_picture?: string | null;
+    attachments?: ResidentAttachmentItem[];
+    pending_attachments?: ResidentAttachmentItem[];
+    pending_updates?: Record<string, unknown>;
+    update_requested_by?: number | null;
+    update_requested_by_username?: string | null;
+    update_requested_by_display_name?: string | null;
     is_4ps_beneficiary?: boolean;
     is_senior_citizen?: boolean;
     is_pwd?: boolean;
@@ -53,6 +69,7 @@ export interface HouseholdMemberSubmission {
     is_approved?: boolean;
     is_validated?: boolean;
     validated_by_username?: string | null;
+    validated_by_display_name?: string | null;
     request_status?: string;
     approval_type?: string;
     rejection_reason?: string | null;
@@ -67,12 +84,14 @@ interface HouseholdMemberModalProps {
     householdPurok?: string;
     headPurok?: string;
     initialSubmission?: HouseholdMemberSubmission | null;
+    targetMember?: HouseholdMemberSubmission | null;
     onClose: () => void;
-    onSuccess: (updatedProfile: unknown, isResubmit: boolean) => void;
+    onSuccess: (updatedProfile: unknown, actionKind: MemberModalActionKind) => void;
 }
 
 interface MemberFormState {
     inhabitant_type: string;
+    residency_start_date: string;
     first_name: string;
     middle_name: string;
     last_name: string;
@@ -87,6 +106,7 @@ interface MemberFormState {
     email_address: string;
     occupation: string;
     employment_status: string;
+    not_in_labor_force_reason: string;
     highest_education: string;
     mothers_first_name: string;
     mothers_middle_name: string;
@@ -119,6 +139,7 @@ function buildInitialMemberForm(submission?: HouseholdMemberSubmission | null): 
 
     return {
         inhabitant_type: submission?.inhabitant_type || 'NON-MIGRANT',
+        residency_start_date: submission?.residency_start_date || '',
         first_name: submission?.first_name || '',
         middle_name: submission?.middle_name || '',
         last_name: submission?.last_name || '',
@@ -133,6 +154,8 @@ function buildInitialMemberForm(submission?: HouseholdMemberSubmission | null): 
         email_address: submission?.email_address || '',
         occupation: empStatus === 'Unemployed' ? '' : (submission?.occupation || ''),
         employment_status: empStatus,
+        not_in_labor_force_reason:
+            empStatus === 'Not in Labor Force' ? (submission?.not_in_labor_force_reason || '') : '',
         highest_education: submission?.highest_education || '',
         mothers_first_name: submission?.mothers_first_name || '',
         mothers_middle_name: submission?.mothers_middle_name || '',
@@ -155,26 +178,72 @@ export default function HouseholdMemberModal({
     householdPurok,
     headPurok,
     initialSubmission,
+    targetMember,
     onClose,
     onSuccess,
 }: HouseholdMemberModalProps) {
-    const isResubmit = Boolean(initialSubmission?.id);
+    const { settings } = useSettings();
+    const migrantThresholdYears = settings?.migrant_to_nonmigrant_years || 5;
+    const isMemberUpdate = Boolean(targetMember?.id);
+    const isMemberUpdateResubmit = Boolean(
+        isMemberUpdate &&
+        targetMember?.request_status === 'REJECTED' &&
+        targetMember?.approval_type === 'UPDATE'
+    );
+    const isDraftResubmit = Boolean(!isMemberUpdate && initialSubmission?.id);
+    const isPatchMode = isMemberUpdate || isDraftResubmit;
+    const sourceRecord = targetMember || initialSubmission;
+    const actionKind: MemberModalActionKind = isMemberUpdate
+        ? isMemberUpdateResubmit
+            ? 'resubmit_update'
+            : 'update_member'
+        : isDraftResubmit
+        ? 'resubmit_draft'
+        : 'create';
     const resolvedAlley = normalizeResolvedAlley(householdPurok, headPurok);
 
-    const [formData, setFormData] = useState<MemberFormState>(() => buildInitialMemberForm(initialSubmission));
-    const [idFile, setIdFile] = useState<File | null>(null);
-    const [idPreviewUrl, setIdPreviewUrl] = useState<string | null>(null);
-    const [clearExistingId, setClearExistingId] = useState(false);
+    const [formData, setFormData] = useState<MemberFormState>(() => {
+        const base = buildInitialMemberForm(sourceRecord);
+        if (isMemberUpdateResubmit && targetMember?.pending_updates) {
+            return mergePendingUpdatesIntoFields(base, targetMember.pending_updates);
+        }
+        return base;
+    });
+    const [newFiles, setNewFiles] = useState<File[]>([]);
+    const [removedAttachmentIds, setRemovedAttachmentIds] = useState<number[]>([]);
+    const [clearLegacyId, setClearLegacyId] = useState(false);
     const [submitting, setSubmitting] = useState(false);
     const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-    useEffect(() => {
-        return () => {
-            if (idPreviewUrl && idPreviewUrl.startsWith('blob:')) {
-                URL.revokeObjectURL(idPreviewUrl);
-            }
-        };
-    }, [idPreviewUrl]);
+    const existingAttachments: ResidentAttachmentItem[] = useMemo(() => {
+        if (isMemberUpdate && targetMember) {
+            return targetMember.pending_attachments || [];
+        }
+        if (!isDraftResubmit || !initialSubmission) return [];
+        if (initialSubmission.attachments && initialSubmission.attachments.length > 0) {
+            return initialSubmission.attachments;
+        }
+        if (initialSubmission.id_picture) {
+            return [
+                {
+                    id: null,
+                    url: initialSubmission.id_picture,
+                    original_name: 'Uploaded Document',
+                    mime_type: initialSubmission.id_picture.toLowerCase().endsWith('.pdf') ? 'application/pdf' : 'image/jpeg',
+                    file_size: 0,
+                    scope: 'APPROVED',
+                    is_pdf: initialSubmission.id_picture.toLowerCase().endsWith('.pdf'),
+                    is_legacy: true,
+                },
+            ];
+        }
+        return [];
+    }, [isMemberUpdate, targetMember, isDraftResubmit, initialSubmission]);
+
+    const identityChanged = useMemo(
+        () => (isMemberUpdate && targetMember ? hasIdentityFieldsChanged(targetMember, formData) : false),
+        [isMemberUpdate, targetMember, formData]
+    );
 
     const handleChange = (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => {
         const { name, value, type } = e.target;
@@ -186,8 +255,13 @@ export default function HouseholdMemberModal({
         }
         setFormData(prev => {
             const next: MemberFormState = { ...prev, [name]: value };
-            if (name === 'employment_status' && value === 'Unemployed') {
-                next.occupation = '';
+            if (name === 'employment_status') {
+                if (value === 'Unemployed') {
+                    next.occupation = '';
+                }
+                if (value !== 'Not in Labor Force') {
+                    next.not_in_labor_force_reason = '';
+                }
             }
             if (name === 'birth_date') {
                 next.is_senior_citizen = computeIsSeniorCitizen(value);
@@ -196,22 +270,16 @@ export default function HouseholdMemberModal({
         });
     };
 
-    const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-        const file = e.target.files?.[0];
-        if (!file) return;
-        const validationErr = validateUploadedIdFile(file);
-        if (validationErr) {
-            setErrorMsg(validationErr);
-            e.target.value = '';
-            return;
-        }
+    const handleToggleRemoveExisting = (att: ResidentAttachmentItem) => {
         setErrorMsg(null);
-        setClearExistingId(false);
-        if (idPreviewUrl && idPreviewUrl.startsWith('blob:')) {
-            URL.revokeObjectURL(idPreviewUrl);
+        if (att.id !== null) {
+            const idVal = att.id;
+            setRemovedAttachmentIds((prev) =>
+                prev.includes(idVal) ? prev.filter((id) => id !== idVal) : [...prev, idVal]
+            );
+        } else {
+            setClearLegacyId((prev) => !prev);
         }
-        setIdFile(file);
-        setIdPreviewUrl(URL.createObjectURL(file));
     };
 
     const handleSubmit = async (e: React.FormEvent) => {
@@ -220,6 +288,10 @@ export default function HouseholdMemberModal({
 
         if (!formData.first_name.trim() || !formData.last_name.trim() || !formData.birth_date) {
             setErrorMsg('First Name, Last Name, and Birth Date are required.');
+            return;
+        }
+        if (formData.birth_date > getLocalTodayIso()) {
+            setErrorMsg('Birth Date cannot be in the future.');
             return;
         }
         if (!formData.relationship_to_head) {
@@ -233,6 +305,17 @@ export default function HouseholdMemberModal({
                 return;
             }
         }
+        if (isMemberUpdate && identityChanged) {
+            const retainedPendingCount = existingAttachments.filter((att) =>
+                att.id !== null ? !removedAttachmentIds.includes(att.id) : !clearLegacyId
+            ).length;
+            if (retainedPendingCount + newFiles.length === 0) {
+                setErrorMsg(
+                    'Changing legal name, birth date, or sex requires uploading at least one supporting document or Valid ID.'
+                );
+                return;
+            }
+        }
 
         const payload = new FormData();
         Object.entries(formData).forEach(([key, val]) => {
@@ -240,33 +323,40 @@ export default function HouseholdMemberModal({
                 payload.append(key, '');
                 return;
             }
+            if (key === 'not_in_labor_force_reason' && formData.employment_status !== 'Not in Labor Force') {
+                payload.append(key, '');
+                return;
+            }
             payload.append(key, typeof val === 'boolean' ? String(val) : String(val ?? ''));
         });
-        if (idFile) {
-            payload.append('id_picture', idFile);
-        } else if (isResubmit && clearExistingId) {
-            payload.append('clear_id_picture', 'true');
+        newFiles.forEach((file) => {
+            payload.append('id_documents', file);
+        });
+        if (isPatchMode) {
+            if (removedAttachmentIds.length > 0) {
+                payload.append('remove_attachment_ids', JSON.stringify(removedAttachmentIds));
+            }
+            if (clearLegacyId) {
+                payload.append('clear_id_picture', 'true');
+            }
         }
 
         setSubmitting(true);
         try {
-            const res = isResubmit && initialSubmission
-                ? await api.patch(`/api/user/profile/household-members/${initialSubmission.id}/`, payload, {
+            const res = isPatchMode && sourceRecord
+                ? await api.patch(`/api/user/profile/household-members/${sourceRecord.id}/`, payload, {
                     headers: { 'Content-Type': 'multipart/form-data' },
                 })
                 : await api.post('/api/user/profile/household-members/', payload, {
                     headers: { 'Content-Type': 'multipart/form-data' },
                 });
-            onSuccess(res.data, isResubmit);
+            onSuccess(res.data, actionKind);
         } catch (err: unknown) {
             setErrorMsg(extractApiError(err, 'Failed to submit household member details. Please review your inputs.'));
         } finally {
             setSubmitting(false);
         }
     };
-
-    const existingImageSrc = !clearExistingId ? initialSubmission?.id_picture : null;
-    const previewToShow = idPreviewUrl || existingImageSrc || null;
 
     const inputClass =
         'w-full border border-gray-300 rounded-md p-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-green-500';
@@ -279,16 +369,24 @@ export default function HouseholdMemberModal({
                     <div>
                         <div className="flex flex-wrap items-center gap-2">
                             <h2 className="text-lg font-bold text-gray-900">
-                                {isResubmit ? 'Edit & Resubmit Household Member' : 'Add Household / Family Member'}
+                                {isMemberUpdate
+                                    ? isMemberUpdateResubmit
+                                        ? 'Edit & Resubmit Household Member Update'
+                                        : 'Request Household Member Update'
+                                    : isDraftResubmit
+                                    ? 'Edit & Resubmit Household Member'
+                                    : 'Add Household / Family Member'}
                             </h2>
-                            {initialSubmission?.formatted_id && (
+                            {sourceRecord?.formatted_id && (
                                 <span className="px-2 py-0.5 rounded bg-gray-900 text-white text-xs font-bold font-mono">
-                                    {initialSubmission.formatted_id}
+                                    {sourceRecord.formatted_id}
                                 </span>
                             )}
                         </div>
                         <p className="text-xs text-gray-600 mt-1">
-                            Submitted records enter the Barangay Admin Validation &rarr; Punong Barangay Approval workflow under your household without requiring a separate resident account.
+                            {isMemberUpdate
+                                ? 'Proposed updates enter the Barangay Admin Validation -> Punong Barangay Approval workflow. The live official RBI record remains active until approved.'
+                                : 'Submitted records enter the Barangay Admin Validation -> Punong Barangay Approval workflow under your household without requiring a separate resident account.'}
                         </p>
                     </div>
                     <button
@@ -310,15 +408,15 @@ export default function HouseholdMemberModal({
                             </span>
                             <strong>{householdAddress}</strong>
                         </div>
-                        <span className="px-2.5 py-0.5 rounded-full bg-white border border-emerald-200 font-semibold text-emerald-800">
+                        <span className="inline-flex items-center justify-center text-center whitespace-nowrap shrink-0 px-2.5 py-0.5 rounded-full bg-white border border-emerald-200 font-semibold text-emerald-800">
                             Assigned Alley: {resolvedAlley}
                         </span>
                     </div>
 
-                    {isResubmit && initialSubmission?.rejection_reason && (
+                    {(isDraftResubmit || isMemberUpdateResubmit) && sourceRecord?.rejection_reason && (
                         <div className="bg-red-50 border border-red-200 rounded-lg p-3.5 text-xs text-red-900">
                             <strong className="uppercase tracking-wider block mb-0.5">Returned Reason:</strong>
-                            <span>{initialSubmission.rejection_reason}</span>
+                            <span>{sourceRecord.rejection_reason}</span>
                         </div>
                     )}
 
@@ -358,6 +456,30 @@ export default function HouseholdMemberModal({
                                     </select>
                                 </div>
                                 <div>
+                                    <label className={labelClass}>Residing Since (Optional)</label>
+                                    <input
+                                        type="date"
+                                        name="residency_start_date"
+                                        max={getLocalTodayIso()}
+                                        value={formData.residency_start_date}
+                                        onChange={handleChange}
+                                        className={inputClass}
+                                    />
+                                    {(() => {
+                                        const yrs = computeYearsOfResidency(formData.residency_start_date);
+                                        if (yrs === null) return null;
+                                        const eligiblePromo =
+                                            formData.inhabitant_type.toUpperCase() === 'MIGRANT' &&
+                                            yrs >= migrantThresholdYears;
+                                        return (
+                                            <p className={`text-[11px] mt-1 font-medium ${eligiblePromo ? 'text-emerald-700' : 'text-gray-500'}`}>
+                                                {yrs} {yrs === 1 ? 'year' : 'years'} in barangay
+                                                {eligiblePromo ? ` · Auto-promotes to Non-Migrant upon approval (>= ${migrantThresholdYears} yrs)` : ''}
+                                            </p>
+                                        );
+                                    })()}
+                                </div>
+                                <div>
                                     <label className={labelClass}>Civil Status *</label>
                                     <select name="civil_status" value={formData.civil_status} onChange={handleChange} required className={inputClass}>
                                         {CIVIL_STATUS_OPTIONS.map(opt => (
@@ -393,7 +515,7 @@ export default function HouseholdMemberModal({
 
                                 <div className="md:col-span-2">
                                     <label className={labelClass}>Birth Date *</label>
-                                    <input type="date" name="birth_date" value={formData.birth_date} onChange={handleChange} required className={inputClass} />
+                                    <input type="date" name="birth_date" max={getLocalTodayIso()} value={formData.birth_date} onChange={handleChange} required className={inputClass} />
                                 </div>
                                 <div className="md:col-span-2">
                                     <label className={labelClass}>Birth Place</label>
@@ -448,6 +570,22 @@ export default function HouseholdMemberModal({
                                         ))}
                                     </select>
                                 </div>
+                                {formData.employment_status === 'Not in Labor Force' && (
+                                    <div>
+                                        <label className={labelClass}>Not in Labor Force Reason (Optional)</label>
+                                        <select
+                                            name="not_in_labor_force_reason"
+                                            value={formData.not_in_labor_force_reason}
+                                            onChange={handleChange}
+                                            className={inputClass}
+                                        >
+                                            <option value="">-- Select Reason (Optional) --</option>
+                                            {NOT_IN_LABOR_FORCE_REASON_OPTIONS.map(opt => (
+                                                <option key={opt.value} value={opt.value}>{opt.label}</option>
+                                            ))}
+                                        </select>
+                                    </div>
+                                )}
                                 <div>
                                     <label className={labelClass}>Occupation / Profession</label>
                                     <input
@@ -472,6 +610,17 @@ export default function HouseholdMemberModal({
                                         value={formData.highest_education}
                                         onChange={handleChange}
                                         placeholder="e.g. Elementary, High School, College Graduate"
+                                        className={inputClass}
+                                    />
+                                </div>
+                                <div className="md:col-span-2">
+                                    <label className={labelClass}>Household / Member Notes (Optional)</label>
+                                    <input
+                                        type="text"
+                                        name="household_notes"
+                                        value={formData.household_notes}
+                                        onChange={handleChange}
+                                        placeholder="e.g. Living status, school/guardian note"
                                         className={inputClass}
                                     />
                                 </div>
@@ -515,35 +664,32 @@ export default function HouseholdMemberModal({
 
                         <div>
                             <h3 className="text-xs font-bold text-gray-800 border-b border-gray-200 pb-1.5 mb-3 uppercase tracking-wider">
-                                4. Optional ID / Proof (Birth Certificate, School ID, or Valid ID)
+                                4. {isMemberUpdate && identityChanged
+                                    ? 'Required Supporting Documents (Birth Certificate / Valid ID for Name, Birthdate, or Sex Change) *'
+                                    : 'Optional Supporting Documents (Birth Certificate, School ID, or Valid ID — up to 5 files)'}
                             </h3>
-                            <div className="space-y-3">
-                                <div className="flex flex-wrap items-center gap-3">
-                                    <input
-                                        type="file"
-                                        accept={ID_FILE_ACCEPT}
-                                        onChange={handleFileChange}
-                                        className="block text-sm text-gray-600 file:mr-4 file:py-2 file:px-4 file:rounded-lg file:border-0 file:text-xs file:font-bold file:bg-green-50 file:text-green-700 hover:file:bg-green-100 cursor-pointer"
-                                    />
-                                    {isResubmit && existingImageSrc && !idFile && (
-                                        <button
-                                            type="button"
-                                            onClick={() => setClearExistingId(true)}
-                                            className="text-xs font-semibold text-red-600 hover:text-red-800 px-2.5 py-1 rounded border border-red-200 hover:bg-red-50 transition-colors"
-                                        >
-                                            Remove Existing ID Image
-                                        </button>
-                                    )}
+                            {isMemberUpdate && identityChanged && (
+                                <div className="mb-3 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
+                                    <strong>Supporting Document Required:</strong> Because you modified the member&apos;s legal name, birth date, or sex, attach at least one Valid ID or civil registry document before submitting.
                                 </div>
-                                <p className="text-xs text-gray-500">
-                                    Optional (recommended for adult members). JPG, JPEG, PNG, or WEBP up to 10 MB.
-                                </p>
-                                {previewToShow && (
-                                    <div className="max-w-sm">
-                                        <ProtectedImage src={previewToShow} alt="Member ID Preview" />
-                                    </div>
-                                )}
-                            </div>
+                            )}
+                            <ResidentAttachmentsUploader
+                                existingAttachments={existingAttachments}
+                                removedAttachmentIds={removedAttachmentIds}
+                                legacyRemoved={clearLegacyId}
+                                onToggleRemoveExisting={handleToggleRemoveExisting}
+                                newFiles={newFiles}
+                                onAddFiles={(files) => {
+                                    setErrorMsg(null);
+                                    setNewFiles((prev) => [...prev, ...files]);
+                                }}
+                                onRemoveNewFile={(idx) => {
+                                    setNewFiles((prev) => prev.filter((_, i) => i !== idx));
+                                }}
+                                onValidationError={(msg) => setErrorMsg(msg)}
+                                required={isMemberUpdate && identityChanged}
+                                disabled={submitting}
+                            />
                         </div>
                     </form>
                 </div>
@@ -565,7 +711,11 @@ export default function HouseholdMemberModal({
                     >
                         {submitting
                             ? 'Submitting...'
-                            : isResubmit
+                            : isMemberUpdate
+                            ? isMemberUpdateResubmit
+                                ? 'Resubmit Update Request'
+                                : 'Submit Update Request'
+                            : isDraftResubmit
                             ? 'Resubmit for Validation'
                             : 'Submit Family Member'}
                     </button>

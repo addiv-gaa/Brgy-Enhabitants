@@ -18,6 +18,8 @@ const Sidebar = ({ isOpen = true }: { isOpen?: boolean }) => {
 
     const contextUser = (auth?.user as UserRoleLike | undefined) || null;
     const username = contextUser?.username || contextUser?.name || "User";
+    const displayName = (contextUser?.display_name || '').trim() || username;
+    const hasDistinctDisplayName = Boolean(contextUser?.username && displayName !== contextUser.username);
     const userRole = extractPrimaryRole(contextUser) || "Resident";
     const isCaptainOrSecretary = isStaffOrAdminRole(contextUser);
     const residentMenuItems = getResidentServicesMenu(isCaptainOrSecretary);
@@ -80,7 +82,7 @@ const Sidebar = ({ isOpen = true }: { isOpen?: boolean }) => {
                     {auth?.user && (
                         renderMenuSection([
                             {
-                                label: "My Profile & Household",
+                                label: isCaptainOrSecretary ? "My Profile" : "My Profile & Household",
                                 path: "/profile",
                                 icon: "M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z",
                             },
@@ -108,8 +110,13 @@ const Sidebar = ({ isOpen = true }: { isOpen?: boolean }) => {
                             {auth?.user ? 'Logged in as' : 'Guest Visitor'}
                         </span>
                         <span className="text-sm font-semibold text-white leading-tight mt-0.5 truncate">
-                            {auth?.user ? username : 'Sign in or Register'}
+                            {auth?.user ? displayName : 'Sign in or Register'}
                         </span>
+                        {auth?.user && hasDistinctDisplayName && (
+                            <span className="text-[11px] text-green-200/90 font-mono leading-tight truncate">
+                                @{username}
+                            </span>
+                        )}
                     </div>
                     <span className="text-[10px] text-green-200 font-semibold shrink-0 ml-2">
                         {auth?.user ? 'Profile →' : 'Login →'}

@@ -40,6 +40,7 @@ export interface BarangaySettings {
     accept_permit_requests?: boolean;
     accept_reservations?: boolean;
     maintenance_mode?: boolean;
+    migrant_to_nonmigrant_years?: number;
 }
 
 interface SettingsContextType {
@@ -68,6 +69,7 @@ const defaultSettings: BarangaySettings = {
     operating_hours: "Monday – Friday: 8:00 AM – 5:00 PM",
     show_advisory_banner: false,
     advisory_banner_text: "",
+    migrant_to_nonmigrant_years: 5,
 };
 
 export const SettingsContext = createContext<SettingsContextType>({

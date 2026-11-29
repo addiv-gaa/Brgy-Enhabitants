@@ -1,71 +1,57 @@
 import React, { useState, useEffect, useContext, useRef, useCallback, useMemo } from 'react';
 import { AuthContext } from '../components/AuthContext';
+import OrgChartCanvas from '../components/OrgChartCanvas';
 import PhoneCountryInput from '../components/PhoneCountryInput';
-import { User, Plus, Pencil, Trash2, X, Image as ImageIcon, Upload, Users, Layers, AlertCircle, ChevronLeft, ChevronRight, Phone, Award } from 'lucide-react';
+import { User, Plus, Pencil, Trash2, X, Image as ImageIcon, Upload, Users, Layers, AlertCircle, ChevronLeft, ChevronRight, Phone, Award, GitBranch } from 'lucide-react';
 import api from '../api';
 import { extractApiError } from '../utils/errorHelpers';
+import {
+    buildMasterOrgTree,
+    buildTabOrgTree,
+    getDescendantIdsForCycleGuard,
+    getEffectiveOrder,
+    getEffectivePosition,
+    getEffectiveReportsTo,
+    getOfficialImageUrl,
+    isOfficialInTab,
+    type BarangayOfficial,
+    type OfficialTab,
+    type OrgChartRole,
+} from '../utils/orgChartTree';
 import { validateContactNumber } from '../utils/phoneHelpers';
+import { getOfficialDuplicateChecks, getTabNameValidationError } from '../utils/officialDuplicates';
 import { sortByLabelNaturally } from '../utils/sortHelpers';
 
-const API_URL = import.meta.env.VITE_API_URL;
+export type { OfficialTab, CommitteeTabSummary, CommitteeMembership, BarangayOfficial } from '../utils/orgChartTree';
 
-export interface OfficialTab {
-    id: number;
-    name: string;
-    description?: string;
-    order: number;
-    is_active: boolean;
-    officials_count?: number;
+function InlineFormAlert({
+    message,
+    variant = 'error',
+}: {
+    message: string;
+    variant?: 'error' | 'warning';
+}) {
+    const isError = variant === 'error';
+    return (
+        <div
+            role={isError ? 'alert' : 'status'}
+            className={
+                isError
+                    ? 'p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700 flex items-start gap-2'
+                    : 'mt-1.5 p-2 bg-amber-50 border border-amber-200 rounded-md text-[11px] text-amber-800 flex items-start gap-1.5'
+            }
+        >
+            <AlertCircle
+                className={
+                    isError
+                        ? 'w-4 h-4 shrink-0 mt-0.5 text-red-600'
+                        : 'w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-600'
+                }
+            />
+            <span>{message}</span>
+        </div>
+    );
 }
-
-export interface CommitteeTabSummary {
-    id: number;
-    name: string;
-}
-
-export interface CommitteeMembership {
-    tab: number;
-    tab_name?: string;
-    order: number;
-    position: string;
-}
-
-export interface BarangayOfficial {
-    id: number;
-    tab: number | null;
-    tab_name?: string;
-    committee_tabs?: number[];
-    committee_tab_names?: CommitteeTabSummary[];
-    committee_memberships?: CommitteeMembership[];
-    name: string;
-    position: string;
-    committee: string;
-    contact_number: string;
-    image: string | null;
-    order: number;
-    is_active: boolean;
-}
-
-const isOfficialInTab = (o: BarangayOfficial, tabId: number): boolean => (
-    o.tab === tabId
-    || (o.committee_tabs ?? []).includes(tabId)
-    || (o.committee_memberships ?? []).some(m => m.tab === tabId)
-);
-
-const getEffectiveMembership = (o: BarangayOfficial, tabId: number | 'all'): CommitteeMembership | undefined => {
-    if (tabId === 'all' || tabId === o.tab) return undefined;
-    return (o.committee_memberships ?? []).find(m => m.tab === tabId);
-};
-
-const getEffectiveOrder = (o: BarangayOfficial, tabId: number | 'all'): number => {
-    const membership = getEffectiveMembership(o, tabId);
-    return membership ? membership.order : o.order;
-};
-
-const getEffectivePosition = (o: BarangayOfficial, tabId: number | 'all'): string => {
-    const membership = getEffectiveMembership(o, tabId);
-    return membership?.position?.trim() ? membership.position : o.position;
-};
 
 export default function BarangayOfficials() {
     const auth = useContext(AuthContext);
@@ -77,6 +63,7 @@ export default function BarangayOfficials() {
     // Data States
     const [tabs, setTabs] = useState<OfficialTab[]>([]);
     const [activeTabId, setActiveTabId] = useState<number | 'all'>('all');
+    const hasInitializedTabRef = useRef(false);
     const [officials, setOfficials] = useState<BarangayOfficial[]>([]);
     const [loading, setLoading] = useState(true);
 
@@ -136,15 +123,41 @@ export default function BarangayOfficials() {
     const [editingOfficial, setEditingOfficial] = useState<BarangayOfficial | null>(null);
     const [formData, setFormData] = useState<{
         tab: string;
-        committee_assignments: { tab: number; order: string; position: string }[];
+        reports_to: string;
+        org_chart_role: OrgChartRole;
+        committee_assignments: { tab: number; order: string; position: string; reports_to: string }[];
         name: string;
         position: string;
         contact_number: string;
         order: string;
     }>({
-        tab: '', committee_assignments: [], name: '', position: 'Kagawad', contact_number: '', order: '2'
+        tab: '',
+        reports_to: '',
+        org_chart_role: 'LINE',
+        committee_assignments: [],
+        name: '',
+        position: 'Kagawad',
+        contact_number: '',
+        order: '2',
     });
     const [formError, setFormError] = useState<string | null>(null);
+    const officialModalBodyRef = useRef<HTMLDivElement>(null);
+
+    useEffect(() => {
+        if (formError) {
+            officialModalBodyRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+        }
+    }, [formError]);
+
+    const duplicateChecks = useMemo(
+        () =>
+            getOfficialDuplicateChecks({
+                officials,
+                formData,
+                editingOfficial,
+            }),
+        [officials, formData, editingOfficial]
+    );
 
     const sortedTabsForDropdown = useMemo(
         () => sortByLabelNaturally(tabs, t => t.name),
@@ -155,7 +168,7 @@ export default function BarangayOfficials() {
         const tabMap = new Map(tabs.map(t => [t.id, t]));
         const mapped = formData.committee_assignments
             .map(a => ({ ...a, tabObj: tabMap.get(a.tab) }))
-            .filter((item): item is { tab: number; order: string; position: string; tabObj: OfficialTab } => Boolean(item.tabObj));
+            .filter((item): item is { tab: number; order: string; position: string; reports_to: string; tabObj: OfficialTab } => Boolean(item.tabObj));
         return sortByLabelNaturally(mapped, item => item.tabObj.name);
     }, [tabs, formData.committee_assignments]);
     
@@ -189,8 +202,17 @@ export default function BarangayOfficials() {
         name: '', description: '', order: '0'
     });
     const [tabToDelete, setTabToDelete] = useState<OfficialTab | null>(null);
+    const [tabFormError, setTabFormError] = useState<string | null>(null);
     const [isSavingTab, setIsSavingTab] = useState(false);
     const [isDeletingTab, setIsDeletingTab] = useState(false);
+
+    const liveTabNameWarning = useMemo(
+        () =>
+            tabFormData.name.trim()
+                ? getTabNameValidationError(tabs, tabFormData.name, editingTab?.id)
+                : null,
+        [tabs, tabFormData.name, editingTab]
+    );
 
     // Fetch Tabs
     const fetchTabs = async () => {
@@ -198,9 +220,10 @@ export default function BarangayOfficials() {
             const res = await api.get('/api/official-tabs/');
             const tabList = res.data.results || res.data;
             setTabs(tabList);
-            // Default active tab to the first tab if currently on 'all' or no active tab
-            if (tabList.length > 0 && activeTabId === 'all') {
-                setActiveTabId(tabList[0].id);
+            // Default to 'All Officials' on initial mount when multiple tabs exist, or the sole tab otherwise
+            if (!hasInitializedTabRef.current && tabList.length > 0) {
+                hasInitializedTabRef.current = true;
+                setActiveTabId(tabList.length > 1 ? 'all' : tabList[0].id);
             }
             return tabList;
         } catch (error) {
@@ -231,15 +254,10 @@ export default function BarangayOfficials() {
         initData();
     }, []);
 
-    const getImageUrl = (imagePath: string | null) => {
-        if (!imagePath) return null;
-        if (imagePath.startsWith('http')) return imagePath;
-        return `${API_URL}${imagePath}`;
-    };
-
     // --- Tab Modal Handlers ---
     const openTabModal = (tab: OfficialTab | null = null) => {
         setEditingTab(tab);
+        setTabFormError(null);
         if (tab) {
             setTabFormData({
                 name: tab.name,
@@ -259,15 +277,18 @@ export default function BarangayOfficials() {
     const closeTabModal = () => {
         setIsTabModalOpen(false);
         setEditingTab(null);
+        setTabFormError(null);
     };
 
     const executeSaveTab = async (e: React.FormEvent) => {
         e.preventDefault();
-        if (!tabFormData.name.trim()) {
-            alert("Please enter a tab name.");
+        const nameErr = getTabNameValidationError(tabs, tabFormData.name, editingTab?.id);
+        if (nameErr) {
+            setTabFormError(nameErr);
             return;
         }
 
+        setTabFormError(null);
         setIsSavingTab(true);
         try {
             const payload = {
@@ -289,9 +310,9 @@ export default function BarangayOfficials() {
             await fetchOfficials();
             setActiveTabId(savedTab.id);
             closeTabModal();
-        } catch (error) {
+        } catch (error: unknown) {
             console.error("Error saving tab:", error);
-            alert("Failed to save tab. Please try again.");
+            setTabFormError(extractApiError(error, 'Failed to save tab. Please try again.'));
         } finally {
             setIsSavingTab(false);
         }
@@ -305,9 +326,9 @@ export default function BarangayOfficials() {
             const updatedTabs = await fetchTabs();
             await fetchOfficials();
             
-            // If the deleted tab was active, switch to first tab or 'all'
+            // If the deleted tab was active, switch to 'All Officials' (or the sole remaining tab)
             if (activeTabId === tabToDelete.id) {
-                setActiveTabId(updatedTabs.length > 0 ? updatedTabs[0].id : 'all');
+                setActiveTabId(updatedTabs.length === 1 ? updatedTabs[0].id : 'all');
             }
             setTabToDelete(null);
         } catch (error) {
@@ -332,25 +353,30 @@ export default function BarangayOfficials() {
                             tab: m.tab,
                             order: String(m.order ?? 1),
                             position: m.position || '',
+                            reports_to: m.reports_to ? String(m.reports_to) : '',
                         }))
                     : (official.committee_tabs || [])
                         .filter(tabId => tabId !== existingPrimaryId)
-                        .map(tabId => ({ tab: tabId, order: '1', position: '' }));
+                        .map(tabId => ({ tab: tabId, order: '1', position: '', reports_to: '' }));
 
             setFormData({
                 tab: official.tab ? official.tab.toString() : (tabs[0]?.id ? tabs[0].id.toString() : ''),
+                reports_to: official.reports_to ? official.reports_to.toString() : '',
+                org_chart_role: official.org_chart_role === 'STAFF' ? 'STAFF' : 'LINE',
                 committee_assignments: initialAssignments,
                 name: official.name,
                 position: official.position,
                 contact_number: official.contact_number || '',
                 order: official.order.toString()
             });
-            setImagePreview(getImageUrl(official.image));
+            setImagePreview(getOfficialImageUrl(official.image));
         } else {
             // Default to currently active tab if on a specific tab, or first tab
             const defaultTabId = activeTabId !== 'all' ? activeTabId.toString() : (tabs[0]?.id ? tabs[0].id.toString() : '');
             setFormData({
                 tab: defaultTabId,
+                reports_to: '',
+                org_chart_role: 'LINE',
                 committee_assignments: [],
                 name: '',
                 position: 'Kagawad',
@@ -382,15 +408,19 @@ export default function BarangayOfficials() {
         data.append('position', formData.position);
         data.append('contact_number', formData.contact_number);
         data.append('order', formData.order);
+        data.append('org_chart_role', formData.org_chart_role);
+        data.append('reports_to', formData.reports_to ? formData.reports_to : '');
         if (formData.tab) {
             data.append('tab', formData.tab);
         }
         const normalizedAssignments = formData.committee_assignments.map(a => {
             const parsedOrder = Number.parseInt(a.order, 10);
+            const parsedSubParent = a.reports_to ? Number.parseInt(a.reports_to, 10) : null;
             return {
                 tab: a.tab,
                 order: Number.isNaN(parsedOrder) ? 1 : Math.max(0, parsedOrder),
                 position: a.position.trim(),
+                reports_to: parsedSubParent && !Number.isNaN(parsedSubParent) ? parsedSubParent : null,
             };
         });
         data.append('committee_tabs_submitted', '1');
@@ -430,6 +460,22 @@ export default function BarangayOfficials() {
 
     const handleSave = (e: React.FormEvent) => {
         e.preventDefault();
+        if (!formData.name.trim()) {
+            setFormError('Official Full Name is required.');
+            return;
+        }
+        if (!formData.position.trim()) {
+            setFormError('Primary Position is required.');
+            return;
+        }
+        const firstDuplicateErr =
+            duplicateChecks.nameError ||
+            duplicateChecks.positionError ||
+            Object.values(duplicateChecks.committeeRoleErrors)[0];
+        if (firstDuplicateErr) {
+            setFormError(firstDuplicateErr);
+            return;
+        }
         const phoneChanged = !editingOfficial || formData.contact_number !== (editingOfficial.contact_number || '');
         if (phoneChanged) {
             const phoneErr = validateContactNumber(formData.contact_number, false);
@@ -476,127 +522,48 @@ export default function BarangayOfficials() {
         }
     };
 
-    const renderCard = (o: BarangayOfficial, isTopLeader = false) => {
-        const committeeLabels = (o.committee_tab_names && o.committee_tab_names.length > 0)
-            ? o.committee_tab_names.map(ct => ct.name)
-            : (o.committee ? [o.committee] : []);
-        const displayPosition = getEffectivePosition(o, activeTabId);
+    // Compute eligible primary-tab supervisors cleanly (cross-tab Committee Chairs included, cycles blocked)
+    const primarySupervisorOptions = useMemo(() => {
+        const selectedTabNum = Number(formData.tab);
+        const blockedIds = editingOfficial
+            ? getDescendantIdsForCycleGuard(officials, editingOfficial.id)
+            : new Set<number>();
 
-        return (
-            <div
-                key={o.id}
-                role="button"
-                tabIndex={0}
-                onClick={() => setSelectedOfficial(o)}
-                onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault();
-                        setSelectedOfficial(o);
-                    }
-                }}
-                aria-label={`View profile details for ${o.name}`}
-                className={`h-full bg-white rounded-xl border border-gray-200 border-t-4 ${
-                    isTopLeader ? 'border-t-green-600 shadow-sm' : 'border-t-emerald-400 shadow-xs'
-                } p-3.5 sm:p-5 flex items-center relative group cursor-pointer transition-all hover:shadow-md hover:border-green-300 focus:outline-none focus:ring-2 focus:ring-green-500`}
-            >
-                <div className="w-14 h-14 sm:w-16 sm:h-16 rounded-full bg-gray-100 flex items-center justify-center mr-3.5 sm:mr-5 overflow-hidden shrink-0 border-2 border-gray-100 shadow-inner">
-                    {o.image ? (
-                        <img src={getImageUrl(o.image) || ''} alt={o.name} className="w-full h-full object-cover" />
-                    ) : (
-                        <User className="w-8 h-8 text-gray-400" />
-                    )}
-                </div>
-                <div className="flex-1 min-w-0">
-                    <h4 className="font-bold text-gray-900 text-lg truncate group-hover:text-green-800 transition-colors">{o.name}</h4>
-                    <p className="text-sm font-semibold text-green-700">{displayPosition}</p>
-                    {(committeeLabels.length > 0 || o.contact_number) && (
-                        <div className="mt-1.5 text-xs text-gray-500 space-y-1">
-                            {committeeLabels.length > 0 && (
-                                <div className="flex flex-wrap gap-1">
-                                    {committeeLabels.map(label => (
-                                        <span
-                                            key={label}
-                                            className="inline-block px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 text-[11px] font-medium truncate max-w-full"
-                                            title={label}
-                                        >
-                                            {label}
-                                        </span>
-                                    ))}
-                                </div>
-                            )}
-                            {o.contact_number && <p>{o.contact_number}</p>}
-                        </div>
-                    )}
-                    <p className="mt-1.5 text-[11px] font-medium text-green-700 opacity-0 group-hover:opacity-100 transition-opacity">
-                        Click to view details &rarr;
-                    </p>
-                </div>
-                
-                {canEdit && (
-                    <div className="absolute top-2 right-2 sm:top-3 sm:right-3 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity bg-white/90 backdrop-blur-sm rounded-md shadow-sm border border-gray-200 p-1 flex gap-1">
-                        <button
-                            type="button"
-                            onClick={(e) => {
-                                e.stopPropagation();
-                                openModal(o);
-                            }}
-                            className="p-1.5 text-blue-600 hover:bg-blue-50 rounded transition-colors"
-                            title="Edit"
-                        >
-                            <Pencil className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                            type="button"
-                            onClick={(e) => {
-                                e.stopPropagation();
-                                setOfficialToDelete(o);
-                            }}
-                            className="p-1.5 text-red-600 hover:bg-red-50 rounded transition-colors"
-                            title="Delete"
-                        >
-                            <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                    </div>
-                )}
-            </div>
-        );
-    };
+        const candidates = selectedTabNum
+            ? officials.filter((o) => isOfficialInTab(o, selectedTabNum) && !blockedIds.has(o.id))
+            : officials.filter((o) => !blockedIds.has(o.id));
+
+        return [...candidates].sort((a, b) => {
+            const oa = selectedTabNum ? getEffectiveOrder(a, selectedTabNum) : a.order;
+            const ob = selectedTabNum ? getEffectiveOrder(b, selectedTabNum) : b.order;
+            if (oa !== ob) return oa - ob;
+            return a.name.localeCompare(b.name);
+        });
+    }, [officials, formData.tab, editingOfficial]);
 
     // Filter and Sort Officials using effective hierarchy order per active tab
-    const displayedOfficials = (activeTabId === 'all'
-        ? [...officials]
-        : officials.filter(o => isOfficialInTab(o, activeTabId))
-    ).sort((a, b) => (getEffectiveOrder(a, activeTabId) - getEffectiveOrder(b, activeTabId)) || (a.id - b.id));
-
-    const orgTiers = useMemo(() => {
-        const tiers: { key: string; isTopTier: boolean; officials: BarangayOfficial[] }[] = [];
-        const topOfficials = displayedOfficials.filter(o => getEffectiveOrder(o, activeTabId) <= 1);
-        if (topOfficials.length > 0) {
-            tiers.push({ key: 'top', isTopTier: true, officials: topOfficials });
-        }
-        const lowerRanks = Array.from(
-            new Set(
-                displayedOfficials
-                    .filter(o => getEffectiveOrder(o, activeTabId) > 1)
-                    .map(o => getEffectiveOrder(o, activeTabId))
-            )
-        ).sort((a, b) => a - b);
-
-        lowerRanks.forEach(rank => {
-            tiers.push({
-                key: `rank-${rank}`,
-                isTopTier: false,
-                officials: displayedOfficials.filter(o => getEffectiveOrder(o, activeTabId) === rank),
-            });
-        });
-        return tiers;
-    }, [displayedOfficials, activeTabId]);
+    const displayedOfficials = useMemo(
+        () =>
+            (activeTabId === 'all'
+                ? [...officials]
+                : officials.filter(o => isOfficialInTab(o, activeTabId))
+            ).sort((a, b) => (getEffectiveOrder(a, activeTabId) - getEffectiveOrder(b, activeTabId)) || (a.id - b.id)),
+        [officials, activeTabId]
+    );
 
     const activeTab = tabs.find(t => t.id === activeTabId);
 
+    const orgTreeRoot = useMemo(() => {
+        if (activeTabId === 'all') {
+            return buildMasterOrgTree(displayedOfficials, tabs);
+        }
+        if (!activeTab) return null;
+        return buildTabOrgTree(officials, activeTab);
+    }, [activeTabId, activeTab, displayedOfficials, officials, tabs]);
+
     return (
         <div className="h-full w-full flex flex-col bg-[#f4f7fa] overflow-y-auto text-gray-800 p-4 sm:p-6 md:p-8">
-            <div className="max-w-6xl w-full mx-auto">
+            <div className="max-w-7xl w-full mx-auto">
                 {/* Header */}
                 <div className="flex flex-col sm:flex-row justify-between sm:items-end gap-4 mb-6">
                     <div>
@@ -644,6 +611,23 @@ export default function BarangayOfficials() {
                         onScroll={checkScrollButtons}
                         className="flex items-center gap-2 overflow-x-auto w-full max-w-full pb-1 sm:pb-0 scrollbar-none scroll-smooth px-1"
                     >
+                        {tabs.length > 1 && (
+                            <button
+                                onClick={(e) => handleSelectTab('all', e)}
+                                className={`px-4 py-2 rounded-lg text-sm font-semibold transition-all shrink-0 inline-flex items-center justify-center gap-2 ${
+                                    activeTabId === 'all'
+                                        ? 'bg-green-700 text-white shadow-sm'
+                                        : 'text-gray-700 hover:bg-gray-100'
+                                }`}
+                            >
+                                <span>All Officials</span>
+                                <span className={`inline-flex items-center justify-center text-center text-xs px-2 py-0.5 rounded-full font-bold ${
+                                    activeTabId === 'all' ? 'bg-green-800 text-green-100' : 'bg-gray-100 text-gray-600'
+                                }`}>
+                                    {officials.length}
+                                </span>
+                            </button>
+                        )}
                         {tabs.map((tab) => {
                             const count = officials.filter(o => isOfficialInTab(o, tab.id)).length;
                             const isActive = activeTabId === tab.id;
@@ -658,7 +642,7 @@ export default function BarangayOfficials() {
                                         }`}
                                     >
                                         <span>{tab.name}</span>
-                                        <span className={`text-xs px-2 py-0.5 rounded-full font-bold ${
+                                        <span className={`inline-flex items-center justify-center text-center text-xs px-2 py-0.5 rounded-full font-bold ${
                                             isActive ? 'bg-green-800 text-green-100' : 'bg-gray-100 text-gray-600'
                                         }`}>
                                             {count}
@@ -687,23 +671,6 @@ export default function BarangayOfficials() {
                                 </div>
                             );
                         })}
-                        {tabs.length > 1 && (
-                            <button
-                                onClick={(e) => handleSelectTab('all', e)}
-                                className={`px-4 py-2 rounded-lg text-sm font-semibold transition-all shrink-0 ${
-                                    activeTabId === 'all'
-                                        ? 'bg-green-700 text-white shadow-sm'
-                                        : 'text-gray-700 hover:bg-gray-100'
-                                }`}
-                            >
-                                <span>All Officials</span>
-                                <span className={`ml-2 text-xs px-2 py-0.5 rounded-full font-bold ${
-                                    activeTabId === 'all' ? 'bg-green-800 text-green-100' : 'bg-gray-100 text-gray-600'
-                                }`}>
-                                    {officials.length}
-                                </span>
-                            </button>
-                        )}
                     </div>
 
                     {/* Right Scroll Button */}
@@ -740,109 +707,18 @@ export default function BarangayOfficials() {
                         )}
                     </div>
                 ) : (
-                    <div className="flex flex-col items-stretch">
-                        {orgTiers.map((tier, tierIdx) => {
-                            const hasParentTier = tierIdx > 0;
-                            const hasChildTier = tierIdx < orgTiers.length - 1;
-                            const isPeerGroup = tier.officials.length > 3;
-
-                            return (
-                                <React.Fragment key={tier.key}>
-                                    {isPeerGroup ? (
-                                        <div className="relative flex flex-col items-center">
-                                            {hasParentTier && (
-                                                <>
-                                                    <div className="hidden lg:block w-0.5 h-6 bg-emerald-400/80" />
-                                                    <div className="hidden lg:block w-2.5 h-2.5 rounded-full bg-emerald-500 border-2 border-white shadow-xs -mb-1.5 relative z-10" />
-                                                </>
-                                            )}
-                                            <div className="w-full rounded-2xl border border-emerald-200/80 bg-white/75 p-4 sm:p-5 shadow-xs">
-                                                <div className="flex flex-wrap justify-center gap-4">
-                                                    {tier.officials.map(o => (
-                                                        <div
-                                                            key={o.id}
-                                                            className="w-full md:w-[calc(50%-0.5rem)] lg:w-[calc((100%-2rem)/3)]"
-                                                        >
-                                                            {renderCard(o, tier.isTopTier)}
-                                                        </div>
-                                                    ))}
-                                                </div>
-                                            </div>
-                                            {hasChildTier && (
-                                                <>
-                                                    <div className="hidden lg:block w-2.5 h-2.5 rounded-full bg-emerald-500 border-2 border-white shadow-xs -mt-1.5 relative z-10" />
-                                                    <div className="hidden lg:block w-0.5 h-6 bg-emerald-400/80" />
-                                                </>
-                                            )}
-                                        </div>
-                                    ) : (
-                                        <div className="flex flex-wrap justify-center gap-4">
-                                            {tier.officials.map((o, cardIdx) => {
-                                                const count = tier.officials.length;
-                                                const widthClass = tier.isTopTier && count === 1
-                                                    ? 'w-full max-w-md'
-                                                    : 'w-full md:w-[calc(50%-0.5rem)] lg:w-[calc((100%-2rem)/3)]';
-                                                const padTop = hasParentTier ? 'lg:pt-6' : '';
-                                                const padBottom = hasChildTier ? 'lg:pb-6' : '';
-
-                                                return (
-                                                    <div
-                                                        key={o.id}
-                                                        className={`relative ${widthClass} ${padTop} ${padBottom}`}
-                                                    >
-                                                        {hasParentTier && (
-                                                            <>
-                                                                <div className="hidden lg:block absolute top-0 left-1/2 -translate-x-1/2 w-0.5 h-6 bg-emerald-400/80" />
-                                                                {count > 1 && (
-                                                                    <div
-                                                                        className={`hidden lg:block absolute top-0 h-0.5 bg-emerald-400/80 ${
-                                                                            cardIdx === 0
-                                                                                ? 'left-1/2 -right-2'
-                                                                                : cardIdx === count - 1
-                                                                                ? '-left-2 right-1/2'
-                                                                                : '-left-2 -right-2'
-                                                                        }`}
-                                                                    />
-                                                                )}
-                                                            </>
-                                                        )}
-
-                                                        {renderCard(o, tier.isTopTier)}
-
-                                                        {hasChildTier && (
-                                                            <>
-                                                                <div className="hidden lg:block absolute bottom-0 left-1/2 -translate-x-1/2 w-0.5 h-6 bg-emerald-400/80" />
-                                                                {count > 1 && (
-                                                                    <div
-                                                                        className={`hidden lg:block absolute bottom-0 h-0.5 bg-emerald-400/80 ${
-                                                                            cardIdx === 0
-                                                                                ? 'left-1/2 -right-2'
-                                                                                : cardIdx === count - 1
-                                                                                ? '-left-2 right-1/2'
-                                                                                : '-left-2 -right-2'
-                                                                        }`}
-                                                                    />
-                                                                )}
-                                                            </>
-                                                        )}
-                                                    </div>
-                                                );
-                                            })}
-                                        </div>
-                                    )}
-
-                                    {hasChildTier && (
-                                        <>
-                                            {/* Vertical trunk bridge uniting adjacent tier rails on desktop */}
-                                            <div className="hidden lg:block w-0.5 h-4 bg-emerald-400/80 mx-auto" />
-                                            {/* Clean single-axis vertical connector for mobile & tablet (<1024px) */}
-                                            <div className="lg:hidden w-0.5 h-6 bg-emerald-400/80 mx-auto" />
-                                        </>
-                                    )}
-                                </React.Fragment>
-                            );
-                        })}
-                    </div>
+                    <OrgChartCanvas
+                        root={orgTreeRoot}
+                        mode={activeTabId === 'all' ? 'master' : 'tab'}
+                        activeTabId={activeTabId}
+                        activeTabTitle={activeTab ? activeTab.name : 'Barangay Council (All Officials)'}
+                        displayedOfficials={displayedOfficials}
+                        canEdit={canEdit}
+                        onSelectOfficial={setSelectedOfficial}
+                        onEditOfficial={(o) => openModal(o)}
+                        onDeleteOfficial={(o) => setOfficialToDelete(o)}
+                        onFocusTab={(tid) => setActiveTabId(tid)}
+                    />
                 )}
             </div>
 
@@ -859,6 +735,7 @@ export default function BarangayOfficials() {
                             </button>
                         </div>
                         <form onSubmit={executeSaveTab} className="p-6 space-y-4">
+                            {tabFormError && <InlineFormAlert message={tabFormError} variant="error" />}
                             <div>
                                 <label className="block text-xs font-bold text-gray-700 mb-1.5">
                                     Tab Name <span className="text-red-500">*</span>
@@ -867,10 +744,16 @@ export default function BarangayOfficials() {
                                     type="text"
                                     required
                                     value={tabFormData.name}
-                                    onChange={e => setTabFormData({ ...tabFormData, name: e.target.value })}
+                                    onChange={e => {
+                                        setTabFormError(null);
+                                        setTabFormData({ ...tabFormData, name: e.target.value });
+                                    }}
                                     placeholder="e.g. Sangguniang Barangay, SK Council, Tanod"
                                     className="w-full border border-gray-300 rounded-lg p-2.5 text-sm focus:ring-green-500 focus:border-green-500"
                                 />
+                                {liveTabNameWarning && liveTabNameWarning !== tabFormError && (
+                                    <InlineFormAlert message={liveTabNameWarning} variant="warning" />
+                                )}
                             </div>
                             <div>
                                 <label className="block text-xs font-bold text-gray-700 mb-1.5">Description (Optional)</label>
@@ -962,14 +845,9 @@ export default function BarangayOfficials() {
                                 <X className="w-5 h-5" />
                             </button>
                         </div>
-                        <div className="p-6 overflow-y-auto">
+                        <div ref={officialModalBodyRef} className="p-6 overflow-y-auto">
                             <form id="officialForm" onSubmit={handleSave} className="space-y-4">
-                                {formError && (
-                                    <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700 flex items-start gap-2">
-                                        <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
-                                        <span>{formError}</span>
-                                    </div>
-                                )}
+                                {formError && <InlineFormAlert message={formError} variant="error" />}
                                 <div className="flex items-center gap-4 mb-6">
                                     <div className="w-20 h-20 rounded-full bg-gray-100 flex flex-col items-center justify-center overflow-hidden border border-gray-200 relative group cursor-pointer shrink-0">
                                         {imagePreview ? (
@@ -999,11 +877,17 @@ export default function BarangayOfficials() {
                                             value={formData.tab}
                                             onChange={e => {
                                                 const newPrimaryId = Number(e.target.value);
-                                                setFormData(prev => ({
-                                                    ...prev,
-                                                    tab: e.target.value,
-                                                    committee_assignments: prev.committee_assignments.filter(a => a.tab !== newPrimaryId),
-                                                }));
+                                                setFormError(null);
+                                                setFormData(prev => {
+                                                    const currentSup = officials.find(o => String(o.id) === prev.reports_to);
+                                                    const keepSup = currentSup && newPrimaryId ? isOfficialInTab(currentSup, newPrimaryId) : false;
+                                                    return {
+                                                        ...prev,
+                                                        tab: e.target.value,
+                                                        reports_to: keepSup ? prev.reports_to : '',
+                                                        committee_assignments: prev.committee_assignments.filter(a => a.tab !== newPrimaryId),
+                                                    };
+                                                });
                                             }}
                                             className="w-full border border-gray-300 rounded-lg p-2.5 text-sm focus:ring-green-500 focus:border-green-500 bg-white"
                                             required
@@ -1021,22 +905,34 @@ export default function BarangayOfficials() {
                                         <input 
                                             type="text" 
                                             value={formData.name} 
-                                            onChange={e => setFormData({...formData, name: e.target.value})}
+                                            onChange={e => {
+                                                setFormError(null);
+                                                setFormData({...formData, name: e.target.value});
+                                            }}
                                             className="w-full border border-gray-300 rounded-lg p-2.5 text-sm focus:ring-green-500 focus:border-green-500" 
                                             required 
                                             placeholder="e.g. Juan Dela Cruz"
                                         />
+                                        {duplicateChecks.nameError && duplicateChecks.nameError !== formError && (
+                                            <InlineFormAlert message={duplicateChecks.nameError} variant="warning" />
+                                        )}
                                     </div>
                                     <div>
                                         <label className="block text-xs font-bold text-gray-700 mb-1.5">Primary Position</label>
                                         <input 
                                             type="text" 
                                             value={formData.position} 
-                                            onChange={e => setFormData({...formData, position: e.target.value})}
+                                            onChange={e => {
+                                                setFormError(null);
+                                                setFormData({...formData, position: e.target.value});
+                                            }}
                                             className="w-full border border-gray-300 rounded-lg p-2.5 text-sm focus:ring-green-500 focus:border-green-500" 
                                             required 
                                             placeholder="e.g. Kagawad"
                                         />
+                                        {duplicateChecks.positionError && duplicateChecks.positionError !== formError && (
+                                            <InlineFormAlert message={duplicateChecks.positionError} variant="warning" />
+                                        )}
                                     </div>
                                     <div>
                                         <label className="block text-xs font-bold text-gray-700 mb-1.5">Primary Tab Hierarchy</label>
@@ -1048,7 +944,35 @@ export default function BarangayOfficials() {
                                             className="w-full border border-gray-300 rounded-lg p-2.5 text-sm focus:ring-green-500 focus:border-green-500" 
                                             required 
                                         />
-                                        <p className="text-[10px] text-gray-500 mt-1">0 or 1 = Top/Head, 2 = Kagawad/Tier 2, 3+ = Other</p>
+                                        <p className="text-[10px] text-gray-500 mt-1">0 or 1 = Top/Head, 2 = Tier 2, 3+ = Other</p>
+                                    </div>
+                                    <div>
+                                        <label className="block text-xs font-bold text-gray-700 mb-1.5">Org Chart Role</label>
+                                        <select
+                                            value={formData.org_chart_role}
+                                            onChange={e => setFormData({ ...formData, org_chart_role: e.target.value === 'STAFF' ? 'STAFF' : 'LINE' })}
+                                            className="w-full border border-gray-300 rounded-lg p-2.5 text-sm focus:ring-green-500 focus:border-green-500 bg-white"
+                                        >
+                                            <option value="LINE">Line / Council Member</option>
+                                            <option value="STAFF">Executive Staff / Secretariat Side-Branch</option>
+                                        </select>
+                                        <p className="text-[10px] text-gray-500 mt-1">Side-branch puts Secretary/Treasurer beside the leader trunk.</p>
+                                    </div>
+                                    <div>
+                                        <label className="block text-xs font-bold text-gray-700 mb-1.5">Reports To (Supervisor)</label>
+                                        <select
+                                            value={formData.reports_to}
+                                            onChange={e => setFormData({ ...formData, reports_to: e.target.value })}
+                                            className="w-full border border-gray-300 rounded-lg p-2.5 text-sm focus:ring-green-500 focus:border-green-500 bg-white"
+                                        >
+                                            <option value="">Auto (By Hierarchy Rank)</option>
+                                            {primarySupervisorOptions.map(sup => (
+                                                <option key={sup.id} value={String(sup.id)}>
+                                                    {sup.name} ({formData.tab ? getEffectivePosition(sup, Number(formData.tab)) : sup.position})
+                                                </option>
+                                            ))}
+                                        </select>
+                                        <p className="text-[10px] text-gray-500 mt-1">Optional direct parent node inside this primary tab.</p>
                                     </div>
                                     <div className="col-span-2">
                                         <label className="block text-xs font-bold text-gray-700 mb-1.5">
@@ -1066,7 +990,7 @@ export default function BarangayOfficials() {
                                                             ...prev,
                                                             committee_assignments: [
                                                                 ...prev.committee_assignments,
-                                                                { tab: selectedId, order: '1', position: '' },
+                                                                { tab: selectedId, order: '1', position: '', reports_to: '' },
                                                             ],
                                                         }
                                                 ));
@@ -1085,7 +1009,11 @@ export default function BarangayOfficials() {
                                         </select>
                                         {selectedCommitteeRows.length > 0 ? (
                                             <div className="space-y-2 mt-2.5">
-                                                {selectedCommitteeRows.map(item => (
+                                                {selectedCommitteeRows.map(item => {
+                                                    const commSupervisorOptions = officials
+                                                        .filter(c => c.id !== editingOfficial?.id && isOfficialInTab(c, item.tab))
+                                                        .sort((a, b) => getEffectiveOrder(a, item.tab) - getEffectiveOrder(b, item.tab) || a.name.localeCompare(b.name));
+                                                    return (
                                                     <div
                                                         key={item.tab}
                                                         className="p-2.5 rounded-lg bg-emerald-50/70 border border-emerald-200 space-y-2"
@@ -1138,6 +1066,7 @@ export default function BarangayOfficials() {
                                                                     maxLength={100}
                                                                     value={item.position}
                                                                     onChange={e => {
+                                                                        setFormError(null);
                                                                         const nextPos = e.target.value;
                                                                         setFormData(prev => ({
                                                                             ...prev,
@@ -1149,10 +1078,43 @@ export default function BarangayOfficials() {
                                                                     placeholder={`Defaults to "${formData.position || 'Main Position'}"`}
                                                                     className="w-full border border-emerald-300 rounded-md px-2 py-1.5 text-xs bg-white focus:ring-green-500 focus:border-green-500"
                                                                 />
+                                                                {duplicateChecks.committeeRoleErrors[item.tab] &&
+                                                                    duplicateChecks.committeeRoleErrors[item.tab] !== formError && (
+                                                                        <InlineFormAlert
+                                                                            message={duplicateChecks.committeeRoleErrors[item.tab]}
+                                                                            variant="warning"
+                                                                        />
+                                                                    )}
+                                                            </div>
+                                                            <div className="sm:col-span-3">
+                                                                <label className="block text-[10px] font-bold uppercase text-emerald-800 mb-0.5">
+                                                                    Committee Supervisor (Optional)
+                                                                </label>
+                                                                <select
+                                                                    value={item.reports_to}
+                                                                    onChange={e => {
+                                                                        const nextSup = e.target.value;
+                                                                        setFormData(prev => ({
+                                                                            ...prev,
+                                                                            committee_assignments: prev.committee_assignments.map(a =>
+                                                                                a.tab === item.tab ? { ...a, reports_to: nextSup } : a
+                                                                            ),
+                                                                        }));
+                                                                    }}
+                                                                    className="w-full border border-emerald-300 rounded-md px-2 py-1.5 text-xs bg-white focus:ring-green-500 focus:border-green-500"
+                                                                >
+                                                                    <option value="">Auto (By Committee Rank)</option>
+                                                                    {commSupervisorOptions.map(sup => (
+                                                                        <option key={sup.id} value={String(sup.id)}>
+                                                                            {sup.name} ({getEffectivePosition(sup, item.tab)})
+                                                                        </option>
+                                                                    ))}
+                                                                </select>
                                                             </div>
                                                         </div>
                                                     </div>
-                                                ))}
+                                                    );
+                                                })}
                                             </div>
                                         ) : (
                                             <p className="text-[10px] text-gray-500 mt-1">
@@ -1259,14 +1221,23 @@ export default function BarangayOfficials() {
                 const primaryTabName = selectedOfficial.tab_name
                     || tabs.find(t => t.id === selectedOfficial.tab)?.name
                     || 'General Council';
+                const detailImageUrl = getOfficialImageUrl(selectedOfficial.image);
+                const effectiveSupId = getEffectiveReportsTo(selectedOfficial, activeTabId);
+                const supervisorOfficial = effectiveSupId ? officials.find(o => o.id === effectiveSupId) : undefined;
+                const directReportCount = officials.filter(o =>
+                    o.id !== selectedOfficial.id &&
+                    (o.reports_to === selectedOfficial.id ||
+                        (o.committee_memberships ?? []).some(m => m.reports_to === selectedOfficial.id))
+                ).length;
 
-                const committeeAssignmentsList: { name: string; position: string; order: number | null }[] =
+                const committeeAssignmentsList: { name: string; position: string; order: number | null; reportsToName?: string | null }[] =
                     selectedOfficial.committee_memberships && selectedOfficial.committee_memberships.length > 0
                         ? sortByLabelNaturally(
                               selectedOfficial.committee_memberships.map(m => ({
                                   name: m.tab_name || tabs.find(t => t.id === m.tab)?.name || `Committee #${m.tab}`,
                                   position: m.position?.trim() || selectedOfficial.position,
                                   order: m.order,
+                                  reportsToName: m.reports_to_name,
                               })),
                               item => item.name
                           )
@@ -1300,9 +1271,9 @@ export default function BarangayOfficials() {
                                 </button>
                                 <div className="flex flex-col sm:flex-row items-center gap-4">
                                     <div className="w-24 h-24 sm:w-28 sm:h-28 rounded-full bg-white/15 border-4 border-white/80 shadow-lg overflow-hidden shrink-0 flex items-center justify-center">
-                                        {selectedOfficial.image ? (
+                                        {detailImageUrl ? (
                                             <img
-                                                src={getImageUrl(selectedOfficial.image) || ''}
+                                                src={detailImageUrl}
                                                 alt={selectedOfficial.name}
                                                 className="w-full h-full object-cover"
                                             />
@@ -1311,10 +1282,17 @@ export default function BarangayOfficials() {
                                         )}
                                     </div>
                                     <div className="text-center sm:text-left min-w-0">
-                                        <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-white/20 text-[11px] font-semibold uppercase tracking-wide mb-1.5">
-                                            <Award className="w-3 h-3" />
-                                            {detailRank <= 1 ? 'Head / Leadership' : `Hierarchy Rank ${detailRank}`}
-                                        </span>
+                                        <div className="flex flex-wrap items-center justify-center sm:justify-start gap-1.5 mb-1.5">
+                                            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-white/20 text-[11px] font-semibold uppercase tracking-wide">
+                                                <Award className="w-3 h-3" />
+                                                {detailRank <= 1 ? 'Head / Leadership' : `Hierarchy Rank ${detailRank}`}
+                                            </span>
+                                            {selectedOfficial.org_chart_role === 'STAFF' && (
+                                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-teal-900/50 text-teal-100 text-[10px] font-bold uppercase tracking-wide">
+                                                    Secretariat / Staff
+                                                </span>
+                                            )}
+                                        </div>
                                         <h3 className="text-xl sm:text-2xl font-bold leading-tight break-words">
                                             {selectedOfficial.name}
                                         </h3>
@@ -1357,6 +1335,30 @@ export default function BarangayOfficials() {
                                             <p className="text-sm text-gray-400 italic">Not provided</p>
                                         )}
                                     </div>
+                                    <div className="rounded-xl border border-gray-200 bg-gray-50 p-3.5 sm:col-span-2 flex flex-wrap items-center justify-between gap-2">
+                                        <div>
+                                            <p className="text-[11px] font-bold uppercase tracking-wider text-gray-500 mb-0.5 flex items-center gap-1">
+                                                <GitBranch className="w-3.5 h-3.5 text-green-700" />
+                                                Reporting Line
+                                            </p>
+                                            {supervisorOfficial ? (
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setSelectedOfficial(supervisorOfficial)}
+                                                    className="text-sm font-semibold text-green-700 hover:text-green-900 hover:underline text-left"
+                                                >
+                                                    Reports to {supervisorOfficial.name} ({supervisorOfficial.position})
+                                                </button>
+                                            ) : (
+                                                <p className="text-sm font-medium text-gray-600">
+                                                    {selectedOfficial.order <= 1 ? 'Top-level Presiding / Root Official' : 'Auto (Follows Hierarchy Rank)'}
+                                                </p>
+                                            )}
+                                        </div>
+                                        <span className="px-2.5 py-1 rounded-full bg-white border border-gray-200 text-xs font-bold text-gray-700 shrink-0">
+                                            {directReportCount} Direct {directReportCount === 1 ? 'Report' : 'Reports'}
+                                        </span>
+                                    </div>
                                 </div>
 
                                 <div>
@@ -1373,6 +1375,11 @@ export default function BarangayOfficials() {
                                                     <div className="min-w-0">
                                                         <p className="text-sm font-semibold text-emerald-950 truncate">{item.name}</p>
                                                         <p className="text-xs text-emerald-800">{item.position}</p>
+                                                        {item.reportsToName && (
+                                                            <p className="text-[11px] text-emerald-700 mt-0.5 truncate">
+                                                                Reports to: {item.reportsToName}
+                                                            </p>
+                                                        )}
                                                     </div>
                                                     {item.order !== null && (
                                                         <span className="shrink-0 px-2 py-0.5 rounded-full bg-white border border-emerald-200 text-[11px] font-bold text-emerald-800">

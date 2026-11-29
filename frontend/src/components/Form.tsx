@@ -3,6 +3,17 @@ import api from "../api";
 import { useNavigate } from "react-router-dom";
 import { AuthContext } from "./AuthContext";
 import { XCircle, AlertTriangle, CheckCircle2 } from "lucide-react";
+import { extractApiError } from "../utils/errorHelpers";
+import PasswordInput from "./PasswordInput";
+import {
+    DISPLAY_NAME_MAX_LENGTH,
+    DISPLAY_NAME_MIN_LENGTH,
+    USERNAME_MAX_LENGTH,
+    USERNAME_MIN_LENGTH,
+    validateDisplayNameInput,
+    validatePasswordNotUsername,
+    validateUsernameInput,
+} from "../utils/identityValidation";
 
 interface FormProps {
     route: string;
@@ -19,6 +30,7 @@ interface DialogModalState {
 
 function Form({ route, method }: FormProps) {
     const [username, setUsername] = useState("");
+    const [displayName, setDisplayName] = useState("");
     const [email, setEmail] = useState("");
     const [password, setPassword] = useState("");
 
@@ -122,8 +134,51 @@ function Form({ route, method }: FormProps) {
     };
 
     const handleSubmit = async (e: React.SyntheticEvent<HTMLFormElement>) => {
-        setLoading(e.target === e.currentTarget);
         e.preventDefault();
+
+        if (method === "register") {
+            const usernameCheck = validateUsernameInput(username, { allowReserved: false });
+            if (usernameCheck.error) {
+                setDialogModal({
+                    title: "Invalid Username",
+                    message: usernameCheck.error,
+                    type: "warning",
+                    confirmText: "OK",
+                });
+                return;
+            }
+            const displayNameCheck = validateDisplayNameInput(displayName, { allowReservedTitles: false });
+            if (displayNameCheck.error) {
+                setDialogModal({
+                    title: "Invalid Display Name",
+                    message: displayNameCheck.error,
+                    type: "warning",
+                    confirmText: "OK",
+                });
+                return;
+            }
+            if (password.length < 6) {
+                setDialogModal({
+                    title: "Weak Password",
+                    message: "Password must be at least 6 characters long.",
+                    type: "warning",
+                    confirmText: "OK",
+                });
+                return;
+            }
+            const pwdErr = validatePasswordNotUsername(usernameCheck.value, password);
+            if (pwdErr) {
+                setDialogModal({
+                    title: "Weak Password",
+                    message: pwdErr,
+                    type: "warning",
+                    confirmText: "OK",
+                });
+                return;
+            }
+        }
+
+        setLoading(e.target === e.currentTarget);
 
         try {
             if (method === "login") {
@@ -138,7 +193,14 @@ function Form({ route, method }: FormProps) {
                 if (auth) auth.login(res.data.user);
                 navigate("/");
             } else {
-                const res = await api.post('/api/auth/register/', { username, email, password });
+                const cleanUsername = validateUsernameInput(username, { allowReserved: false }).value;
+                const cleanDisplayName = validateDisplayNameInput(displayName, { allowReservedTitles: false }).value;
+                const res = await api.post('/api/auth/register/', {
+                    username: cleanUsername,
+                    display_name: cleanDisplayName,
+                    email: email.trim(),
+                    password,
+                });
 
                 if (!res.data || typeof res.data !== 'object') {
                     throw new Error("Unable to reach the registration API properly. Please verify the Django server is running.");
@@ -185,7 +247,7 @@ function Form({ route, method }: FormProps) {
             } else {
                 setDialogModal({
                     title: "Authentication Notice",
-                    message: error.response?.data?.detail || error.response?.data?.error || error.message || "An unexpected error occurred.",
+                    message: extractApiError(error, "An unexpected error occurred."),
                     type: "error",
                     confirmText: "OK"
                 });
@@ -290,7 +352,14 @@ function Form({ route, method }: FormProps) {
                         <div>
                             <label className="block text-sm/6 font-medium text-black">New Password</label>
                             <div className="mt-2">
-                                <input type="password" required value={newPassword} onChange={(e) => setNewPassword(e.target.value)} className="block w-full rounded-md bg-white px-3 py-1.5 text-base text-black outline-1 -outline-offset-1 outline-gray-300 focus:outline-2 focus:-outline-offset-2 focus:outline-green-600 sm:text-sm/6" />
+                                <PasswordInput
+                                    key="forgot-new-password"
+                                    required
+                                    value={newPassword}
+                                    onChange={(e) => setNewPassword(e.target.value)}
+                                    autoComplete="new-password"
+                                    className="block w-full rounded-md bg-white px-3 py-1.5 text-base text-black outline-1 -outline-offset-1 outline-gray-300 focus:outline-2 focus:-outline-offset-2 focus:outline-green-600 sm:text-sm/6"
+                                />
                             </div>
                         </div>
                         <div>
@@ -306,9 +375,43 @@ function Form({ route, method }: FormProps) {
                         <div>
                             <label htmlFor="username" className="block text-sm/6 font-medium text-black">Username</label>
                             <div className="mt-2">
-                                <input id="username" name="username" type="text" required value={username} onChange={(e) => setUsername(e.target.value)} className="block w-full rounded-md bg-white px-3 py-1.5 text-base text-black outline-1 -outline-offset-1 outline-gray-300 focus:outline-2 focus:-outline-offset-2 focus:outline-green-600 sm:text-sm/6" />
+                                <input
+                                    id="username"
+                                    name="username"
+                                    type="text"
+                                    required
+                                    maxLength={method === "register" ? USERNAME_MAX_LENGTH : undefined}
+                                    value={username}
+                                    onChange={(e) => setUsername(e.target.value)}
+                                    className="block w-full rounded-md bg-white px-3 py-1.5 text-base text-black outline-1 -outline-offset-1 outline-gray-300 focus:outline-2 focus:-outline-offset-2 focus:outline-green-600 sm:text-sm/6"
+                                />
                             </div>
+                            {method === "register" && (
+                                <p className="mt-1 text-xs text-gray-500">{USERNAME_MIN_LENGTH}–{USERNAME_MAX_LENGTH} characters</p>
+                            )}
                         </div>
+
+                        {/* DISPLAY NAME FIELD */}
+                        {method === "register" && (
+                            <div>
+                                <div className="flex items-center justify-between">
+                                    <label htmlFor="display_name" className="block text-sm/6 font-medium text-black">Display Name <span className="text-xs font-normal text-gray-500">(Optional)</span></label>
+                                </div>
+                                <div className="mt-2">
+                                    <input
+                                        id="display_name"
+                                        name="display_name"
+                                        type="text"
+                                        maxLength={DISPLAY_NAME_MAX_LENGTH}
+                                        placeholder="e.g., Juan Dela Cruz"
+                                        value={displayName}
+                                        onChange={(e) => setDisplayName(e.target.value)}
+                                        className="block w-full rounded-md bg-white px-3 py-1.5 text-base text-black outline-1 -outline-offset-1 outline-gray-300 focus:outline-2 focus:-outline-offset-2 focus:outline-green-600 sm:text-sm/6"
+                                    />
+                                </div>
+                                <p className="mt-1 text-xs text-gray-500">{DISPLAY_NAME_MIN_LENGTH}–{DISPLAY_NAME_MAX_LENGTH} characters</p>
+                            </div>
+                        )}
 
                         {/* EMAIL FIELD */}
                         {method === "register" && (
@@ -331,7 +434,15 @@ function Form({ route, method }: FormProps) {
                                 )}
                             </div>
                             <div className="mt-2">
-                                <input id="password" name="password" type="password" required autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} className="block w-full rounded-md bg-white px-3 py-1.5 text-base text-black outline-1 -outline-offset-1 outline-gray-300 focus:outline-2 focus:-outline-offset-2 focus:outline-green-600 sm:text-sm/6" />
+                                <PasswordInput
+                                    id="password"
+                                    name="password"
+                                    required
+                                    autoComplete={method === "login" ? "current-password" : "new-password"}
+                                    value={password}
+                                    onChange={(e) => setPassword(e.target.value)}
+                                    className="block w-full rounded-md bg-white px-3 py-1.5 text-base text-black outline-1 -outline-offset-1 outline-gray-300 focus:outline-2 focus:-outline-offset-2 focus:outline-green-600 sm:text-sm/6"
+                                />
                             </div>
                         </div>
 

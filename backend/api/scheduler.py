@@ -1,7 +1,8 @@
 ﻿from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.interval import IntervalTrigger
+from django.conf import settings
 from django.utils import timezone
-from datetime import date
 import logging
 
 logger = logging.getLogger(__name__)
@@ -11,7 +12,7 @@ def generate_monthly_snapshot():
         from api.models import DemographicSnapshot, Resident
         from django.db.models import Count, Q
         
-        today = date.today()
+        today = timezone.localdate()
         
         total_residents = Resident.objects.filter(is_approved=True).count()
         if total_residents == 0:
@@ -95,9 +96,57 @@ def generate_monthly_snapshot():
         logger.error(f"Error generating demographic snapshot: {e}")
         return False
 
+def run_migrant_residency_promotion():
+    try:
+        from api.validators import promote_elapsed_migrants
+        promoted = promote_elapsed_migrants()
+        if promoted:
+            logger.info("Auto-promoted %s MIGRANT resident(s) to NON-MIGRANT.", promoted)
+        return promoted
+    except Exception as e:
+        logger.error(f"Error during scheduled migrant residency promotion: {e}")
+        return 0
+
+
+def run_adult_member_account_check():
+    try:
+        from api.minor_adult_notifications import check_and_notify_unlinked_adult_members
+        notified = check_and_notify_unlinked_adult_members()
+        if notified:
+            logger.info("Sent %s household head notification(s) for newly adult unlinked members.", notified)
+        return notified
+    except Exception as e:
+        logger.error(f"Error during scheduled adult household member check: {e}")
+        return 0
+
+
+def run_due_announcement_archive():
+    try:
+        from api.validators import archive_due_announcements
+        archived = archive_due_announcements(skip_locked=True)
+        if archived:
+            logger.info("Auto-archived %s due announcement(s).", archived)
+        return archived
+    except Exception as e:
+        logger.error(f"Error during scheduled announcement auto-archive: {e}")
+        return 0
+
+
 def start():
-    scheduler = BackgroundScheduler()
+    tz = getattr(settings, 'TIME_ZONE', 'Asia/Manila')
+    scheduler = BackgroundScheduler(timezone=tz)
     # Trigger on the last day of every month at 23:59
-    scheduler.add_job(generate_monthly_snapshot, CronTrigger(day='last', hour=23, minute=59))
+    scheduler.add_job(generate_monthly_snapshot, CronTrigger(day='last', hour=23, minute=59, timezone=tz))
+    # Daily check at 00:05 to promote MIGRANT -> NON-MIGRANT when anniversary threshold is reached
+    scheduler.add_job(run_migrant_residency_promotion, CronTrigger(hour=0, minute=5, timezone=tz))
+    # Daily check at 00:10 to notify Household Heads when unlinked household members reach age 18+
+    scheduler.add_job(run_adult_member_account_check, CronTrigger(hour=0, minute=10, timezone=tz))
+    # Periodic 1-minute sweep to auto-archive announcements whose event ended or cancellation notice elapsed
+    scheduler.add_job(
+        run_due_announcement_archive,
+        IntervalTrigger(minutes=1, timezone=tz),
+        max_instances=1,
+        coalesce=True,
+    )
     scheduler.start()
-    logger.info("Demographic Snapshot Scheduler started.")
+    logger.info("Demographic Snapshot, Residency & Announcement Lifecycle Scheduler started.")

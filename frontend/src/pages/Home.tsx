@@ -4,6 +4,7 @@ import { AuthContext } from "../components/AuthContext";
 import { useSettings } from "../components/SettingsContext";
 import DashboardAdminView from "../components/DashboardAdminView";
 import api from "../api";
+import { formatDisplayNameOnly } from "../utils/residentOptions";
 
 const API_URL = import.meta.env.VITE_API_URL;
 
@@ -14,6 +15,11 @@ const ChatIcon = () => <svg xmlns="http://www.w3.org/2000/svg" width="20" height
 const MegaphoneIcon = () => <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="m3 11 18-5v12L3 14v-3z"/><path d="M11.6 16.8a3 3 0 1 1-5.8-1.6"/></svg>;
 const PhoneCallIcon = () => <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z"/></svg>;
 const ClockIcon = ({ className }: { className?: string }) => <svg xmlns="http://www.w3.org/2000/svg" className={className || "w-4 h-4"} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>;
+
+const formatAnnouncementEventTime = (iso: string) => {
+    const d = new Date(iso);
+    return `${d.getFullYear()}-${(d.getMonth() + 1).toString().padStart(2, '0')}-${d.getDate().toString().padStart(2, '0')} ${d.getHours().toString().padStart(2, '0')}:${d.getMinutes().toString().padStart(2, '0')}`;
+};
 
 export default function Home() {
     const auth = useContext(AuthContext);
@@ -147,8 +153,8 @@ export default function Home() {
                                     <div className="w-full max-w-5xl mx-auto px-4 sm:px-8 md:px-12 mb-6">
                                         {residentStatus.approval_status === 'UNLINKED' && (
                                             <div className="bg-blue-50 border border-blue-200 rounded-xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-sm">
-                                                <div>
-                                                    <span className="inline-block px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-blue-100 text-blue-800 uppercase tracking-wider mb-1">
+                                                <div className="min-w-0 flex-1">
+                                                    <span className="inline-flex items-center justify-center text-center px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-blue-100 text-blue-800 uppercase tracking-wider mb-1">
                                                         Registration Required
                                                     </span>
                                                     <h3 className="font-bold text-blue-950 text-base">Complete Your Barangay Resident Profile</h3>
@@ -159,7 +165,7 @@ export default function Home() {
                                                 <button
                                                     type="button"
                                                     onClick={() => navigate('/profile')}
-                                                    className="px-4 py-2.5 bg-blue-600 text-white text-xs sm:text-sm font-bold rounded-lg hover:bg-blue-700 transition-colors shrink-0 shadow-sm"
+                                                    className="px-4 py-2.5 bg-blue-600 text-white text-xs sm:text-sm font-bold rounded-lg hover:bg-blue-700 transition-colors shrink-0 shadow-sm inline-flex items-center justify-center whitespace-nowrap"
                                                 >
                                                     Complete RBI Form &rarr;
                                                 </button>
@@ -168,8 +174,8 @@ export default function Home() {
 
                                         {!residentStatus.is_verified_resident && residentStatus.approval_status === 'PENDING_VALIDATION' && (
                                             <div className="bg-amber-50 border border-amber-200 rounded-xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-sm">
-                                                <div>
-                                                    <span className="inline-block px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 text-amber-800 uppercase tracking-wider mb-1">
+                                                <div className="min-w-0 flex-1">
+                                                    <span className="inline-flex items-center justify-center text-center px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 text-amber-800 uppercase tracking-wider mb-1">
                                                         Step 1 of 2 &middot; Awaiting Admin Validation
                                                     </span>
                                                     <h3 className="font-bold text-amber-950 text-base">
@@ -184,7 +190,7 @@ export default function Home() {
                                                 <button
                                                     type="button"
                                                     onClick={() => navigate('/profile')}
-                                                    className="px-4 py-2.5 bg-white text-amber-800 border border-amber-300 text-xs sm:text-sm font-bold rounded-lg hover:bg-amber-100 transition-colors shrink-0"
+                                                    className="px-4 py-2.5 bg-white text-amber-800 border border-amber-300 text-xs sm:text-sm font-bold rounded-lg hover:bg-amber-100 transition-colors shrink-0 inline-flex items-center justify-center whitespace-nowrap"
                                                 >
                                                     View Status
                                                 </button>
@@ -193,9 +199,9 @@ export default function Home() {
 
                                         {!residentStatus.is_verified_resident && residentStatus.approval_status === 'PENDING_APPROVAL' && (
                                             <div className="bg-indigo-50 border border-indigo-200 rounded-xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-sm">
-                                                <div>
-                                                    <span className="inline-block px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-indigo-100 text-indigo-800 uppercase tracking-wider mb-1">
-                                                        Step 2 of 2 &middot; Validated by Admin ({residentStatus.request_validated_by_username || residentStatus.validated_by_username || 'Admin'})
+                                                <div className="min-w-0 flex-1">
+                                                    <span className="inline-flex items-center justify-center text-center px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-indigo-100 text-indigo-800 uppercase tracking-wider mb-1">
+                                                        Step 2 of 2 &middot; Validated by Admin ({formatDisplayNameOnly(residentStatus.request_validated_by_display_name) || formatDisplayNameOnly(residentStatus.validated_by_display_name) || 'Admin'})
                                                     </span>
                                                     <h3 className="font-bold text-indigo-950 text-base">
                                                         Awaiting Punong Barangay Approval ({residentStatus.formatted_id})
@@ -207,7 +213,7 @@ export default function Home() {
                                                 <button
                                                     type="button"
                                                     onClick={() => navigate('/profile')}
-                                                    className="px-4 py-2.5 bg-white text-indigo-800 border border-indigo-300 text-xs sm:text-sm font-bold rounded-lg hover:bg-indigo-100 transition-colors shrink-0"
+                                                    className="px-4 py-2.5 bg-white text-indigo-800 border border-indigo-300 text-xs sm:text-sm font-bold rounded-lg hover:bg-indigo-100 transition-colors shrink-0 inline-flex items-center justify-center whitespace-nowrap"
                                                 >
                                                     View Status
                                                 </button>
@@ -216,8 +222,8 @@ export default function Home() {
 
                                         {residentStatus.approval_status === 'REJECTED' && (
                                             <div className="bg-red-50 border border-red-200 rounded-xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-sm">
-                                                <div>
-                                                    <span className="inline-block px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-red-100 text-red-800 uppercase tracking-wider mb-1">
+                                                <div className="min-w-0 flex-1">
+                                                    <span className="inline-flex items-center justify-center text-center px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-red-100 text-red-800 uppercase tracking-wider mb-1">
                                                         Action Required &middot; Returned for Revision
                                                     </span>
                                                     <h3 className="font-bold text-red-950 text-base">Your Resident Profile Submission Needs Attention</h3>
@@ -228,7 +234,7 @@ export default function Home() {
                                                 <button
                                                     type="button"
                                                     onClick={() => navigate('/profile')}
-                                                    className="px-4 py-2.5 bg-red-600 text-white text-xs sm:text-sm font-bold rounded-lg hover:bg-red-700 transition-colors shrink-0 shadow-sm"
+                                                    className="px-4 py-2.5 bg-red-600 text-white text-xs sm:text-sm font-bold rounded-lg hover:bg-red-700 transition-colors shrink-0 shadow-sm inline-flex items-center justify-center whitespace-nowrap"
                                                 >
                                                     Review &amp; Resubmit
                                                 </button>
@@ -237,23 +243,23 @@ export default function Home() {
 
                                         {residentStatus.is_verified_resident && (
                                             <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-sm">
-                                                <div className="flex flex-wrap items-center gap-2.5">
-                                                    <span className="px-2.5 py-1 rounded-md text-xs font-bold bg-emerald-700 text-white font-mono">
+                                                <div className="flex items-start sm:items-center gap-3 min-w-0 flex-1">
+                                                    <span className="inline-flex items-center justify-center text-center whitespace-nowrap shrink-0 px-2.5 py-1 rounded-md text-xs font-bold bg-emerald-700 text-white font-mono">
                                                         {residentStatus.formatted_id}
                                                     </span>
-                                                    <div>
+                                                    <div className="min-w-0 flex-1">
                                                         <h3 className="font-bold text-emerald-950 text-sm sm:text-base">
                                                             Verified Barangay Resident &mdash; {residentStatus.first_name} {residentStatus.last_name}
                                                         </h3>
                                                         <p className="text-xs text-emerald-800">
-                                                            Validated by <span className="font-semibold">{residentStatus.validated_by_username || 'System'}</span> &middot; Approved by <span className="font-semibold">{residentStatus.approved_by_username || 'Captain'}</span>
+                                                            Validated by <span className="font-semibold">{formatDisplayNameOnly(residentStatus.validated_by_display_name) || 'System'}</span> &middot; Approved by <span className="font-semibold">{formatDisplayNameOnly(residentStatus.approved_by_display_name) || 'Captain'}</span>
                                                         </p>
                                                     </div>
                                                 </div>
                                                 <button
                                                     type="button"
                                                     onClick={() => navigate('/profile')}
-                                                    className="px-4 py-2 bg-white text-emerald-800 border border-emerald-300 text-xs sm:text-sm font-bold rounded-lg hover:bg-emerald-100 transition-colors shrink-0"
+                                                    className="px-4 py-2 bg-white text-emerald-800 border border-emerald-300 text-xs sm:text-sm font-bold rounded-lg hover:bg-emerald-100 transition-colors shrink-0 inline-flex items-center justify-center whitespace-nowrap"
                                                 >
                                                     My Profile &amp; Household
                                                 </button>
@@ -402,38 +408,49 @@ export default function Home() {
                                                     </div>
                                                 )}
 
-                                                <h3 className="font-semibold text-gray-800 text-base mb-0.5 flex items-center gap-2">
-                                                    {ann.title}
-                                                    {!isCaptainOrSecretary && !ann.is_read && (
+                                                <h3 className="font-semibold text-gray-800 text-base mb-0.5 flex flex-wrap items-center gap-2">
+                                                    {ann.is_cancelled && (
+                                                        <span className="px-1.5 py-0.5 bg-red-600 text-white text-[10px] font-bold uppercase rounded-sm tracking-wide">
+                                                            Cancelled
+                                                        </span>
+                                                    )}
+                                                    <span className={ann.is_cancelled ? 'line-through text-gray-500' : ''}>{ann.title}</span>
+                                                    {!isCaptainOrSecretary && !ann.is_read && !ann.is_cancelled && (
                                                         <span className="w-2 h-2 rounded-full bg-green-500" title="Unread"></span>
                                                     )}
                                                 </h3>
+
+                                                {ann.is_cancelled && ann.cancellation_reason && (
+                                                    <p className="text-xs text-red-700 bg-red-50 border border-red-200 rounded px-2 py-1 my-1.5">
+                                                        Cancelled: {ann.cancellation_reason}
+                                                    </p>
+                                                )}
                                                 
                                                 <p className="text-xs text-gray-500 mb-2">
                                                     {(() => {
                                                         const d = new Date(ann.created_at || ann.date_posted || Date.now());
                                                         return `${d.getFullYear()}-${(d.getMonth()+1).toString().padStart(2, '0')}-${d.getDate().toString().padStart(2, '0')}`;
-                                                    })()} · {ann.author_name || 'Admin'}
+                                                    })()} · {formatDisplayNameOnly(ann.author_display_name) || 'Admin'}
                                                 </p>
 
-                                                {ann.linked_event_details && (() => {
-                                                    const formatTime = (iso: string) => {
-                                                        const d = new Date(iso);
-                                                        return `${d.getFullYear()}-${(d.getMonth()+1).toString().padStart(2, '0')}-${d.getDate().toString().padStart(2, '0')} ${d.getHours().toString().padStart(2, '0')}:${d.getMinutes().toString().padStart(2, '0')}`;
-                                                    };
-                                                    return (
-                                                        <div className="flex items-center gap-3 text-[#0f766e] text-xs font-medium mb-3">
-                                                            <div className="flex items-center gap-1">
-                                                                <ClockIcon className="w-3.5 h-3.5" />
-                                                                <span>Start: {formatTime(ann.linked_event_details.start_time)}</span>
-                                                            </div>
-                                                            <div className="flex items-center gap-1">
-                                                                <ClockIcon className="w-3.5 h-3.5" />
-                                                                <span>End: {formatTime(ann.linked_event_details.end_time)}</span>
-                                                            </div>
+                                                {!ann.is_cancelled && ann.linked_event_details && (
+                                                    <div className="flex items-center gap-3 text-[#0f766e] text-xs font-medium mb-3">
+                                                        <div className="flex items-center gap-1">
+                                                            <ClockIcon className="w-3.5 h-3.5" />
+                                                            <span>Start: {formatAnnouncementEventTime(ann.linked_event_details.start_time)}</span>
                                                         </div>
-                                                    );
-                                                })()}
+                                                        <div className="flex items-center gap-1">
+                                                            <ClockIcon className="w-3.5 h-3.5" />
+                                                            <span>End: {formatAnnouncementEventTime(ann.linked_event_details.end_time)}</span>
+                                                        </div>
+                                                    </div>
+                                                )}
+
+                                                {ann.is_cancelled && ann.cancelled_event_start && ann.cancelled_event_end && (
+                                                    <p className="text-xs text-gray-400 line-through mb-2">
+                                                        Originally scheduled: {formatAnnouncementEventTime(ann.cancelled_event_start)} – {formatAnnouncementEventTime(ann.cancelled_event_end)}
+                                                    </p>
+                                                )}
 
                                                 <p className="text-sm text-gray-600 leading-relaxed line-clamp-2 mb-2">
                                                     {ann.content || ann.description}
@@ -500,6 +517,15 @@ export default function Home() {
                         </div>
 
                         <div className="space-y-4">
+                            {selectedAnnouncement.is_cancelled && (
+                                <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-900">
+                                    <p className="font-bold text-red-700">This announcement has been cancelled</p>
+                                    {selectedAnnouncement.cancellation_reason && (
+                                        <p className="mt-1 text-red-800">Reason: {selectedAnnouncement.cancellation_reason}</p>
+                                    )}
+                                </div>
+                            )}
+
                             <p className="text-xs text-gray-400">
                                 Posted on: {new Date(selectedAnnouncement.created_at || selectedAnnouncement.date_posted || Date.now()).toLocaleDateString()}
                             </p>

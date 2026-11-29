@@ -3,6 +3,8 @@ export interface UserRoleLike {
     roles?: string | string[];
     username?: string;
     name?: string;
+    display_name?: string;
+    custom_display_name?: string;
 }
 
 export const MENU_CONFIG = {

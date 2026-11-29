@@ -1,9 +1,16 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
+import { Check, Copy, UserCheck } from 'lucide-react';
 import api from '../api';
+import { AuthContext } from '../components/AuthContext';
 import DialogModal, { type DialogModalProps } from '../components/DialogModal';
-import HouseholdMemberModal, { type HouseholdMemberSubmission } from '../components/HouseholdMemberModal';
+import HouseholdMemberModal, {
+    type HouseholdMemberSubmission,
+    type MemberModalActionKind,
+} from '../components/HouseholdMemberModal';
 import PhoneCountryInput from '../components/PhoneCountryInput';
-import ProtectedImage from '../components/ProtectedImage';
+import { ProtectedAttachmentGallery } from '../components/ProtectedImage';
+import ResidentAttachmentsUploader from '../components/ResidentAttachmentsUploader';
 import { useSettings } from '../components/SettingsContext';
 import {
     getHouseholdPrimaryAlley,
@@ -12,17 +19,24 @@ import {
     normalizeFormPurok,
 } from '../utils/alleyHelpers';
 import { extractApiError } from '../utils/errorHelpers';
+import { DISPLAY_NAME_MAX_LENGTH, DISPLAY_NAME_MIN_LENGTH, validateDisplayNameInput } from '../utils/identityValidation';
+import { extractPrimaryRole, isStaffOrAdminRole } from '../utils/menuConfig';
 import { validateContactNumber } from '../utils/phoneHelpers';
 import {
     CIVIL_STATUS_OPTIONS,
     EMPLOYMENT_STATUS_OPTIONS,
-    ID_FILE_ACCEPT,
     INHABITANT_TYPE_OPTIONS,
+    NOT_IN_LABOR_FORCE_REASON_OPTIONS,
     RELATIONSHIP_OPTIONS,
     SEX_OPTIONS,
     WELFARE_SECTOR_OPTIONS,
     computeIsSeniorCitizen,
-    validateUploadedIdFile,
+    computeYearsOfResidency,
+    formatDisplayNameOnly,
+    getLocalTodayIso,
+    hasIdentityFieldsChanged,
+    mergePendingUpdatesIntoFields,
+    type ResidentAttachmentItem,
 } from '../utils/residentOptions';
 import { sortByLabelNaturally } from '../utils/sortHelpers';
 
@@ -40,13 +54,50 @@ interface HouseholdOption {
 interface HouseholdMember {
     id: number;
     formatted_id: string;
+    inhabitant_type?: string;
+    residency_start_date?: string | null;
+    years_of_residency?: number | null;
     first_name: string;
     middle_name?: string;
     last_name: string;
     suffix?: string;
+    birth_date?: string;
+    birth_place?: string;
     sex: string;
     civil_status: string;
+    citizenship?: string;
+    is_registered_voter?: boolean;
+    contact_number?: string;
+    email_address?: string;
+    purok?: string;
+    occupation?: string;
+    employment_status?: string;
+    not_in_labor_force_reason?: string;
+    highest_education?: string;
+    mothers_first_name?: string;
+    mothers_middle_name?: string;
+    mothers_last_name?: string;
+    household?: number | null;
     relationship_to_head: string;
+    household_notes?: string;
+    is_4ps_beneficiary?: boolean;
+    is_senior_citizen?: boolean;
+    is_pwd?: boolean;
+    is_solo_parent?: boolean;
+    is_indigenous?: boolean;
+    is_ofw?: boolean;
+    is_out_of_school?: boolean;
+    has_user_account?: boolean;
+    has_pending_claim?: boolean;
+    is_adult?: boolean;
+    request_status?: string;
+    approval_type?: string;
+    rejection_reason?: string | null;
+    pending_updates?: Record<string, unknown>;
+    pending_attachments?: ResidentAttachmentItem[];
+    update_requested_by?: number | null;
+    update_requested_by_username?: string | null;
+    update_requested_by_display_name?: string | null;
 }
 
 interface HouseholdDetails {
@@ -72,18 +123,25 @@ interface UserProfileResponse {
     approval_type?: string;
     link_mode?: string | null;
     validated_by_username?: string | null;
+    validated_by_display_name?: string | null;
     request_validated_by_username?: string | null;
+    request_validated_by_display_name?: string | null;
     approved_by_username?: string | null;
+    approved_by_display_name?: string | null;
     rejection_reason?: string | null;
     pending_updates?: Record<string, unknown>;
     id_picture?: string | null;
     pending_id_picture?: string | null;
+    attachments?: ResidentAttachmentItem[];
+    pending_attachments?: ResidentAttachmentItem[];
     household_details?: HouseholdDetails | null;
     household_member_submissions?: HouseholdMemberSubmission[];
     available_households?: HouseholdOption[];
     available_alleys?: string[];
 
     inhabitant_type?: string;
+    residency_start_date?: string | null;
+    years_of_residency?: number | null;
     first_name?: string;
     middle_name?: string;
     last_name?: string;
@@ -99,6 +157,7 @@ interface UserProfileResponse {
     purok?: string;
     occupation?: string;
     employment_status?: string;
+    not_in_labor_force_reason?: string;
     highest_education?: string;
     mothers_first_name?: string;
     mothers_middle_name?: string;
@@ -117,6 +176,7 @@ interface UserProfileResponse {
 
 interface FormState {
     inhabitant_type: string;
+    residency_start_date: string;
     first_name: string;
     middle_name: string;
     last_name: string;
@@ -132,6 +192,7 @@ interface FormState {
     purok: string;
     occupation: string;
     employment_status: string;
+    not_in_labor_force_reason: string;
     highest_education: string;
     mothers_first_name: string;
     mothers_middle_name: string;
@@ -150,6 +211,7 @@ interface FormState {
 
 const DEFAULT_FORM: FormState = {
     inhabitant_type: 'NON-MIGRANT',
+    residency_start_date: '',
     first_name: '',
     middle_name: '',
     last_name: '',
@@ -165,6 +227,7 @@ const DEFAULT_FORM: FormState = {
     purok: '',
     occupation: '',
     employment_status: 'Not in Labor Force',
+    not_in_labor_force_reason: '',
     highest_education: '',
     mothers_first_name: '',
     mothers_middle_name: '',
@@ -182,8 +245,10 @@ const DEFAULT_FORM: FormState = {
 };
 
 function profileToForm(p: UserProfileResponse): FormState {
+    const empStatus = p.employment_status || 'Not in Labor Force';
     return {
         inhabitant_type: p.inhabitant_type || 'NON-MIGRANT',
+        residency_start_date: p.residency_start_date || '',
         first_name: p.first_name || '',
         middle_name: p.middle_name || '',
         last_name: p.last_name || '',
@@ -197,8 +262,10 @@ function profileToForm(p: UserProfileResponse): FormState {
         contact_number: p.contact_number || '',
         email_address: p.email_address || '',
         purok: normalizeFormPurok(p.purok),
-        occupation: (p.employment_status || 'Not in Labor Force') === 'Unemployed' ? '' : (p.occupation || ''),
-        employment_status: p.employment_status || 'Not in Labor Force',
+        occupation: empStatus === 'Unemployed' ? '' : (p.occupation || ''),
+        employment_status: empStatus,
+        not_in_labor_force_reason:
+            empStatus === 'Not in Labor Force' ? (p.not_in_labor_force_reason || '') : '',
         highest_education: p.highest_education || '',
         mothers_first_name: p.mothers_first_name || '',
         mothers_middle_name: p.mothers_middle_name || '',
@@ -217,6 +284,14 @@ function profileToForm(p: UserProfileResponse): FormState {
 }
 
 export default function Profile() {
+    const auth = useContext(AuthContext);
+    const isInternalAccount = isStaffOrAdminRole(auth?.user);
+    const accountRoleLabel = (extractPrimaryRole(auth?.user) || 'RESIDENT').toUpperCase();
+    const [accountDisplayName, setAccountDisplayName] = useState(
+        auth?.user?.custom_display_name ?? auth?.user?.display_name ?? ''
+    );
+    const [savingAccountName, setSavingAccountName] = useState(false);
+
     const [profile, setProfile] = useState<UserProfileResponse | null>(null);
     const [loading, setLoading] = useState(true);
     const [submitting, setSubmitting] = useState(false);
@@ -226,16 +301,30 @@ export default function Profile() {
     const [householdFilter, setHouseholdFilter] = useState('');
     const [householdDropdownOpen, setHouseholdDropdownOpen] = useState(false);
     const householdBoxRef = useRef<HTMLDivElement | null>(null);
-    const [idFile, setIdFile] = useState<File | null>(null);
-    const [idPreviewUrl, setIdPreviewUrl] = useState<string | null>(null);
+    const [newIdFiles, setNewIdFiles] = useState<File[]>([]);
+    const [removedAttachmentIds, setRemovedAttachmentIds] = useState<number[]>([]);
+    const [clearLegacyId, setClearLegacyId] = useState(false);
+    const [copiedInviteId, setCopiedInviteId] = useState<number | null>(null);
 
-    // Verified Resident View State
-    const [verifiedTab, setVerifiedTab] = useState<'profile' | 'household'>('profile');
+    // Verified Resident View State synced with URL query (?tab=household)
+    const [searchParams, setSearchParams] = useSearchParams();
+    const verifiedTab: 'profile' | 'household' =
+        searchParams.get('tab') === 'household' ? 'household' : 'profile';
+    const setVerifiedTab = (tab: 'profile' | 'household') => {
+        const next = new URLSearchParams(searchParams);
+        if (tab === 'household') {
+            next.set('tab', 'household');
+        } else {
+            next.delete('tab');
+        }
+        setSearchParams(next, { replace: true });
+    };
     const [isEditingUpdate, setIsEditingUpdate] = useState(false);
     const [contactNumber, setContactNumber] = useState('');
     const [emailAddress, setEmailAddress] = useState('');
     const [isMemberModalOpen, setIsMemberModalOpen] = useState(false);
     const [editingMemberSubmission, setEditingMemberSubmission] = useState<HouseholdMemberSubmission | null>(null);
+    const [editingApprovedMember, setEditingApprovedMember] = useState<HouseholdMember | null>(null);
 
     // Unified In-App Modal State
     const [dialog, setDialog] = useState<Omit<DialogModalProps, 'onClose'>>({
@@ -283,14 +372,6 @@ export default function Profile() {
     }, []);
 
     useEffect(() => {
-        return () => {
-            if (idPreviewUrl && idPreviewUrl.startsWith('blob:')) {
-                URL.revokeObjectURL(idPreviewUrl);
-            }
-        };
-    }, [idPreviewUrl]);
-
-    useEffect(() => {
         const handleClickOutside = (event: MouseEvent) => {
             if (householdBoxRef.current && !householdBoxRef.current.contains(event.target as Node)) {
                 setHouseholdDropdownOpen(false);
@@ -300,7 +381,48 @@ export default function Profile() {
         return () => document.removeEventListener('mousedown', handleClickOutside);
     }, []);
 
-    const { activeAlleyNames } = useSettings();
+    const { activeAlleyNames, settings } = useSettings();
+    const migrantThresholdYears = settings?.migrant_to_nonmigrant_years || 5;
+
+    useEffect(() => {
+        setAccountDisplayName(auth?.user?.custom_display_name ?? auth?.user?.display_name ?? '');
+    }, [auth?.user?.custom_display_name, auth?.user?.display_name]);
+
+    const handleSaveDisplayName = async (e: React.FormEvent) => {
+        e.preventDefault();
+        const dnCheck = validateDisplayNameInput(accountDisplayName, {
+            allowReservedTitles: isInternalAccount,
+        });
+        if (dnCheck.error) {
+            setDialog({
+                isOpen: true,
+                variant: 'error',
+                title: 'Invalid Display Name',
+                message: dnCheck.error,
+            });
+            return;
+        }
+        setSavingAccountName(true);
+        try {
+            await api.patch('/api/auth/me/', { display_name: dnCheck.value });
+            await auth?.refreshUser();
+            setDialog({
+                isOpen: true,
+                variant: 'success',
+                title: 'Display Name Updated',
+                message: 'Your portal display name has been updated.',
+            });
+        } catch (err: unknown) {
+            setDialog({
+                isOpen: true,
+                variant: 'error',
+                title: 'Update Failed',
+                message: extractApiError(err, 'Unable to update your display name.'),
+            });
+        } finally {
+            setSavingAccountName(false);
+        }
+    };
 
     const alleyOptions = useMemo(
         () => mergeAlleyOptions(
@@ -346,8 +468,13 @@ export default function Profile() {
         const nextValue = value;
         setFormData(prev => {
             const next = { ...prev, [name]: nextValue };
-            if (name === 'employment_status' && nextValue === 'Unemployed') {
-                next.occupation = '';
+            if (name === 'employment_status') {
+                if (nextValue === 'Unemployed') {
+                    next.occupation = '';
+                }
+                if (nextValue !== 'Not in Labor Force') {
+                    next.not_in_labor_force_reason = '';
+                }
             }
             if (name === 'purok') {
                 const normalizedAlley = normalizeFormPurok(nextValue);
@@ -366,34 +493,111 @@ export default function Profile() {
         });
     };
 
-    const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-        const file = e.target.files?.[0];
-        if (!file) return;
-        const fileError = validateUploadedIdFile(file);
-        if (fileError) {
+    const resetAttachmentDraft = () => {
+        setNewIdFiles([]);
+        setRemovedAttachmentIds([]);
+        setClearLegacyId(false);
+    };
+
+    const getExistingAttachmentsForEditor = (isUpdateMode: boolean): ResidentAttachmentItem[] => {
+        if (!profile) return [];
+        if (isUpdateMode) {
+            const staged = profile.pending_attachments || [];
+            const verified = profile.attachments || [];
+            const combined = [...staged, ...verified];
+            if (verified.length === 0 && profile.id_picture) {
+                const isPdf = profile.id_picture.toLowerCase().split('?')[0].endsWith('.pdf');
+                combined.push({
+                    id: null,
+                    url: profile.id_picture,
+                    original_name: 'Verified ID on File',
+                    mime_type: isPdf ? 'application/pdf' : 'image/jpeg',
+                    file_size: 0,
+                    scope: 'APPROVED',
+                    is_pdf: isPdf,
+                    is_legacy: true,
+                });
+            }
+            return combined;
+        }
+        if (profile.pending_attachments && profile.pending_attachments.length > 0) {
+            return profile.pending_attachments;
+        }
+        if (profile.attachments && profile.attachments.length > 0) {
+            return profile.attachments;
+        }
+        const legacySrc = profile.pending_id_picture || profile.id_picture;
+        if (legacySrc) {
+            const isPdf = legacySrc.toLowerCase().split('?')[0].endsWith('.pdf');
+            return [
+                {
+                    id: null,
+                    url: legacySrc,
+                    original_name: 'Uploaded Valid ID',
+                    mime_type: isPdf ? 'application/pdf' : 'image/jpeg',
+                    file_size: 0,
+                    scope: profile.pending_id_picture ? 'PENDING' : 'APPROVED',
+                    is_pdf: isPdf,
+                    is_legacy: true,
+                },
+            ];
+        }
+        return [];
+    };
+
+    const handleToggleRemoveExistingAttachment = (att: ResidentAttachmentItem) => {
+        if (att.id !== null) {
+            const idVal = att.id;
+            setRemovedAttachmentIds(prev =>
+                prev.includes(idVal) ? prev.filter(id => id !== idVal) : [...prev, idVal]
+            );
+        } else {
+            setClearLegacyId(prev => !prev);
+        }
+    };
+
+    const handleCopyInvite = async (member: HouseholdMember) => {
+        const registerUrl = `${window.location.origin}/register`;
+        const inviteText = `Hi ${member.first_name}, you are already listed in our Barangay San Gabriel census record (${member.formatted_id}). Since you are 18 or older, please create your own resident portal account at ${registerUrl} using your exact full name and birthdate to link your record.`;
+        try {
+            await navigator.clipboard.writeText(inviteText);
+            setCopiedInviteId(member.id);
+            window.setTimeout(() => {
+                setCopiedInviteId(prev => (prev === member.id ? null : prev));
+            }, 2500);
+        } catch {
             setDialog({
                 isOpen: true,
-                variant: 'error',
-                title: 'Invalid File',
-                message: fileError,
+                variant: 'warning',
+                title: 'Copy Registration Invite',
+                message: inviteText,
             });
-            e.target.value = '';
-            return;
         }
-        if (idPreviewUrl && idPreviewUrl.startsWith('blob:')) {
-            URL.revokeObjectURL(idPreviewUrl);
-        }
-        setIdFile(file);
-        setIdPreviewUrl(URL.createObjectURL(file));
+    };
+
+    const openProfileUpdateEditor = (sourceProfile: UserProfileResponse) => {
+        const base = profileToForm(sourceProfile);
+        const shouldOverlayRejected =
+            sourceProfile.request_status === 'REJECTED' &&
+            sourceProfile.approval_type === 'UPDATE' &&
+            sourceProfile.pending_updates;
+        setFormData(
+            shouldOverlayRejected
+                ? mergePendingUpdatesIntoFields(base, sourceProfile.pending_updates, normalizeFormPurok)
+                : base
+        );
+        resetAttachmentDraft();
+        setIsEditingUpdate(true);
     };
 
     const buildFormDataPayload = (isUpdateRequest: boolean): FormData => {
         const payload = new FormData();
         Object.entries(formData).forEach(([key, val]) => {
-            if (isUpdateRequest && ['first_name', 'middle_name', 'last_name', 'suffix', 'birth_date', 'sex'].includes(key)) {
+            if (key === 'occupation' && formData.employment_status === 'Unemployed') {
+                payload.append(key, '');
                 return;
             }
-            if (key === 'occupation' && formData.employment_status === 'Unemployed') {
+            if (key === 'not_in_labor_force_reason' && formData.employment_status !== 'Not in Labor Force') {
                 payload.append(key, '');
                 return;
             }
@@ -402,8 +606,14 @@ export default function Profile() {
         if (isUpdateRequest) {
             payload.append('request_update', 'true');
         }
-        if (idFile) {
-            payload.append('id_picture', idFile);
+        newIdFiles.forEach(file => {
+            payload.append('id_documents', file);
+        });
+        if (removedAttachmentIds.length > 0) {
+            payload.append('remove_attachment_ids', JSON.stringify(removedAttachmentIds));
+        }
+        if (clearLegacyId) {
+            payload.append(isUpdateRequest ? 'clear_legacy_id_picture' : 'clear_id_picture', 'true');
         }
         return payload;
     };
@@ -417,8 +627,7 @@ export default function Profile() {
                 headers: { 'Content-Type': 'multipart/form-data' },
             });
             setProfile(res.data);
-            setIdFile(null);
-            setIdPreviewUrl(null);
+            resetAttachmentDraft();
             const isClaim = res.data?.approval_type === 'CLAIM';
             setDialog({
                 isOpen: true,
@@ -452,13 +661,16 @@ export default function Profile() {
             });
             return;
         }
-        const hasExistingId = Boolean(profile?.id_picture || profile?.pending_id_picture);
-        if (!idFile && !hasExistingId) {
+        const existingDocs = getExistingAttachmentsForEditor(false);
+        const retainedCount = existingDocs.filter(att =>
+            att.id !== null ? !removedAttachmentIds.includes(att.id) : !clearLegacyId
+        ).length;
+        if (newIdFiles.length === 0 && retainedCount === 0) {
             setDialog({
                 isOpen: true,
                 variant: 'warning',
-                title: 'Valid ID Required',
-                message: 'Please upload a photo of your Valid ID or Proof of Residency before submitting your registration.',
+                title: 'Valid ID / Document Required',
+                message: 'Please attach at least one Valid ID or Proof of Residency before submitting your registration.',
             });
             return;
         }
@@ -468,7 +680,7 @@ export default function Profile() {
             title: 'Submit Resident Profile?',
             message: (
                 <span>
-                    Please confirm that your Full Name (<strong>{formData.first_name} {formData.last_name}</strong>), Birthdate (<strong>{formData.birth_date}</strong>), and uploaded Valid ID are accurate. Your submission will be reviewed by the Barangay Admin and Punong Barangay.
+                    Please confirm that your Full Name (<strong>{formData.first_name} {formData.last_name}</strong>), Birthdate (<strong>{formData.birth_date}</strong>), and uploaded Valid ID / Documents are accurate. Your submission will be reviewed by the Barangay Admin and Punong Barangay.
                 </span>
             ),
             confirmText: 'Yes, Submit for Validation',
@@ -486,8 +698,7 @@ export default function Profile() {
             });
             setProfile(res.data);
             setIsEditingUpdate(false);
-            setIdFile(null);
-            setIdPreviewUrl(null);
+            resetAttachmentDraft();
             setDialog({
                 isOpen: true,
                 variant: 'success',
@@ -508,6 +719,24 @@ export default function Profile() {
 
     const handleUpdateRequestSubmit = (e: React.FormEvent) => {
         e.preventDefault();
+        if (!formData.first_name.trim() || !formData.last_name.trim() || !formData.birth_date) {
+            setDialog({
+                isOpen: true,
+                variant: 'warning',
+                title: 'Required Identity Fields',
+                message: 'First Name, Last Name, and Birth Date are required.',
+            });
+            return;
+        }
+        if (formData.birth_date > getLocalTodayIso()) {
+            setDialog({
+                isOpen: true,
+                variant: 'warning',
+                title: 'Invalid Birth Date',
+                message: 'Birth Date cannot be in the future.',
+            });
+            return;
+        }
         const phoneError = validateContactNumber(formData.contact_number, true);
         if (phoneError) {
             setDialog({
@@ -518,11 +747,29 @@ export default function Profile() {
             });
             return;
         }
+        const identityChanged = hasIdentityFieldsChanged(profile, formData);
+        if (identityChanged) {
+            const retainedPendingCount = (profile?.pending_attachments || []).filter(
+                (att) => att.id === null || !removedAttachmentIds.includes(att.id)
+            ).length;
+            if (retainedPendingCount + newIdFiles.length === 0) {
+                setDialog({
+                    isOpen: true,
+                    variant: 'warning',
+                    title: 'Supporting ID / Document Required',
+                    message:
+                        'Changing your legal name, birth date, or sex requires attaching at least one supporting document (e.g., Valid ID, Birth Certificate, or Marriage Certificate).',
+                });
+                return;
+            }
+        }
         setDialog({
             isOpen: true,
             variant: 'confirm',
             title: 'Submit Profile Update Request?',
-            message: 'Proposed updates to civil status, occupation, alley, household, or sectors require Admin validation and Punong Barangay approval before updating your official record.',
+            message: identityChanged
+                ? 'Your proposed changes (including legal name, birth date, or sex updates and supporting document) require Admin validation and Punong Barangay approval before updating your official record.'
+                : 'Your proposed RBI profile updates require Admin validation and Punong Barangay approval before updating your official record.',
             confirmText: 'Submit Update Request',
             onConfirm: executeProfileUpdateRequest,
         });
@@ -570,8 +817,7 @@ export default function Profile() {
         try {
             const res = await api.delete('/api/user/profile/');
             setProfile(res.data);
-            setIdFile(null);
-            setIdPreviewUrl(null);
+            resetAttachmentDraft();
             if (res.data.first_name) {
                 setFormData(profileToForm(res.data));
             } else {
@@ -635,6 +881,42 @@ export default function Profile() {
         });
     };
 
+    const confirmCancelOrDismissMemberUpdate = (member: HouseholdMember) => {
+        const memberName = `${member.first_name} ${member.last_name}`.trim();
+        const isRejectedUpdate = member.request_status === 'REJECTED';
+        setDialog({
+            isOpen: true,
+            variant: 'confirm',
+            title: isRejectedUpdate ? 'Dismiss Returned Update Notice?' : 'Withdraw Member Update Request?',
+            message: isRejectedUpdate
+                ? `This will clear the returned update notice for ${memberName} (${member.formatted_id}) while keeping their official record unchanged.`
+                : `This will withdraw the pending update request for ${memberName} (${member.formatted_id}). Their live census record remains intact.`,
+            confirmText: isRejectedUpdate ? 'Yes, Dismiss Notice' : 'Yes, Withdraw Request',
+            onConfirm: async () => {
+                setDialog(prev => ({ ...prev, loading: true }));
+                try {
+                    const res = await api.delete(`/api/user/profile/household-members/${member.id}/`);
+                    setProfile(res.data);
+                    setDialog({
+                        isOpen: true,
+                        variant: 'success',
+                        title: isRejectedUpdate ? 'Notice Dismissed' : 'Update Request Withdrawn',
+                        message: isRejectedUpdate
+                            ? `Returned update notice for ${memberName} has been dismissed.`
+                            : `Pending update request for ${memberName} has been withdrawn.`,
+                    });
+                } catch (err: unknown) {
+                    setDialog({
+                        isOpen: true,
+                        variant: 'error',
+                        title: 'Action Failed',
+                        message: extractApiError(err, 'Could not update the household member request status.'),
+                    });
+                }
+            },
+        });
+    };
+
     const isVerified = Boolean(profile?.is_verified_resident);
     const reqStatus = profile?.request_status || 'NONE';
     const appStatus = profile?.approval_status || 'UNLINKED';
@@ -642,6 +924,7 @@ export default function Profile() {
     const inputClass =
         'w-full border border-gray-300 rounded-md p-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-green-500';
     const labelClass = 'block text-xs font-bold text-gray-600 uppercase tracking-wider mb-1';
+    const pillBaseClass = 'inline-flex items-center justify-center text-center whitespace-nowrap';
 
     const renderVerificationStepper = () => {
         if (!profile || appStatus === 'UNLINKED') return null;
@@ -655,8 +938,8 @@ export default function Profile() {
         const step3Complete = isDone;
         const validatorName =
             profile.approval_type === 'UPDATE' || profile.approval_type === 'CLAIM'
-                ? profile.request_validated_by_username
-                : profile.validated_by_username;
+                ? formatDisplayNameOnly(profile.request_validated_by_display_name)
+                : formatDisplayNameOnly(profile.validated_by_display_name);
 
         return (
             <div className="bg-gray-50 border border-gray-200 rounded-xl p-4 mb-6">
@@ -690,7 +973,7 @@ export default function Profile() {
                         </p>
                         <p className="text-gray-600 mt-0.5">
                             {step2Complete
-                                ? `Validated by: ${validatorName || profile.validated_by_username || 'Admin'}`
+                                ? `Validated by: ${validatorName || formatDisplayNameOnly(profile.validated_by_display_name) || 'Admin'}`
                                 : isRejected
                                 ? 'Returned / Needs revision'
                                 : 'Awaiting Admin validation'}
@@ -710,7 +993,7 @@ export default function Profile() {
                         </p>
                         <p className="text-gray-600 mt-0.5">
                             {step3Complete
-                                ? `Approved by: ${profile.approved_by_username || 'Captain'}`
+                                ? `Approved by: ${formatDisplayNameOnly(profile.approved_by_display_name) || 'Captain'}`
                                 : isPendingApp
                                 ? 'Awaiting Punong Barangay approval'
                                 : isRejected
@@ -746,6 +1029,30 @@ export default function Profile() {
                         </select>
                     </div>
                     <div>
+                        <label className={labelClass}>Residing Since (Optional)</label>
+                        <input
+                            type="date"
+                            name="residency_start_date"
+                            max={getLocalTodayIso()}
+                            value={formData.residency_start_date}
+                            onChange={handleFieldChange}
+                            className={inputClass}
+                        />
+                        {(() => {
+                            const yrs = computeYearsOfResidency(formData.residency_start_date);
+                            if (yrs === null) return null;
+                            const eligiblePromo =
+                                formData.inhabitant_type.toUpperCase() === 'MIGRANT' &&
+                                yrs >= migrantThresholdYears;
+                            return (
+                                <p className={`text-[11px] mt-1 font-medium ${eligiblePromo ? 'text-emerald-700' : 'text-gray-500'}`}>
+                                    {yrs} {yrs === 1 ? 'year' : 'years'} in barangay
+                                    {eligiblePromo ? ` · Eligible for Non-Migrant promotion (>= ${migrantThresholdYears} yrs)` : ''}
+                                </p>
+                            );
+                        })()}
+                    </div>
+                    <div>
                         <label className={labelClass}>Citizenship *</label>
                         <input type="text" name="citizenship" value={formData.citizenship} onChange={handleFieldChange} required className={inputClass} />
                     </div>
@@ -759,28 +1066,34 @@ export default function Profile() {
                     </div>
                     <div>
                         <label className={labelClass}>Sex *</label>
-                        <select name="sex" value={formData.sex} onChange={handleFieldChange} required disabled={isUpdateMode} className={`${inputClass} ${isUpdateMode ? 'bg-gray-100 text-gray-500' : ''}`}>
+                        <select name="sex" value={formData.sex} onChange={handleFieldChange} required className={inputClass}>
                             {SEX_OPTIONS.map(opt => (
                                 <option key={opt} value={opt}>{opt}</option>
                             ))}
                         </select>
                     </div>
+                    <div className="md:col-span-3 flex items-end pb-2">
+                        <label className="flex items-center gap-2 cursor-pointer">
+                            <input type="checkbox" name="is_registered_voter" checked={formData.is_registered_voter} onChange={handleFieldChange} className="w-4 h-4 text-green-600 rounded" />
+                            <span className="text-sm font-medium text-gray-700">Registered Voter of Barangay San Gabriel</span>
+                        </label>
+                    </div>
 
                     <div>
                         <label className={labelClass}>Last Name *</label>
-                        <input type="text" name="last_name" value={formData.last_name} onChange={handleFieldChange} required disabled={isUpdateMode} className={`${inputClass} ${isUpdateMode ? 'bg-gray-100 text-gray-500' : ''}`} />
+                        <input type="text" name="last_name" value={formData.last_name} onChange={handleFieldChange} required className={inputClass} />
                     </div>
                     <div>
                         <label className={labelClass}>First Name *</label>
-                        <input type="text" name="first_name" value={formData.first_name} onChange={handleFieldChange} required disabled={isUpdateMode} className={`${inputClass} ${isUpdateMode ? 'bg-gray-100 text-gray-500' : ''}`} />
+                        <input type="text" name="first_name" value={formData.first_name} onChange={handleFieldChange} required className={inputClass} />
                     </div>
                     <div>
                         <label className={labelClass}>Middle Name</label>
-                        <input type="text" name="middle_name" value={formData.middle_name} onChange={handleFieldChange} disabled={isUpdateMode} className={`${inputClass} ${isUpdateMode ? 'bg-gray-100 text-gray-500' : ''}`} />
+                        <input type="text" name="middle_name" value={formData.middle_name} onChange={handleFieldChange} className={inputClass} />
                     </div>
                     <div>
                         <label className={labelClass}>Suffix</label>
-                        <input type="text" name="suffix" value={formData.suffix} onChange={handleFieldChange} placeholder="e.g. Jr, III" disabled={isUpdateMode} className={`${inputClass} ${isUpdateMode ? 'bg-gray-100 text-gray-500' : ''}`} />
+                        <input type="text" name="suffix" value={formData.suffix} onChange={handleFieldChange} placeholder="e.g. Jr, III" className={inputClass} />
                     </div>
 
                     <div className="md:col-span-2">
@@ -789,14 +1102,7 @@ export default function Profile() {
                     </div>
                     <div className="md:col-span-2">
                         <label className={labelClass}>Birth Date *</label>
-                        <input type="date" name="birth_date" value={formData.birth_date} onChange={handleFieldChange} required disabled={isUpdateMode} className={`${inputClass} ${isUpdateMode ? 'bg-gray-100 text-gray-500' : ''}`} />
-                    </div>
-
-                    <div className="md:col-span-4 flex items-center pt-1">
-                        <label className="flex items-center gap-2 cursor-pointer">
-                            <input type="checkbox" name="is_registered_voter" checked={formData.is_registered_voter} onChange={handleFieldChange} className="w-4 h-4 text-green-600 rounded" />
-                            <span className="text-sm font-medium text-gray-700">Registered Voter of Barangay San Gabriel</span>
-                        </label>
+                        <input type="date" name="birth_date" max={getLocalTodayIso()} value={formData.birth_date} onChange={handleFieldChange} required className={inputClass} />
                     </div>
                 </div>
             </div>
@@ -843,6 +1149,22 @@ export default function Profile() {
                             ))}
                         </select>
                     </div>
+                    {formData.employment_status === 'Not in Labor Force' && (
+                        <div>
+                            <label className={labelClass}>Not in Labor Force Reason (Optional)</label>
+                            <select
+                                name="not_in_labor_force_reason"
+                                value={formData.not_in_labor_force_reason}
+                                onChange={handleFieldChange}
+                                className={inputClass}
+                            >
+                                <option value="">-- Select Reason (Optional) --</option>
+                                {NOT_IN_LABOR_FORCE_REASON_OPTIONS.map(opt => (
+                                    <option key={opt.value} value={opt.value}>{opt.label}</option>
+                                ))}
+                            </select>
+                        </div>
+                    )}
                     <div className="md:col-span-2">
                         <label className={labelClass}>Highest Educational Attainment</label>
                         <input type="text" name="highest_education" value={formData.highest_education} onChange={handleFieldChange} placeholder="e.g. College Graduate, High School" className={inputClass} />
@@ -897,10 +1219,10 @@ export default function Profile() {
                         <div>
                             <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
                                 <label className="text-xs font-bold text-gray-600 uppercase">Link to Mapped Household (Optional)</label>
-                                <div className="flex items-center gap-2">
+                                <div className="flex flex-wrap items-center gap-2">
                                     {formData.purok && (
                                         <>
-                                            <span className="text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-green-100 text-green-800 border border-green-200">
+                                            <span className={`${pillBaseClass} text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-green-100 text-green-800 border border-green-200`}>
                                                 Filtered by {formData.purok}
                                             </span>
                                             <button
@@ -949,7 +1271,7 @@ export default function Profile() {
                             )}
 
                             <div className="relative">
-                                <div className="flex gap-2">
+                                <div className="flex gap-2 items-center">
                                     <input
                                         type="text"
                                         placeholder="Search by Alley (e.g. Alley 1), street address, or HH ID..."
@@ -959,12 +1281,12 @@ export default function Profile() {
                                             setHouseholdFilter(e.target.value);
                                             setHouseholdDropdownOpen(true);
                                         }}
-                                        className={inputClass}
+                                        className={`${inputClass} flex-1 min-w-0`}
                                     />
                                     <button
                                         type="button"
                                         onClick={() => setHouseholdDropdownOpen(prev => !prev)}
-                                        className="px-3 py-2 border border-gray-300 bg-white rounded-lg text-xs font-semibold text-gray-700 hover:bg-gray-100 shrink-0"
+                                        className="px-3 py-2 border border-gray-300 bg-white rounded-md text-xs sm:text-sm font-semibold text-gray-700 hover:bg-gray-100 shrink-0 inline-flex items-center justify-center whitespace-nowrap"
                                     >
                                         {householdDropdownOpen ? 'Hide List' : 'Browse'}
                                     </button>
@@ -1016,7 +1338,7 @@ export default function Profile() {
                                                                     {hh.formatted_id}
                                                                 </span>
                                                                 {hh.alley_summary && (
-                                                                    <span className="text-[11px] font-semibold px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800">
+                                                                    <span className={`${pillBaseClass} text-[11px] font-semibold px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800`}>
                                                                         {hh.alley_summary}
                                                                     </span>
                                                                 )}
@@ -1024,7 +1346,7 @@ export default function Profile() {
                                                             <p className="text-xs text-gray-700 mt-0.5 break-words">{hh.address}</p>
                                                         </div>
                                                         {typeof hh.member_count === 'number' && hh.member_count > 0 && (
-                                                            <span className="shrink-0 text-[11px] text-gray-500 bg-gray-100 px-2 py-0.5 rounded-full">
+                                                            <span className={`${pillBaseClass} shrink-0 text-[11px] text-gray-500 bg-gray-100 px-2 py-0.5 rounded-full`}>
                                                                 {hh.member_count} {hh.member_count === 1 ? 'member' : 'members'}
                                                             </span>
                                                         )}
@@ -1071,30 +1393,45 @@ export default function Profile() {
                 </div>
             </div>
 
-            <div>
-                <h3 className="text-sm font-bold text-gray-800 border-b border-gray-200 pb-2 mb-4 uppercase tracking-wide">
-                    6. Valid ID / Proof of Residency {isUpdateMode ? '(Optional Supporting Document)' : '*'}
-                </h3>
-                <div className="space-y-3">
-                    <input
-                        type="file"
-                        accept={ID_FILE_ACCEPT}
-                        onChange={handleFileChange}
-                        className="block w-full text-sm text-gray-600 file:mr-4 file:py-2 file:px-4 file:rounded-lg file:border-0 file:text-xs file:font-bold file:bg-green-50 file:text-green-700 hover:file:bg-green-100 cursor-pointer"
-                    />
-                    <p className="text-xs text-gray-500">
-                        Upload a clear image (JPG, PNG, or WEBP, max 10 MB) showing your name and Barangay San Gabriel address.
-                    </p>
-                    {(idPreviewUrl || profile?.pending_id_picture || profile?.id_picture) && (
-                        <div className="max-w-sm">
-                            <ProtectedImage
-                                src={idPreviewUrl || profile?.pending_id_picture || profile?.id_picture}
-                                alt="Uploaded Valid ID Preview"
-                            />
-                        </div>
-                    )}
-                </div>
-            </div>
+            {(() => {
+                const selfIdentityChanged = isUpdateMode && hasIdentityFieldsChanged(profile, formData);
+                return (
+                    <div>
+                        <h3 className="text-sm font-bold text-gray-800 border-b border-gray-200 pb-2 mb-4 uppercase tracking-wide">
+                            6. Valid ID / Proof of Residency Documents{' '}
+                            {!isUpdateMode
+                                ? '*'
+                                : selfIdentityChanged
+                                ? '(Required for Name, Birthdate, or Sex Changes) *'
+                                : '(Optional Supporting Documents)'}
+                        </h3>
+                        {selfIdentityChanged && (
+                            <div className="mb-3 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
+                                <strong>Supporting Document Required:</strong> Because you modified your legal name, birth date, or sex, attach at least one Valid ID or civil registry document before submitting.
+                            </div>
+                        )}
+                        <ResidentAttachmentsUploader
+                            existingAttachments={getExistingAttachmentsForEditor(isUpdateMode)}
+                            removedAttachmentIds={removedAttachmentIds}
+                            legacyRemoved={clearLegacyId}
+                            onToggleRemoveExisting={handleToggleRemoveExistingAttachment}
+                            newFiles={newIdFiles}
+                            onAddFiles={(files) => setNewIdFiles(prev => [...prev, ...files])}
+                            onRemoveNewFile={(idx) => setNewIdFiles(prev => prev.filter((_, i) => i !== idx))}
+                            onValidationError={(msg) =>
+                                setDialog({
+                                    isOpen: true,
+                                    variant: 'error',
+                                    title: 'Invalid File',
+                                    message: msg,
+                                })
+                            }
+                            required={!isUpdateMode || selfIdentityChanged}
+                            disabled={submitting}
+                        />
+                    </div>
+                );
+            })()}
 
             <div className="pt-4 border-t border-gray-200 flex flex-wrap justify-end gap-3">
                 {onCancel && (
@@ -1122,37 +1459,19 @@ export default function Profile() {
     );
 
     const statusBadge = () => {
-        if (isVerified) {
-            return (
-                <span className="px-3 py-1 bg-green-100 text-green-800 rounded-full text-xs font-bold border border-green-200">
-                    Verified Resident
-                </span>
-            );
-        }
-        if (appStatus === 'PENDING_VALIDATION') {
-            return (
-                <span className="px-3 py-1 bg-amber-100 text-amber-800 rounded-full text-xs font-bold border border-amber-200">
-                    Pending Admin Validation
-                </span>
-            );
-        }
-        if (appStatus === 'PENDING_APPROVAL') {
-            return (
-                <span className="px-3 py-1 bg-indigo-100 text-indigo-800 rounded-full text-xs font-bold border border-indigo-200">
-                    Pending Captain Approval
-                </span>
-            );
-        }
-        if (appStatus === 'REJECTED') {
-            return (
-                <span className="px-3 py-1 bg-red-100 text-red-800 rounded-full text-xs font-bold border border-red-200">
-                    Returned for Revision
-                </span>
-            );
-        }
+        const badge = isVerified
+            ? { label: 'Verified Resident', tone: 'bg-green-100 text-green-800 border-green-200' }
+            : appStatus === 'PENDING_VALIDATION'
+            ? { label: 'Pending Admin Validation', tone: 'bg-amber-100 text-amber-800 border-amber-200' }
+            : appStatus === 'PENDING_APPROVAL'
+            ? { label: 'Pending Captain Approval', tone: 'bg-indigo-100 text-indigo-800 border-indigo-200' }
+            : appStatus === 'REJECTED'
+            ? { label: 'Returned for Revision', tone: 'bg-red-100 text-red-800 border-red-200' }
+            : { label: 'Unlinked Account', tone: 'bg-gray-100 text-gray-700 border-gray-200' };
+
         return (
-            <span className="px-3 py-1 bg-gray-100 text-gray-700 rounded-full text-xs font-bold border border-gray-200">
-                Unlinked Account
+            <span className={`${pillBaseClass} shrink-0 px-3 py-1.5 rounded-full text-xs font-bold leading-none border ${badge.tone}`}>
+                {badge.label}
             </span>
         );
     };
@@ -1163,21 +1482,70 @@ export default function Profile() {
                 <main className="flex-1 w-full overflow-y-auto p-3.5 sm:p-6 md:p-8 bg-[#f4f7fa]">
                     <div className="max-w-4xl mx-auto bg-white border border-gray-200 rounded-xl shadow-sm p-4 sm:p-6 md:p-8">
                         <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 mb-6 border-b border-gray-200 pb-4">
-                            <div>
-                                <div className="flex flex-wrap items-center gap-2.5 mb-1">
-                                    <h1 className="text-2xl font-bold text-gray-900">My Profile &amp; Household</h1>
-                                    {profile?.formatted_id && (
-                                        <span className="px-2.5 py-0.5 rounded-md bg-gray-900 text-white text-xs font-bold font-mono">
-                                            {profile.formatted_id}
-                                        </span>
-                                    )}
+                                <div className="min-w-0 flex-1">
+                                    <div className="flex flex-wrap items-center gap-2.5 mb-1">
+                                        <h1 className="text-2xl font-bold text-gray-900">
+                                            {isInternalAccount ? 'Account Settings & Identity' : 'My Profile & Household'}
+                                        </h1>
+                                        {profile?.formatted_id && (
+                                            <span className={`${pillBaseClass} shrink-0 px-2.5 py-0.5 rounded-md bg-gray-900 text-white text-xs font-bold font-mono`}>
+                                                {profile.formatted_id}
+                                            </span>
+                                        )}
+                                    </div>
+                                    <p className="text-gray-500 text-sm">
+                                        {isInternalAccount
+                                            ? 'Manage how your portal display name appears across records, logs, and announcements.'
+                                            : 'Manage your portal display name, official Barangay San Gabriel RBI registry record, and household link.'}
+                                    </p>
                                 </div>
-                                <p className="text-gray-500 text-sm">
-                                    Manage your official Barangay San Gabriel RBI registry record and household link.
-                                </p>
+                                {(!isInternalAccount || appStatus !== 'UNLINKED') && statusBadge()}
                             </div>
-                            {statusBadge()}
-                        </div>
+
+                            {auth?.user && (
+                                <form
+                                    onSubmit={handleSaveDisplayName}
+                                    className="mb-6 bg-gray-50 border border-gray-200 rounded-xl p-4 sm:p-5 space-y-3"
+                                >
+                                    <div className="flex flex-wrap items-center justify-between gap-2">
+                                        <div className="min-w-0 flex-1">
+                                            <h2 className="text-sm font-bold text-gray-900 uppercase tracking-wide">
+                                                Account Identity
+                                            </h2>
+                                            <p className="text-xs text-gray-500 mt-0.5">
+                                                Your login handle (<span className="font-mono font-semibold text-gray-700">@{auth.user.username}</span>) is permanent; your Display Name updates how your name appears in the portal.
+                                            </p>
+                                        </div>
+                                        <span className={`${pillBaseClass} shrink-0 px-2.5 py-1 rounded-full text-[11px] font-bold leading-none bg-green-100 text-green-800 border border-green-200`}>
+                                            {accountRoleLabel}
+                                        </span>
+                                    </div>
+                                    <div>
+                                        <label htmlFor="portal-display-name" className={labelClass}>Portal Display Name (Optional)</label>
+                                        <div className="grid grid-cols-1 sm:grid-cols-[minmax(0,1fr)_auto] gap-x-3 gap-y-1.5 items-center">
+                                            <input
+                                                id="portal-display-name"
+                                                type="text"
+                                                maxLength={DISPLAY_NAME_MAX_LENGTH}
+                                                placeholder={auth.user.username || 'Enter display name'}
+                                                value={accountDisplayName}
+                                                onChange={(e) => setAccountDisplayName(e.target.value)}
+                                                className={`${inputClass} sm:col-start-1 sm:row-start-1`}
+                                            />
+                                            <p className="text-[11px] text-gray-500 sm:col-start-1 sm:row-start-2">
+                                                {DISPLAY_NAME_MIN_LENGTH}–{DISPLAY_NAME_MAX_LENGTH} characters
+                                            </p>
+                                            <button
+                                                type="submit"
+                                                disabled={savingAccountName}
+                                                className="mt-1 sm:mt-0 sm:col-start-2 sm:row-start-1 px-4 py-2 border border-transparent bg-green-600 hover:bg-green-700 text-white text-sm font-semibold rounded-md shadow-sm transition-colors disabled:opacity-50 shrink-0 inline-flex items-center justify-center whitespace-nowrap"
+                                            >
+                                                {savingAccountName ? 'Saving...' : 'Save Display Name'}
+                                            </button>
+                                        </div>
+                                    </div>
+                                </form>
+                            )}
 
                         {loading ? (
                             <div className="text-gray-500 text-center py-12 font-medium">Loading your profile...</div>
@@ -1191,7 +1559,7 @@ export default function Profile() {
 
                                 {reqStatus === 'REJECTED' && (
                                     <div className="mb-6 p-4 sm:p-5 bg-red-50 border border-red-200 rounded-xl flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
-                                        <div>
+                                        <div className="min-w-0 flex-1">
                                             <h3 className="text-sm font-bold text-red-900 uppercase tracking-wide">
                                                 Submission Returned ({profile.approval_type})
                                             </h3>
@@ -1210,7 +1578,7 @@ export default function Profile() {
                                                     isVerified ? 'Dismiss Notice' : 'Yes, Cancel Submission'
                                                 )
                                             }
-                                            className="px-3.5 py-2 bg-white border border-red-300 text-red-700 text-xs font-bold rounded-lg hover:bg-red-100 shrink-0"
+                                            className="px-3.5 py-2 bg-white border border-red-300 text-red-700 text-xs font-bold rounded-lg hover:bg-red-100 shrink-0 inline-flex items-center justify-center whitespace-nowrap"
                                         >
                                             {isVerified ? 'Dismiss Notice' : 'Cancel & Start Over'}
                                         </button>
@@ -1218,7 +1586,7 @@ export default function Profile() {
                                 )}
 
                                 {/* STATE A: UNLINKED OR RETURNED REGISTRATION / CLAIM FORM */}
-                                {!isVerified && (appStatus === 'UNLINKED' || appStatus === 'REJECTED') && (
+                                {(!isInternalAccount || appStatus !== 'UNLINKED') && !isVerified && (appStatus === 'UNLINKED' || appStatus === 'REJECTED') && (
                                     renderRbiFormFields(false, handleSubmitRegistration)
                                 )}
 
@@ -1227,7 +1595,7 @@ export default function Profile() {
                                     <div className="space-y-6">
                                         <div className="p-5 bg-gray-50 rounded-xl border border-gray-200">
                                             <div className="flex flex-wrap justify-between items-center gap-2 mb-4 border-b border-gray-200 pb-3">
-                                                <div>
+                                                <div className="min-w-0 flex-1">
                                                     <h3 className="text-sm font-bold text-gray-900 uppercase tracking-wider">
                                                         Submitted Information (Locked Pending Verification)
                                                     </h3>
@@ -1281,11 +1649,36 @@ export default function Profile() {
                                                     <span className="block text-xs font-bold text-gray-500 uppercase">Household Notes</span>
                                                     <span className="font-semibold text-gray-900">{profile.household_notes || '—'}</span>
                                                 </div>
+                                                <div>
+                                                    <span className="block text-xs font-bold text-gray-500 uppercase">Residing Since</span>
+                                                    <span className="font-semibold text-gray-900">
+                                                        {profile.residency_start_date
+                                                            ? `${profile.residency_start_date}${profile.years_of_residency !== null && profile.years_of_residency !== undefined ? ` (${profile.years_of_residency} yrs)` : ''}`
+                                                            : '—'}
+                                                    </span>
+                                                </div>
+                                                <div>
+                                                    <span className="block text-xs font-bold text-gray-500 uppercase">Employment Status</span>
+                                                    <span className="font-semibold text-gray-900">
+                                                        {profile.employment_status || '—'}
+                                                        {profile.employment_status === 'Not in Labor Force' && profile.not_in_labor_force_reason
+                                                            ? ` (${profile.not_in_labor_force_reason})`
+                                                            : ''}
+                                                    </span>
+                                                </div>
                                             </div>
 
-                                            <div className="mt-5 pt-4 border-t border-gray-200 max-w-sm">
-                                                <span className="block text-xs font-bold text-gray-500 uppercase mb-2">Uploaded Valid ID</span>
-                                                <ProtectedImage src={profile.pending_id_picture || profile.id_picture} alt="Submitted Valid ID" />
+                                            <div className="mt-5 pt-4 border-t border-gray-200">
+                                                <span className="block text-xs font-bold text-gray-500 uppercase mb-2">Uploaded Valid ID / Documents</span>
+                                                <ProtectedAttachmentGallery
+                                                    attachments={
+                                                        (profile.pending_attachments?.length ?? 0) > 0
+                                                            ? profile.pending_attachments
+                                                            : profile.attachments
+                                                    }
+                                                    fallbackSrc={profile.pending_id_picture || profile.id_picture}
+                                                    emptyText="No ID or proof of residency attached."
+                                                />
                                             </div>
                                         </div>
                                     </div>
@@ -1298,7 +1691,7 @@ export default function Profile() {
                                             <div className="flex gap-2">
                                                 <button
                                                     type="button"
-                                                    onClick={() => { setVerifiedTab('profile'); setIsEditingUpdate(false); }}
+                                                    onClick={() => { setVerifiedTab('profile'); setIsEditingUpdate(false); resetAttachmentDraft(); }}
                                                     className={`py-2 px-4 text-sm font-bold border-b-2 transition-colors ${
                                                         verifiedTab === 'profile'
                                                             ? 'border-green-600 text-green-700'
@@ -1309,7 +1702,7 @@ export default function Profile() {
                                                 </button>
                                                 <button
                                                     type="button"
-                                                    onClick={() => { setVerifiedTab('household'); setIsEditingUpdate(false); }}
+                                                    onClick={() => { setVerifiedTab('household'); setIsEditingUpdate(false); resetAttachmentDraft(); }}
                                                     className={`py-2 px-4 text-sm font-bold border-b-2 transition-colors ${
                                                         verifiedTab === 'household'
                                                             ? 'border-green-600 text-green-700'
@@ -1323,13 +1716,12 @@ export default function Profile() {
                                             {verifiedTab === 'profile' && !isEditingUpdate && reqStatus !== 'PENDING_VALIDATION' && reqStatus !== 'PENDING_APPROVAL' && (
                                                 <button
                                                     type="button"
-                                                    onClick={() => {
-                                                        setFormData(profileToForm(profile));
-                                                        setIsEditingUpdate(true);
-                                                    }}
+                                                    onClick={() => openProfileUpdateEditor(profile)}
                                                     className="px-4 py-1.5 bg-green-50 text-green-700 border border-green-200 rounded-lg text-xs font-bold hover:bg-green-100 transition-colors"
                                                 >
-                                                    Request Profile Update
+                                                    {reqStatus === 'REJECTED' && profile.approval_type === 'UPDATE'
+                                                        ? 'Edit & Resubmit Profile Update'
+                                                        : 'Request Profile Update'}
                                                 </button>
                                             )}
                                         </div>
@@ -1342,7 +1734,7 @@ export default function Profile() {
                                                             Verified Barangay Census Record
                                                         </h3>
                                                         <div className="text-xs text-gray-600">
-                                                            Validated by <span className="font-bold text-gray-900">{profile.validated_by_username || 'Admin'}</span> &middot; Approved by <span className="font-bold text-gray-900">{profile.approved_by_username || 'Captain'}</span>
+                                                            Validated by <span className="font-bold text-gray-900">{formatDisplayNameOnly(profile.validated_by_display_name) || 'Admin'}</span> &middot; Approved by <span className="font-bold text-gray-900">{formatDisplayNameOnly(profile.approved_by_display_name) || 'Captain'}</span>
                                                         </div>
                                                     </div>
 
@@ -1360,6 +1752,14 @@ export default function Profile() {
                                                         <div>
                                                             <label className="block text-xs font-bold text-gray-500 uppercase">Inhabitant Type</label>
                                                             <p className="mt-0.5 font-semibold text-gray-900">{profile.inhabitant_type || 'NON-MIGRANT'}</p>
+                                                        </div>
+                                                        <div>
+                                                            <label className="block text-xs font-bold text-gray-500 uppercase">Residing Since &amp; Duration</label>
+                                                            <p className="mt-0.5 font-semibold text-gray-900">
+                                                                {profile.residency_start_date
+                                                                    ? `${profile.residency_start_date}${profile.years_of_residency !== null && profile.years_of_residency !== undefined ? ` (${profile.years_of_residency} yrs)` : ''}`
+                                                                    : '—'}
+                                                            </p>
                                                         </div>
                                                         <div>
                                                             <label className="block text-xs font-bold text-gray-500 uppercase">Birth Date</label>
@@ -1388,7 +1788,10 @@ export default function Profile() {
                                                         <div>
                                                             <label className="block text-xs font-bold text-gray-500 uppercase">Occupation &amp; Employment</label>
                                                             <p className="mt-0.5 font-semibold text-gray-900">
-                                                                {profile.occupation || '—'} {profile.employment_status ? `(${profile.employment_status})` : ''}
+                                                                {profile.occupation || '—'}{' '}
+                                                                {profile.employment_status
+                                                                    ? `(${profile.employment_status}${profile.employment_status === 'Not in Labor Force' && profile.not_in_labor_force_reason ? ` — ${profile.not_in_labor_force_reason}` : ''})`
+                                                                    : ''}
                                                             </p>
                                                         </div>
                                                         <div>
@@ -1404,21 +1807,38 @@ export default function Profile() {
                                                     </div>
 
                                                     <div className="mt-4 pt-4 border-t border-gray-200 flex flex-wrap gap-1.5">
-                                                        {profile.is_4ps_beneficiary && <span className="bg-purple-100 text-purple-800 px-2.5 py-0.5 rounded text-xs font-bold">4Ps Beneficiary</span>}
-                                                        {profile.is_senior_citizen && <span className="bg-orange-100 text-orange-800 px-2.5 py-0.5 rounded text-xs font-bold">Senior Citizen</span>}
-                                                        {profile.is_pwd && <span className="bg-blue-100 text-blue-800 px-2.5 py-0.5 rounded text-xs font-bold">PWD</span>}
-                                                        {profile.is_solo_parent && <span className="bg-pink-100 text-pink-800 px-2.5 py-0.5 rounded text-xs font-bold">Solo Parent</span>}
-                                                        {profile.is_indigenous && <span className="bg-yellow-100 text-yellow-800 px-2.5 py-0.5 rounded text-xs font-bold">Indigenous (IP)</span>}
-                                                        {profile.is_ofw && <span className="bg-cyan-100 text-cyan-800 px-2.5 py-0.5 rounded text-xs font-bold">OFW</span>}
-                                                        {profile.is_out_of_school && <span className="bg-red-100 text-red-800 px-2.5 py-0.5 rounded text-xs font-bold">Out of School</span>}
+                                                        {profile.is_4ps_beneficiary && <span className={`${pillBaseClass} bg-purple-100 text-purple-800 px-2.5 py-0.5 rounded text-xs font-bold`}>4Ps Beneficiary</span>}
+                                                        {profile.is_senior_citizen && <span className={`${pillBaseClass} bg-orange-100 text-orange-800 px-2.5 py-0.5 rounded text-xs font-bold`}>Senior Citizen</span>}
+                                                        {profile.is_pwd && <span className={`${pillBaseClass} bg-blue-100 text-blue-800 px-2.5 py-0.5 rounded text-xs font-bold`}>PWD</span>}
+                                                        {profile.is_solo_parent && <span className={`${pillBaseClass} bg-pink-100 text-pink-800 px-2.5 py-0.5 rounded text-xs font-bold`}>Solo Parent</span>}
+                                                        {profile.is_indigenous && <span className={`${pillBaseClass} bg-yellow-100 text-yellow-800 px-2.5 py-0.5 rounded text-xs font-bold`}>Indigenous (IP)</span>}
+                                                        {profile.is_ofw && <span className={`${pillBaseClass} bg-cyan-100 text-cyan-800 px-2.5 py-0.5 rounded text-xs font-bold`}>OFW</span>}
+                                                        {profile.is_out_of_school && <span className={`${pillBaseClass} bg-red-100 text-red-800 px-2.5 py-0.5 rounded text-xs font-bold`}>Out of School</span>}
                                                     </div>
 
-                                                    {profile.id_picture && (
-                                                        <div className="mt-4 pt-4 border-t border-gray-200 max-w-xs">
-                                                            <span className="block text-xs font-bold text-gray-500 uppercase mb-2">Verified ID on File</span>
-                                                            <ProtectedImage src={profile.id_picture} alt="Verified Resident ID" />
+                                                    {((profile.attachments?.length ?? 0) > 0 || profile.id_picture) && (
+                                                        <div className="mt-4 pt-4 border-t border-gray-200">
+                                                            <span className="block text-xs font-bold text-gray-500 uppercase mb-2">Verified ID / Documents on File</span>
+                                                            <ProtectedAttachmentGallery
+                                                                attachments={profile.attachments}
+                                                                fallbackSrc={profile.id_picture}
+                                                                compact
+                                                            />
                                                         </div>
                                                     )}
+                                                    {(reqStatus === 'PENDING_VALIDATION' || reqStatus === 'PENDING_APPROVAL') &&
+                                                        ((profile.pending_attachments?.length ?? 0) > 0 || profile.pending_id_picture) && (
+                                                            <div className="mt-4 pt-4 border-t border-amber-200 bg-amber-50/40 rounded-lg p-3">
+                                                                <span className="block text-xs font-bold text-amber-800 uppercase mb-2">
+                                                                    Pending Update Supporting Documents
+                                                                </span>
+                                                                <ProtectedAttachmentGallery
+                                                                    attachments={profile.pending_attachments}
+                                                                    fallbackSrc={profile.pending_id_picture}
+                                                                    compact
+                                                                />
+                                                            </div>
+                                                        )}
                                                 </div>
 
                                                 <form onSubmit={handleDirectContactSave} className="pt-4 border-t border-gray-200 space-y-4">
@@ -1460,17 +1880,74 @@ export default function Profile() {
                                         )}
 
                                         {verifiedTab === 'profile' && isEditingUpdate && (
-                                            renderRbiFormFields(true, handleUpdateRequestSubmit, () => setIsEditingUpdate(false))
+                                            renderRbiFormFields(true, handleUpdateRequestSubmit, () => {
+                                                setIsEditingUpdate(false);
+                                                resetAttachmentDraft();
+                                            })
                                         )}
 
-                                        {verifiedTab === 'household' && (
+                                        {verifiedTab === 'household' && (() => {
+                                            const isVerifiedHead = isVerified && profile.relationship_to_head === 'Head';
+                                            const adultMembersNeedingAccount = isVerifiedHead && profile.household_details
+                                                ? profile.household_details.residents.filter(
+                                                    m => m.id !== profile.id && m.is_adult && !m.has_user_account && !m.has_pending_claim
+                                                )
+                                                : [];
+
+                                            return (
                                             <div className="space-y-5">
                                                 {profile.household_details ? (
                                                     <div className="space-y-5">
+                                                        {adultMembersNeedingAccount.length > 0 && (
+                                                            <div className="bg-amber-50 border border-amber-300 rounded-xl p-4 sm:p-5 space-y-3 shadow-xs">
+                                                                <div className="flex items-start gap-3">
+                                                                    <div className="p-2 rounded-lg bg-amber-100 text-amber-800 shrink-0">
+                                                                        <UserCheck className="w-5 h-5" />
+                                                                    </div>
+                                                                    <div className="min-w-0 flex-1">
+                                                                        <h3 className="text-sm font-bold text-amber-950">
+                                                                            Adult Household Members — Account Registration Needed
+                                                                        </h3>
+                                                                        <p className="text-xs text-amber-900 mt-1 leading-relaxed">
+                                                                            The following household {adultMembersNeedingAccount.length === 1 ? 'member is' : 'members are'} now 18 years or older and should register and verify their own barangay portal account so their profile links to their existing census record:
+                                                                        </p>
+                                                                    </div>
+                                                                </div>
+                                                                <div className="space-y-2 pl-0 sm:pl-12">
+                                                                    {adultMembersNeedingAccount.map(adult => {
+                                                                        const isCopied = copiedInviteId === adult.id;
+                                                                        return (
+                                                                            <div
+                                                                                key={adult.id}
+                                                                                className="flex flex-wrap items-center justify-between gap-2 bg-white border border-amber-200 rounded-lg px-3 py-2"
+                                                                            >
+                                                                                <div className="min-w-0">
+                                                                                    <span className="text-sm font-bold text-gray-900">
+                                                                                        {adult.first_name} {adult.middle_name ? `${adult.middle_name} ` : ''}{adult.last_name}{adult.suffix ? ` ${adult.suffix}` : ''}
+                                                                                    </span>
+                                                                                    <span className="ml-2 text-[11px] font-mono font-semibold text-gray-500">
+                                                                                        {adult.formatted_id} · {adult.relationship_to_head}
+                                                                                    </span>
+                                                                                </div>
+                                                                                <button
+                                                                                    type="button"
+                                                                                    onClick={() => handleCopyInvite(adult)}
+                                                                                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-bold bg-amber-600 text-white hover:bg-amber-700 transition-colors shrink-0"
+                                                                                >
+                                                                                    {isCopied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                                                                                    <span>{isCopied ? 'Invite Copied!' : 'Copy Registration Invite'}</span>
+                                                                                </button>
+                                                                            </div>
+                                                                        );
+                                                                    })}
+                                                                </div>
+                                                            </div>
+                                                        )}
+
                                                         <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-5">
                                                             <div className="flex flex-wrap justify-between items-start gap-3 mb-4">
-                                                                <div>
-                                                                    <span className="inline-block px-2.5 py-0.5 rounded bg-emerald-700 text-white text-xs font-bold font-mono mb-1.5">
+                                                                <div className="min-w-0 flex-1">
+                                                                    <span className={`${pillBaseClass} px-2.5 py-0.5 rounded bg-emerald-700 text-white text-xs font-bold font-mono mb-1.5`}>
                                                                         {profile.household_details.formatted_id}
                                                                     </span>
                                                                     <h3 className="text-lg font-bold text-emerald-950">
@@ -1481,20 +1958,21 @@ export default function Profile() {
                                                                     </p>
                                                                 </div>
                                                                 <div className="flex flex-wrap items-center gap-2 text-xs">
-                                                                    <span className="px-2.5 py-1 bg-white border border-emerald-200 rounded-lg font-semibold text-emerald-900">
+                                                                    <span className={`${pillBaseClass} px-2.5 py-1 bg-white border border-emerald-200 rounded-lg font-semibold text-emerald-900`}>
                                                                         {profile.household_details.housing_status || 'N/A'}
                                                                     </span>
-                                                                    <span className="px-2.5 py-1 bg-white border border-emerald-200 rounded-lg font-semibold text-emerald-900">
+                                                                    <span className={`${pillBaseClass} px-2.5 py-1 bg-white border border-emerald-200 rounded-lg font-semibold text-emerald-900`}>
                                                                         {profile.household_details.dwelling_type || 'N/A'}
                                                                     </span>
                                                                     {isVerified && profile.relationship_to_head === 'Head' && (
                                                                         <button
                                                                             type="button"
                                                                             onClick={() => {
+                                                                                setEditingApprovedMember(null);
                                                                                 setEditingMemberSubmission(null);
                                                                                 setIsMemberModalOpen(true);
                                                                             }}
-                                                                            className="px-3.5 py-1.5 bg-green-600 text-white rounded-lg font-bold hover:bg-green-700 transition-colors shadow-xs"
+                                                                            className="px-3.5 py-1.5 bg-green-600 text-white rounded-lg font-bold hover:bg-green-700 transition-colors shadow-xs inline-flex items-center justify-center whitespace-nowrap shrink-0"
                                                                         >
                                                                             + Add Household Member
                                                                         </button>
@@ -1504,41 +1982,227 @@ export default function Profile() {
 
                                                             <div className="bg-white rounded-lg border border-emerald-100 overflow-x-auto">
                                                                 <table className="w-full text-left text-sm">
-                                                                    <thead className="bg-gray-50 border-b border-gray-200 text-xs uppercase text-gray-500">
+                                                                    <thead className="bg-gray-50 border-b border-gray-200 text-xs uppercase text-gray-500 whitespace-nowrap">
                                                                         <tr>
                                                                             <th className="px-4 py-3">Resident ID</th>
                                                                             <th className="px-4 py-3">Member Name</th>
                                                                             <th className="px-4 py-3">Relationship</th>
                                                                             <th className="px-4 py-3">Sex</th>
                                                                             <th className="px-4 py-3">Civil Status</th>
+                                                                            {isVerifiedHead && <th className="px-4 py-3">Portal Account</th>}
+                                                                            {isVerifiedHead && <th className="px-4 py-3">Actions / Updates</th>}
                                                                         </tr>
                                                                     </thead>
                                                                     <tbody className="divide-y divide-gray-100">
-                                                                        {profile.household_details.residents.map(member => (
-                                                                            <tr key={member.id} className={member.id === profile.id ? 'bg-green-50/70' : ''}>
-                                                                                <td className="px-4 py-3 font-mono font-bold text-xs text-gray-800">
-                                                                                    {member.formatted_id}
-                                                                                </td>
-                                                                                <td className="px-4 py-3 font-semibold text-gray-900">
-                                                                                    {member.first_name} {member.last_name} {member.suffix}
-                                                                                    {member.id === profile.id && (
-                                                                                        <span className="ml-2 text-[10px] px-1.5 py-0.5 rounded bg-green-600 text-white font-bold uppercase">
-                                                                                            You
+                                                                        {profile.household_details.residents.map(member => {
+                                                                            const isSelfRow = member.id === profile.id;
+                                                                            const isMemberUpdate = member.approval_type === 'UPDATE';
+                                                                            const isUpdatePendingVal = isMemberUpdate && member.request_status === 'PENDING_VALIDATION';
+                                                                            const isUpdatePendingApp = isMemberUpdate && member.request_status === 'PENDING_APPROVAL';
+                                                                            const isUpdateRejected = isMemberUpdate && member.request_status === 'REJECTED';
+                                                                            const isOwnedByHead =
+                                                                                (Boolean(auth?.user?.username) && member.update_requested_by_username === auth?.user?.username) ||
+                                                                                (member.update_requested_by == null && !member.has_user_account);
+
+                                                                            return (
+                                                                                <tr key={member.id} className={isSelfRow ? 'bg-green-50/70' : ''}>
+                                                                                    <td className="px-4 py-3 font-mono font-bold text-xs text-gray-800 whitespace-nowrap">
+                                                                                        {member.formatted_id}
+                                                                                    </td>
+                                                                                    <td className="px-4 py-3 font-semibold text-gray-900 whitespace-nowrap">
+                                                                                        {member.first_name} {member.last_name} {member.suffix}
+                                                                                        {isSelfRow && (
+                                                                                            <span className={`${pillBaseClass} ml-2 text-[10px] px-1.5 py-0.5 rounded bg-green-600 text-white font-bold uppercase align-middle`}>
+                                                                                                You
+                                                                                            </span>
+                                                                                        )}
+                                                                                    </td>
+                                                                                    <td className="px-4 py-3">
+                                                                                        <span className={`${pillBaseClass} px-2 py-0.5 rounded text-xs font-bold ${member.relationship_to_head === 'Head' ? 'bg-emerald-100 text-emerald-800' : 'bg-gray-100 text-gray-700'}`}>
+                                                                                            {member.relationship_to_head}
                                                                                         </span>
+                                                                                    </td>
+                                                                                    <td className="px-4 py-3 text-gray-600">{member.sex}</td>
+                                                                                    <td className="px-4 py-3 text-gray-600">{member.civil_status}</td>
+                                                                                    {isVerifiedHead && (
+                                                                                        <td className="px-4 py-3 whitespace-nowrap">
+                                                                                            {member.has_user_account ? (
+                                                                                                <span className={`${pillBaseClass} px-2 py-0.5 rounded text-[11px] font-bold bg-green-100 text-green-800`}>
+                                                                                                    Account Active
+                                                                                                </span>
+                                                                                            ) : member.has_pending_claim ? (
+                                                                                                <span className={`${pillBaseClass} px-2 py-0.5 rounded text-[11px] font-bold bg-indigo-100 text-indigo-800`}>
+                                                                                                    Claim Pending
+                                                                                                </span>
+                                                                                            ) : member.is_adult ? (
+                                                                                                <span className={`${pillBaseClass} px-2 py-0.5 rounded text-[11px] font-bold bg-amber-100 text-amber-800 border border-amber-300`}>
+                                                                                                    Age 18+ · Register Account
+                                                                                                </span>
+                                                                                            ) : (
+                                                                                                <span className={`${pillBaseClass} px-2 py-0.5 rounded text-[11px] font-semibold bg-gray-100 text-gray-500`}>
+                                                                                                    Minor
+                                                                                                </span>
+                                                                                            )}
+                                                                                        </td>
                                                                                     )}
-                                                                                </td>
-                                                                                <td className="px-4 py-3">
-                                                                                    <span className={`px-2 py-0.5 rounded text-xs font-bold ${member.relationship_to_head === 'Head' ? 'bg-emerald-100 text-emerald-800' : 'bg-gray-100 text-gray-700'}`}>
-                                                                                        {member.relationship_to_head}
-                                                                                    </span>
-                                                                                </td>
-                                                                                <td className="px-4 py-3 text-gray-600">{member.sex}</td>
-                                                                                <td className="px-4 py-3 text-gray-600">{member.civil_status}</td>
-                                                                            </tr>
-                                                                        ))}
+                                                                                    {isVerifiedHead && (
+                                                                                        <td className="px-4 py-3 whitespace-nowrap">
+                                                                                            {isSelfRow ? (
+                                                                                                reqStatus === 'PENDING_VALIDATION' || reqStatus === 'PENDING_APPROVAL' ? (
+                                                                                                    <button
+                                                                                                        type="button"
+                                                                                                        onClick={() => setVerifiedTab('profile')}
+                                                                                                        className="px-2.5 py-1 rounded text-xs font-bold bg-amber-100 text-amber-800 hover:bg-amber-200 transition-colors"
+                                                                                                    >
+                                                                                                        View Self Update
+                                                                                                    </button>
+                                                                                                ) : (
+                                                                                                    <button
+                                                                                                        type="button"
+                                                                                                        onClick={() => {
+                                                                                                            setVerifiedTab('profile');
+                                                                                                            openProfileUpdateEditor(profile);
+                                                                                                        }}
+                                                                                                        className="px-2.5 py-1 rounded text-xs font-bold bg-green-50 text-green-700 border border-green-200 hover:bg-green-100 transition-colors"
+                                                                                                    >
+                                                                                                        Update My Profile
+                                                                                                    </button>
+                                                                                                )
+                                                                                            ) : member.has_pending_claim ? (
+                                                                                                <span className={`${pillBaseClass} px-2 py-0.5 rounded text-[11px] font-semibold bg-gray-100 text-gray-500`}>
+                                                                                                    Claim Under Review
+                                                                                                </span>
+                                                                                            ) : isUpdatePendingVal ? (
+                                                                                                <div className="flex items-center gap-1.5">
+                                                                                                    <span className={`${pillBaseClass} px-2 py-0.5 rounded text-[11px] font-bold bg-amber-100 text-amber-800`}>
+                                                                                                        {isOwnedByHead ? 'Update: Pending Validation' : 'Member Update Pending'}
+                                                                                                    </span>
+                                                                                                    {isOwnedByHead && (
+                                                                                                        <button
+                                                                                                            type="button"
+                                                                                                            onClick={() => confirmCancelOrDismissMemberUpdate(member)}
+                                                                                                            className="px-2 py-0.5 rounded text-[11px] font-bold border border-red-200 text-red-700 bg-white hover:bg-red-50 transition-colors"
+                                                                                                        >
+                                                                                                            Withdraw
+                                                                                                        </button>
+                                                                                                    )}
+                                                                                                </div>
+                                                                                            ) : isUpdatePendingApp ? (
+                                                                                                <span className={`${pillBaseClass} px-2 py-0.5 rounded text-[11px] font-bold bg-indigo-100 text-indigo-800`}>
+                                                                                                    {isOwnedByHead ? 'Update: Pending Approval' : 'Member Update Pending'}
+                                                                                                </span>
+                                                                                            ) : isUpdateRejected && isOwnedByHead ? (
+                                                                                                <div className="flex items-center gap-1.5">
+                                                                                                    <span className={`${pillBaseClass} px-2 py-0.5 rounded text-[11px] font-bold bg-red-100 text-red-800`}>
+                                                                                                        Returned
+                                                                                                    </span>
+                                                                                                    <button
+                                                                                                        type="button"
+                                                                                                        onClick={() => {
+                                                                                                            setEditingMemberSubmission(null);
+                                                                                                            setEditingApprovedMember(member);
+                                                                                                            setIsMemberModalOpen(true);
+                                                                                                        }}
+                                                                                                        className="px-2.5 py-1 rounded text-xs font-bold bg-green-600 text-white hover:bg-green-700 transition-colors"
+                                                                                                    >
+                                                                                                        Edit &amp; Resubmit
+                                                                                                    </button>
+                                                                                                    <button
+                                                                                                        type="button"
+                                                                                                        onClick={() => confirmCancelOrDismissMemberUpdate(member)}
+                                                                                                        className="px-2 py-1 rounded text-xs font-bold bg-white border border-red-300 text-red-700 hover:bg-red-50 transition-colors"
+                                                                                                    >
+                                                                                                        Dismiss
+                                                                                                    </button>
+                                                                                                </div>
+                                                                                            ) : (
+                                                                                                <button
+                                                                                                    type="button"
+                                                                                                    onClick={() => {
+                                                                                                        setEditingMemberSubmission(null);
+                                                                                                        setEditingApprovedMember(member);
+                                                                                                        setIsMemberModalOpen(true);
+                                                                                                    }}
+                                                                                                    className="px-2.5 py-1 rounded text-xs font-bold bg-green-50 text-green-700 border border-green-200 hover:bg-green-100 transition-colors"
+                                                                                                >
+                                                                                                    Request Update
+                                                                                                </button>
+                                                                                            )}
+                                                                                        </td>
+                                                                                    )}
+                                                                                </tr>
+                                                                            );
+                                                                        })}
                                                                     </tbody>
                                                                 </table>
                                                             </div>
+                                                            {isVerifiedHead && (() => {
+                                                                const memberUpdateItems = profile.household_details.residents.filter(
+                                                                    (m) =>
+                                                                        m.id !== profile.id &&
+                                                                        m.approval_type === 'UPDATE' &&
+                                                                        ['PENDING_VALIDATION', 'PENDING_APPROVAL', 'REJECTED'].includes(m.request_status || '') &&
+                                                                        ((Boolean(auth?.user?.username) && m.update_requested_by_username === auth?.user?.username) || (m.update_requested_by == null && !m.has_user_account))
+                                                                );
+                                                                if (memberUpdateItems.length === 0) return null;
+                                                                return (
+                                                                    <div className="bg-white rounded-lg border border-gray-200 p-4 space-y-2.5">
+                                                                        <h4 className="text-xs font-bold uppercase tracking-wider text-gray-600">
+                                                                            Household Member Update Requests ({memberUpdateItems.length})
+                                                                        </h4>
+                                                                        <div className="space-y-2">
+                                                                            {memberUpdateItems.map((m) => (
+                                                                                <div
+                                                                                    key={`upd-${m.id}`}
+                                                                                    className={`p-3 rounded-lg border flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs ${
+                                                                                        m.request_status === 'REJECTED'
+                                                                                            ? 'bg-red-50 border-red-200'
+                                                                                            : m.request_status === 'PENDING_APPROVAL'
+                                                                                            ? 'bg-indigo-50 border-indigo-200'
+                                                                                            : 'bg-amber-50 border-amber-200'
+                                                                                    }`}
+                                                                                >
+                                                                                    <div className="space-y-0.5">
+                                                                                        <p className="font-bold text-gray-900">
+                                                                                            {m.first_name} {m.last_name}{' '}
+                                                                                            <span className="font-mono text-gray-600">({m.formatted_id})</span>
+                                                                                        </p>
+                                                                                        {m.request_status === 'REJECTED' && m.rejection_reason && (
+                                                                                            <p className="text-red-800 font-medium">
+                                                                                                Return Reason: {m.rejection_reason}
+                                                                                            </p>
+                                                                                        )}
+                                                                                    </div>
+                                                                                    <div className="flex items-center gap-2 shrink-0">
+                                                                                        {m.request_status === 'REJECTED' && (
+                                                                                            <button
+                                                                                                type="button"
+                                                                                                onClick={() => {
+                                                                                                    setEditingMemberSubmission(null);
+                                                                                                    setEditingApprovedMember(m);
+                                                                                                    setIsMemberModalOpen(true);
+                                                                                                }}
+                                                                                                className="px-2.5 py-1 rounded font-bold bg-green-600 text-white hover:bg-green-700"
+                                                                                            >
+                                                                                                Edit &amp; Resubmit
+                                                                                            </button>
+                                                                                        )}
+                                                                                        {(m.request_status === 'PENDING_VALIDATION' || m.request_status === 'REJECTED') && (
+                                                                                            <button
+                                                                                                type="button"
+                                                                                                onClick={() => confirmCancelOrDismissMemberUpdate(m)}
+                                                                                                className="px-2.5 py-1 rounded font-bold bg-white border border-red-300 text-red-700 hover:bg-red-100"
+                                                                                            >
+                                                                                                {m.request_status === 'REJECTED' ? 'Dismiss' : 'Withdraw'}
+                                                                                            </button>
+                                                                                        )}
+                                                                                    </div>
+                                                                                </div>
+                                                                            ))}
+                                                                        </div>
+                                                                    </div>
+                                                                );
+                                                            })()}
                                                         </div>
                                                     </div>
                                                 ) : (
@@ -1598,19 +2262,19 @@ export default function Profile() {
                                                                                     : 'border-amber-200 bg-amber-50/60'
                                                                             }`}
                                                                         >
-                                                                            <div className="space-y-1 min-w-0">
+                                                                            <div className="space-y-1 min-w-0 flex-1">
                                                                                 <div className="flex flex-wrap items-center gap-2">
-                                                                                    <span className="px-2 py-0.5 rounded bg-gray-900 text-white text-[11px] font-bold font-mono">
+                                                                                    <span className={`${pillBaseClass} shrink-0 px-2 py-0.5 rounded bg-gray-900 text-white text-[11px] font-bold font-mono`}>
                                                                                         {sub.formatted_id || `RES-${sub.id}`}
                                                                                     </span>
                                                                                     <span className="font-bold text-sm text-gray-900">
                                                                                         {sub.first_name} {sub.middle_name} {sub.last_name} {sub.suffix}
                                                                                     </span>
-                                                                                    <span className="px-2 py-0.5 rounded bg-white border border-gray-200 text-xs font-semibold text-gray-700">
+                                                                                    <span className={`${pillBaseClass} shrink-0 px-2 py-0.5 rounded bg-white border border-gray-200 text-xs font-semibold text-gray-700`}>
                                                                                         {sub.relationship_to_head}
                                                                                     </span>
                                                                                     <span
-                                                                                        className={`px-2 py-0.5 rounded-full text-[11px] font-bold ${
+                                                                                        className={`inline-flex items-center justify-center text-center px-2.5 py-0.5 rounded-full text-[11px] font-bold ${
                                                                                             isSubRejected
                                                                                                 ? 'bg-red-100 text-red-800 border border-red-200'
                                                                                                 : sub.request_status === 'PENDING_APPROVAL'
@@ -1621,7 +2285,7 @@ export default function Profile() {
                                                                                         {isSubRejected
                                                                                             ? 'Returned — Needs Revision'
                                                                                             : sub.request_status === 'PENDING_APPROVAL'
-                                                                                            ? `Validated${sub.validated_by_username ? ` by ${sub.validated_by_username}` : ''} • Awaiting Captain Approval`
+                                                                                            ? `Validated${formatDisplayNameOnly(sub.validated_by_display_name) ? ` by ${formatDisplayNameOnly(sub.validated_by_display_name)}` : ''} • Awaiting Captain Approval`
                                                                                             : 'Pending Admin Validation'}
                                                                                     </span>
                                                                                 </div>
@@ -1642,6 +2306,7 @@ export default function Profile() {
                                                                                         type="button"
                                                                                         disabled={!canManageHeadResubmit}
                                                                                         onClick={() => {
+                                                                                            setEditingApprovedMember(null);
                                                                                             setEditingMemberSubmission(sub);
                                                                                             setIsMemberModalOpen(true);
                                                                                         }}
@@ -1669,7 +2334,8 @@ export default function Profile() {
                                                     );
                                                 })()}
                                             </div>
-                                        )}
+                                            );
+                                        })()}
                                     </div>
                                 )}
                             </div>
@@ -1686,21 +2352,43 @@ export default function Profile() {
                     householdPurok={profile.household_details.purok}
                     headPurok={profile.purok}
                     initialSubmission={editingMemberSubmission}
+                    targetMember={editingApprovedMember}
                     onClose={() => {
                         setIsMemberModalOpen(false);
                         setEditingMemberSubmission(null);
+                        setEditingApprovedMember(null);
                     }}
-                    onSuccess={(updatedProfile, isResubmit) => {
+                    onSuccess={(updatedProfile, actionKind: MemberModalActionKind) => {
                         setProfile(updatedProfile as UserProfileResponse);
                         setIsMemberModalOpen(false);
                         setEditingMemberSubmission(null);
+                        setEditingApprovedMember(null);
+                        const copyByKind: Record<MemberModalActionKind, { title: string; message: string }> = {
+                            create: {
+                                title: 'Family Member Submitted',
+                                message:
+                                    'Your household member record has been submitted to the Barangay Admin Validation Queue for verification and Punong Barangay approval.',
+                            },
+                            resubmit_draft: {
+                                title: 'Member Resubmitted',
+                                message:
+                                    'Your updated household member record has been sent back to the Barangay Admin Validation Queue.',
+                            },
+                            update_member: {
+                                title: 'Member Update Submitted',
+                                message:
+                                    'Your household member update request has been sent to the Barangay Admin Validation Queue. Their live record stays active until approved.',
+                            },
+                            resubmit_update: {
+                                title: 'Member Update Resubmitted',
+                                message:
+                                    'Your revised household member update request has been sent back to the Barangay Admin Validation Queue.',
+                            },
+                        };
                         setDialog({
                             isOpen: true,
                             variant: 'success',
-                            title: isResubmit ? 'Member Resubmitted' : 'Family Member Submitted',
-                            message: isResubmit
-                                ? 'Your updated household member record has been sent back to the Barangay Admin Validation Queue.'
-                                : 'Your household member record has been submitted to the Barangay Admin Validation Queue for verification and Punong Barangay approval.',
+                            ...copyByKind[actionKind],
                         });
                     }}
                 />

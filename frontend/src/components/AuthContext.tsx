@@ -6,6 +6,8 @@ interface User {
     role?: string;
     first_name?: string;
     username?: string;
+    display_name?: string;
+    custom_display_name?: string;
     must_change_password?: boolean;
 }
 
@@ -25,11 +27,14 @@ interface SystemSettings {
     maintenance_mode: boolean;
     max_pending_requests_per_user: number;
     reservation_lead_time_days: number;
+    migrant_to_nonmigrant_years?: number;
 }
 
 interface UserData {
     username: string;
     first_name: string;
+    display_name?: string;
+    custom_display_name?: string;
     role: string;
     must_change_password?: boolean;
 }
@@ -72,6 +77,8 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
                     role: res.data.role,
                     first_name: res.data.first_name,
                     username: res.data.username,
+                    display_name: res.data.display_name,
+                    custom_display_name: res.data.custom_display_name,
                     must_change_password: res.data.must_change_password,
                 });
             }
@@ -103,6 +110,8 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
             role: userData.role,
             first_name: userData.first_name,
             username: userData.username,
+            display_name: userData.display_name,
+            custom_display_name: userData.custom_display_name,
             must_change_password: userData.must_change_password,
         });
     };

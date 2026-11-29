@@ -1,5 +1,7 @@
 import datetime
 import json
+import mimetypes
+import os
 from django.db.models import Q
 from django.utils import timezone
 from django.contrib.auth.models import User
@@ -8,14 +10,25 @@ from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 from rest_framework_gis.serializers import GeoFeatureModelSerializer
 
 from .validators import (
+    compute_years_of_residency,
+    find_barangay_official_conflicts,
     find_duplicate_resident,
     format_household_id,
     format_resident_id,
+    is_captain_position_title,
+    maybe_promote_migrant_type,
     natural_sort_key,
     normalize_compare,
+    normalize_employment_and_reason,
+    normalize_official_name_key,
     normalize_whitespace,
+    parse_residency_start_date,
+    resolve_user_display_name,
     validate_contact_number,
+    validate_official_tab_name_uniqueness,
+    validate_password_not_username,
     validate_single_household_head,
+    validate_username,
 )
 
 from .models import (
@@ -24,6 +37,8 @@ from .models import (
     ReadAnnouncement, 
     Household, 
     Resident,
+    ResidentAttachment,
+    Notification,
     Event, 
     OfficialDocument,
     BarangaySettings,
@@ -43,6 +58,7 @@ class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
         # Inject user details
         token['username'] = user.username
         token['first_name'] = user.first_name
+        token['display_name'] = resolve_user_display_name(user)
         
         # Extract the specific RBAC role from the UserProfile
         try:
@@ -60,9 +76,25 @@ class UserSerializer(serializers.ModelSerializer):
     class Meta:
         model = User
         fields = ['id', 'username', 'password']
-        extra_kwargs = {"password": {"write_only": True}}
+        extra_kwargs = {
+            "password": {"write_only": True},
+            "username": {"validators": []},
+        }
 
-    def create(self,validated_data):
+    def validate(self, attrs):
+        username = validate_username(
+            attrs.get('username'),
+            allow_reserved=False,
+            check_unique=True,
+        )
+        password = attrs.get('password') or ''
+        if len(str(password)) < 6:
+            raise serializers.ValidationError({"password": "Password must be at least 6 characters long."})
+        validate_password_not_username(username, password)
+        attrs['username'] = username
+        return attrs
+
+    def create(self, validated_data):
         user = User.objects.create_user(**validated_data)
         return user
     
@@ -73,6 +105,8 @@ class EventNestedSerializer(serializers.ModelSerializer):
 
 class AnnouncementSerializer(serializers.ModelSerializer):
     author_name = serializers.CharField(source='author.username', read_only=True)
+    author_display_name = serializers.SerializerMethodField()
+    cancelled_by_display_name = serializers.SerializerMethodField()
     linked_event_details = EventNestedSerializer(source='linked_event', read_only=True) 
     
     class Meta:
@@ -88,10 +122,47 @@ class AnnouncementSerializer(serializers.ModelSerializer):
             'linked_event',    
             'linked_event_details', 
             'created_at', 
+            'is_archived',
+            'archived_at',
+            'is_cancelled',
+            'cancelled_at',
+            'cancelled_by',
+            'cancelled_by_display_name',
+            'cancellation_reason',
+            'auto_archive_at',
+            'cancelled_event_start',
+            'cancelled_event_end',
             'author', 
-            'author_name'
+            'author_name',
+            'author_display_name',
         ]
-        read_only_fields = ['author', 'created_at']
+        read_only_fields = [
+            'author',
+            'created_at',
+            'is_archived',
+            'archived_at',
+            'is_cancelled',
+            'cancelled_at',
+            'cancelled_by',
+            'cancellation_reason',
+            'auto_archive_at',
+            'cancelled_event_start',
+            'cancelled_event_end',
+        ]
+
+    def get_author_display_name(self, obj):
+        return resolve_user_display_name(obj.author) if obj.author else None
+
+    def get_cancelled_by_display_name(self, obj):
+        return resolve_user_display_name(obj.cancelled_by) if obj.cancelled_by else None
+
+    def validate(self, attrs):
+        linked_event = attrs.get('linked_event')
+        if linked_event is not None and linked_event.end_time <= timezone.now():
+            raise serializers.ValidationError({
+                'linked_event': 'Cannot link an announcement to a calendar event that has already ended.'
+            })
+        return attrs
 
     def to_internal_value(self, data):
         data = data.copy() if hasattr(data, 'copy') else dict(data)
@@ -108,15 +179,103 @@ class AnnouncementSerializer(serializers.ModelSerializer):
         return ReadAnnouncement.objects.filter(user=user, announcement=obj).exists()
 
 
-def build_household_details(household):
+class NotificationSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Notification
+        fields = [
+            'id',
+            'category',
+            'severity',
+            'title',
+            'message',
+            'link_url',
+            'metadata',
+            'is_read',
+            'read_at',
+            'created_at',
+        ]
+        read_only_fields = fields
+
+
+class ResidentAttachmentSerializer(serializers.ModelSerializer):
+    url = serializers.SerializerMethodField()
+    is_pdf = serializers.SerializerMethodField()
+    original_name = serializers.SerializerMethodField()
+
+    class Meta:
+        model = ResidentAttachment
+        fields = [
+            'id',
+            'url',
+            'original_name',
+            'mime_type',
+            'file_size',
+            'scope',
+            'is_pdf',
+            'created_at',
+        ]
+        read_only_fields = fields
+
+    def get_url(self, obj):
+        return obj.file.url if obj.file else None
+
+    def get_original_name(self, obj):
+        if obj.original_name:
+            return obj.original_name
+        return os.path.basename(obj.file.name) if obj.file else ''
+
+    def get_is_pdf(self, obj):
+        mime = (obj.mime_type or '').lower()
+        name = (obj.file.name if obj.file else '') or obj.original_name or ''
+        return mime == 'application/pdf' or name.lower().endswith('.pdf')
+
+
+def serialize_resident_attachments(resident, scope='APPROVED'):
+    """Returns serialized attachments for the given scope, with automatic legacy image fallback."""
+    if not resident:
+        return []
+    prefetched = list(resident.attachments.all())
+    scoped = [att for att in prefetched if att.scope == scope]
+    if scoped:
+        return ResidentAttachmentSerializer(scoped, many=True).data
+
+    legacy_field = resident.id_picture if scope == 'APPROVED' else resident.pending_id_picture
+    if legacy_field and getattr(legacy_field, 'name', ''):
+        guessed_mime, _ = mimetypes.guess_type(legacy_field.name)
+        is_pdf = legacy_field.name.lower().endswith('.pdf')
+        return [
+            {
+                'id': None,
+                'url': legacy_field.url,
+                'original_name': os.path.basename(legacy_field.name),
+                'mime_type': 'application/pdf' if is_pdf else (guessed_mime or 'image/jpeg'),
+                'file_size': 0,
+                'scope': scope,
+                'is_pdf': is_pdf,
+                'created_at': None,
+                'is_legacy': True,
+            }
+        ]
+    return []
+
+
+def build_household_details(
+    household,
+    include_account_status=False,
+    include_member_edit_details=False,
+    viewer_user=None,
+):
     """Returns a unified summary of a Household and its officially approved members."""
     if not household:
         return None
     approved_members = list(household.residents.filter(is_approved=True))
     approved_members.sort(key=lambda m: (0 if m.relationship_to_head == 'Head' else 1, m.last_name or '', m.first_name or '', m.id))
     head = next((m for m in approved_members if m.relationship_to_head == 'Head'), None)
-    members_data = [
-        {
+    today = timezone.localdate()
+    viewer_user_id = getattr(viewer_user, 'id', None)
+    members_data = []
+    for m in approved_members:
+        entry = {
             'id': m.id,
             'formatted_id': format_resident_id(m.id),
             'first_name': m.first_name,
@@ -127,8 +286,64 @@ def build_household_details(household):
             'civil_status': m.civil_status,
             'relationship_to_head': m.relationship_to_head,
         }
-        for m in approved_members
-    ]
+        if include_account_status:
+            age = (
+                today.year - m.birth_date.year - ((today.month, today.day) < (m.birth_date.month, m.birth_date.day))
+                if m.birth_date
+                else None
+            )
+            entry['has_user_account'] = bool(m.user_id)
+            entry['has_pending_claim'] = bool(m.pending_user_id)
+            entry['is_adult'] = bool(age is not None and age >= 18)
+        if include_member_edit_details and (viewer_user_id is None or m.user_id != viewer_user_id):
+            is_head_owned_update = (
+                m.approval_type == 'UPDATE'
+                and viewer_user_id is not None
+                and (
+                    m.update_requested_by_id == viewer_user_id
+                    or (m.update_requested_by_id is None and m.user_id is None)
+                )
+            )
+            entry.update({
+                'inhabitant_type': m.inhabitant_type or 'NON-MIGRANT',
+                'residency_start_date': m.residency_start_date.strftime('%Y-%m-%d') if m.residency_start_date else None,
+                'years_of_residency': compute_years_of_residency(m.residency_start_date),
+                'birth_date': m.birth_date.strftime('%Y-%m-%d') if m.birth_date else None,
+                'birth_place': m.birth_place or '',
+                'citizenship': m.citizenship or 'Filipino',
+                'is_registered_voter': bool(m.is_registered_voter),
+                'contact_number': m.contact_number or '',
+                'email_address': m.email_address or '',
+                'purok': normalize_whitespace(m.purok),
+                'occupation': m.occupation or '',
+                'employment_status': m.employment_status or 'Not in Labor Force',
+                'not_in_labor_force_reason': m.not_in_labor_force_reason or '',
+                'highest_education': m.highest_education or '',
+                'mothers_first_name': m.mothers_first_name or '',
+                'mothers_middle_name': m.mothers_middle_name or '',
+                'mothers_last_name': m.mothers_last_name or '',
+                'household': m.household_id,
+                'household_notes': m.household_notes or '',
+                'is_4ps_beneficiary': bool(m.is_4ps_beneficiary),
+                'is_senior_citizen': bool(m.is_senior_citizen),
+                'is_pwd': bool(m.is_pwd),
+                'is_solo_parent': bool(m.is_solo_parent),
+                'is_indigenous': bool(m.is_indigenous),
+                'is_ofw': bool(m.is_ofw),
+                'is_out_of_school': bool(m.is_out_of_school),
+                'request_status': m.request_status,
+                'approval_type': m.approval_type,
+                'update_requested_by': m.update_requested_by_id,
+                'update_requested_by_username': m.update_requested_by.username if m.update_requested_by else None,
+                'update_requested_by_display_name': (
+                    resolve_user_display_name(m.update_requested_by) if m.update_requested_by else None
+                ),
+            })
+            if is_head_owned_update:
+                entry['rejection_reason'] = m.rejection_reason
+                entry['pending_updates'] = m.pending_updates or {}
+                entry['pending_attachments'] = serialize_resident_attachments(m, scope='PENDING')
+        members_data.append(entry)
     return {
         'id': household.id,
         'formatted_id': format_household_id(household.id),
@@ -142,21 +357,137 @@ def build_household_details(household):
     }
 
 
+# 4 Sensitive PII Groups masked for non-Admin internal accounts (Welfare statuses remain visible to all internal roles)
+SENSITIVE_RESIDENT_PII_FIELDS = (
+    'contact_number',
+    'email_address',
+    'birth_date',
+    'birth_place',
+    'mothers_first_name',
+    'mothers_middle_name',
+    'mothers_last_name',
+)
+
+
+def _should_redact_resident_pii(request, instance):
+    """
+    Returns True when the 4 sensitive PII groups should be redacted for caller:
+    - Unauthenticated / missing request: redact
+    - superuser or ADMIN: unmasked
+    - CAPTAIN: unmasked ONLY for Approval Queue items (PENDING_APPROVAL + ?queue=approval)
+    - STAFF / legacy SECRETARY / other roles: always redact
+    """
+    if not request or not getattr(request, 'user', None) or not request.user.is_authenticated:
+        return True
+    if request.user.is_superuser:
+        return False
+    try:
+        role = str(request.user.otp_profile.role).upper()
+    except Exception:
+        role = 'RESIDENT'
+
+    if role == 'ADMIN':
+        return False
+    if role == 'CAPTAIN':
+        params = getattr(request, 'query_params', getattr(request, 'GET', {}))
+        queue = str(params.get('queue', '')).strip().lower()
+        return not (queue == 'approval' and getattr(instance, 'request_status', None) == 'PENDING_APPROVAL')
+    return True
+
+
 class ResidentSerializer(serializers.ModelSerializer):
     formatted_id = serializers.ReadOnlyField()
     validated_by_username = serializers.CharField(source='validated_by.username', read_only=True, default=None)
+    validated_by_display_name = serializers.SerializerMethodField()
     approved_by_username = serializers.CharField(source='approved_by.username', read_only=True, default=None)
+    approved_by_display_name = serializers.SerializerMethodField()
     submitted_by_username = serializers.CharField(source='submitted_by.username', read_only=True, default=None)
+    submitted_by_display_name = serializers.SerializerMethodField()
+    update_requested_by_username = serializers.CharField(source='update_requested_by.username', read_only=True, default=None)
+    update_requested_by_display_name = serializers.SerializerMethodField()
     linked_username = serializers.CharField(source='user.username', read_only=True, default=None)
+    linked_display_name = serializers.SerializerMethodField()
     pending_user_username = serializers.CharField(source='pending_user.username', read_only=True, default=None)
+    pending_user_display_name = serializers.SerializerMethodField()
+    years_of_residency = serializers.SerializerMethodField()
     household_details = serializers.SerializerMethodField()
+    attachments = serializers.SerializerMethodField()
+    pending_attachments = serializers.SerializerMethodField()
 
     class Meta:
         model = Resident
         fields = '__all__'
+        read_only_fields = (
+            'id_picture',
+            'pending_id_picture',
+            'adult_account_notified_at',
+            'user',
+            'pending_user',
+            'validated_by',
+            'validated_at',
+            'approved_by',
+            'approved_at',
+            'submitted_by',
+            'update_requested_by',
+            'is_validated',
+            'is_approved',
+            'request_status',
+            'approval_type',
+            'pending_updates',
+            'rejection_reason',
+            'created_at',
+            'updated_at',
+        )
+
+    def get_validated_by_display_name(self, obj):
+        return resolve_user_display_name(obj.validated_by) if obj.validated_by else None
+
+    def get_approved_by_display_name(self, obj):
+        return resolve_user_display_name(obj.approved_by) if obj.approved_by else None
+
+    def get_submitted_by_display_name(self, obj):
+        return resolve_user_display_name(obj.submitted_by) if obj.submitted_by else None
+
+    def get_update_requested_by_display_name(self, obj):
+        return resolve_user_display_name(obj.update_requested_by) if obj.update_requested_by else None
+
+    def get_linked_display_name(self, obj):
+        return resolve_user_display_name(obj.user) if obj.user else None
+
+    def get_pending_user_display_name(self, obj):
+        return resolve_user_display_name(obj.pending_user) if obj.pending_user else None
+
+    def get_years_of_residency(self, obj):
+        return compute_years_of_residency(obj.residency_start_date)
 
     def get_household_details(self, obj):
         return build_household_details(obj.household)
+
+    def get_attachments(self, obj):
+        return serialize_resident_attachments(obj, scope='APPROVED')
+
+    def get_pending_attachments(self, obj):
+        return serialize_resident_attachments(obj, scope='PENDING')
+
+    def to_representation(self, instance):
+        ret = super().to_representation(instance)
+        redact = _should_redact_resident_pii(self.context.get('request'), instance)
+        ret['pii_redacted'] = redact
+        if redact:
+            for field in SENSITIVE_RESIDENT_PII_FIELDS:
+                if field in ret:
+                    ret[field] = None
+            ret['id_picture'] = None
+            ret['pending_id_picture'] = None
+            ret['attachments'] = []
+            ret['pending_attachments'] = []
+            if isinstance(ret.get('pending_updates'), dict):
+                ret['pending_updates'] = {
+                    k: v
+                    for k, v in ret['pending_updates'].items()
+                    if k not in SENSITIVE_RESIDENT_PII_FIELDS
+                }
+        return ret
 
     def validate(self, data):
         for name_field in ('first_name', 'middle_name', 'last_name', 'suffix'):
@@ -218,8 +549,45 @@ class ResidentSerializer(serializers.ModelSerializer):
             data['purok'] = normalize_whitespace(data['purok'])
 
         effective_emp = data.get('employment_status', getattr(self.instance, 'employment_status', None))
-        if effective_emp == 'Unemployed':
-            data['occupation'] = ''
+        effective_reason = data.get('not_in_labor_force_reason', getattr(self.instance, 'not_in_labor_force_reason', ''))
+        effective_occ = data.get('occupation', getattr(self.instance, 'occupation', ''))
+        norm_emp, norm_reason, norm_occ = normalize_employment_and_reason(
+            effective_emp,
+            effective_reason,
+            effective_occ,
+        )
+        if 'employment_status' in data or self.instance is None:
+            data['employment_status'] = norm_emp
+        if (
+            'not_in_labor_force_reason' in data
+            or 'employment_status' in data
+            or norm_emp != 'Not in Labor Force'
+        ):
+            data['not_in_labor_force_reason'] = norm_reason
+        if 'occupation' in data or norm_emp == 'Unemployed':
+            data['occupation'] = norm_occ
+
+        if 'residency_start_date' in data:
+            data['residency_start_date'] = parse_residency_start_date(
+                data.get('residency_start_date'),
+                birth_date=birth_date,
+            )
+        elif 'birth_date' in data and self.instance and self.instance.residency_start_date:
+            parse_residency_start_date(
+                self.instance.residency_start_date,
+                birth_date=birth_date,
+            )
+
+        if 'inhabitant_type' in data or 'residency_start_date' in data or not self.instance:
+            effective_type = data.get('inhabitant_type', getattr(self.instance, 'inhabitant_type', 'NON-MIGRANT'))
+            effective_start = data.get('residency_start_date', getattr(self.instance, 'residency_start_date', None))
+            can_auto_promote = bool(self.instance and self.instance.is_approved)
+            if can_auto_promote:
+                next_type, _ = maybe_promote_migrant_type(effective_type, effective_start)
+            else:
+                next_type, _ = maybe_promote_migrant_type(effective_type, None)
+            if 'inhabitant_type' in data or next_type != effective_type:
+                data['inhabitant_type'] = next_type
 
         if 'contact_number' in data:
             raw_phone = normalize_whitespace(data.get('contact_number'))
@@ -234,8 +602,13 @@ class ResidentSerializer(serializers.ModelSerializer):
 class ResidentProfileSerializer(serializers.ModelSerializer):
     formatted_id = serializers.ReadOnlyField()
     validated_by_username = serializers.CharField(source='validated_by.username', read_only=True, default=None)
+    validated_by_display_name = serializers.SerializerMethodField()
     approved_by_username = serializers.CharField(source='approved_by.username', read_only=True, default=None)
+    approved_by_display_name = serializers.SerializerMethodField()
+    years_of_residency = serializers.SerializerMethodField()
     household_details = serializers.SerializerMethodField()
+    attachments = serializers.SerializerMethodField()
+    pending_attachments = serializers.SerializerMethodField()
 
     class Meta:
         model = Resident
@@ -243,6 +616,8 @@ class ResidentProfileSerializer(serializers.ModelSerializer):
             'id',
             'formatted_id',
             'inhabitant_type',
+            'residency_start_date',
+            'years_of_residency',
             'first_name',
             'middle_name',
             'last_name',
@@ -258,6 +633,7 @@ class ResidentProfileSerializer(serializers.ModelSerializer):
             'purok',
             'occupation',
             'employment_status',
+            'not_in_labor_force_reason',
             'highest_education',
             'mothers_first_name',
             'mothers_middle_name',
@@ -268,6 +644,8 @@ class ResidentProfileSerializer(serializers.ModelSerializer):
             'household_details',
             'id_picture',
             'pending_id_picture',
+            'attachments',
+            'pending_attachments',
             'is_4ps_beneficiary',
             'is_senior_citizen',
             'is_pwd',
@@ -278,7 +656,9 @@ class ResidentProfileSerializer(serializers.ModelSerializer):
             'is_approved',
             'is_validated',
             'validated_by_username',
+            'validated_by_display_name',
             'approved_by_username',
+            'approved_by_display_name',
             'request_status',
             'approval_type',
             'pending_updates',
@@ -286,8 +666,29 @@ class ResidentProfileSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = fields
 
+    def get_validated_by_display_name(self, obj):
+        return resolve_user_display_name(obj.validated_by) if obj.validated_by else None
+
+    def get_approved_by_display_name(self, obj):
+        return resolve_user_display_name(obj.approved_by) if obj.approved_by else None
+
+    def get_years_of_residency(self, obj):
+        return compute_years_of_residency(obj.residency_start_date)
+
     def get_household_details(self, obj):
-        return build_household_details(obj.household)
+        is_verified_head = bool(obj.is_approved and obj.relationship_to_head == 'Head' and obj.user_id)
+        return build_household_details(
+            obj.household,
+            include_account_status=is_verified_head,
+            include_member_edit_details=is_verified_head,
+            viewer_user=obj.user if is_verified_head else None,
+        )
+
+    def get_attachments(self, obj):
+        return serialize_resident_attachments(obj, scope='APPROVED')
+
+    def get_pending_attachments(self, obj):
+        return serialize_resident_attachments(obj, scope='PENDING')
 
 
 class HouseholdMemberSubmissionSerializer(ResidentProfileSerializer):
@@ -295,7 +696,7 @@ class HouseholdMemberSubmissionSerializer(ResidentProfileSerializer):
 
     class Meta(ResidentProfileSerializer.Meta):
         fields = [
-            f for f in ResidentProfileSerializer.Meta.fields if f != 'household_details'
+            f for f in ResidentProfileSerializer.Meta.fields if f not in ('household_details', 'pending_attachments')
         ] + ['created_at', 'updated_at']
         read_only_fields = fields
 
@@ -398,20 +799,25 @@ class EventSerializer(serializers.ModelSerializer):
 
 class OfficialDocumentSerializer(serializers.ModelSerializer):
     uploaded_by_name = serializers.SerializerMethodField()
+    uploaded_by_username = serializers.CharField(source='uploaded_by.username', read_only=True, default=None)
+    uploaded_by_display_name = serializers.SerializerMethodField()
     file_name = serializers.SerializerMethodField()
 
     class Meta:
         model = OfficialDocument
         fields = [
-            'id', 'title', 'file', 'file_name', 'document_type', 
-            'uploaded_by', 'uploaded_by_name', 'uploaded_at', 'is_archived' 
+            'id', 'title', 'file', 'file_name', 'document_type',
+            'uploaded_by', 'uploaded_by_name', 'uploaded_by_username',
+            'uploaded_by_display_name', 'uploaded_at', 'is_archived', 'admin_only',
         ]
-        read_only_fields = ['uploaded_by', 'uploaded_at']
+        read_only_fields = ['uploaded_by', 'uploaded_at', 'admin_only']
+
+    def get_uploaded_by_display_name(self, obj):
+        return resolve_user_display_name(obj.uploaded_by) if obj.uploaded_by else None
 
     def get_uploaded_by_name(self, obj):
         if obj.uploaded_by:
-            name = f"{obj.uploaded_by.first_name} {obj.uploaded_by.last_name}".strip()
-            return name if name else obj.uploaded_by.username
+            return resolve_user_display_name(obj.uploaded_by) or obj.uploaded_by.username
         return "Unknown"
 
     def get_file_name(self, obj):
@@ -448,10 +854,11 @@ class AiQueryStatisticSerializer(serializers.ModelSerializer):
         fields = ['id', 'user', 'prompt', 'response', 'created_at']
 class OfficialCommitteeMembershipSerializer(serializers.ModelSerializer):
     tab_name = serializers.ReadOnlyField(source='tab.name')
+    reports_to_name = serializers.ReadOnlyField(source='reports_to.name')
 
     class Meta:
         model = OfficialCommitteeMembership
-        fields = ['tab', 'tab_name', 'order', 'position']
+        fields = ['tab', 'tab_name', 'order', 'position', 'reports_to', 'reports_to_name']
 
 
 class OfficialTabSerializer(serializers.ModelSerializer):
@@ -466,9 +873,21 @@ class OfficialTabSerializer(serializers.ModelSerializer):
             Q(tab=obj) | Q(committee_tabs=obj) | Q(committee_memberships__tab=obj)
         ).distinct().count()
 
+    def validate_name(self, value):
+        return validate_official_tab_name_uniqueness(
+            value,
+            exclude_pk=self.instance.pk if self.instance else None,
+        )
+
 
 class BarangayOfficialSerializer(serializers.ModelSerializer):
     tab_name = serializers.ReadOnlyField(source='tab.name')
+    reports_to = serializers.PrimaryKeyRelatedField(
+        queryset=BarangayOfficial.objects.all(),
+        required=False,
+        allow_null=True,
+    )
+    reports_to_name = serializers.ReadOnlyField(source='reports_to.name')
     committee_tabs = serializers.PrimaryKeyRelatedField(
         many=True,
         queryset=OfficialTab.objects.all(),
@@ -485,6 +904,18 @@ class BarangayOfficialSerializer(serializers.ModelSerializer):
         tabs = sorted(obj.committee_tabs.all(), key=lambda t: (natural_sort_key(t.name), t.id))
         return [{'id': t.id, 'name': t.name} for t in tabs]
 
+    def validate_name(self, value):
+        cleaned = normalize_whitespace(value)
+        if not cleaned:
+            raise serializers.ValidationError('Official name cannot be empty.')
+        return cleaned
+
+    def validate_position(self, value):
+        cleaned = normalize_whitespace(value)
+        if not cleaned:
+            raise serializers.ValidationError('Position cannot be empty.')
+        return cleaned
+
     def validate_contact_number(self, value):
         raw_phone = normalize_whitespace(value)
         existing_phone = normalize_whitespace(getattr(self.instance, 'contact_number', '') or '') if self.instance else ''
@@ -493,18 +924,32 @@ class BarangayOfficialSerializer(serializers.ModelSerializer):
         return validate_contact_number(value, required=False, field_name='contact_number')
 
     def to_internal_value(self, data):
-        # Support FormData clearing all committee_tabs when committee_tabs_submitted=1 is sent without keys
-        raw_submitted = data.get('committee_tabs_submitted') if hasattr(data, 'get') else None
-        submitted_flag = str(raw_submitted or '').strip().lower() in ('1', 'true', 'yes')
-        if submitted_flag and hasattr(data, 'getlist'):
+        # Support FormData clearing committee_tabs or reports_to ("", "null", "undefined")
+        has_get = hasattr(data, 'get')
+        submitted_flag = str(data.get('committee_tabs_submitted') if has_get else '' or '').strip().lower() in ('1', 'true', 'yes')
+        raw_reports_to = data.get('reports_to') if has_get and 'reports_to' in data else None
+        needs_null_reports_to = (
+            has_get
+            and 'reports_to' in data
+            and str(raw_reports_to or '').strip().lower() in ('', 'null', 'none', 'undefined')
+        )
+        if (submitted_flag or needs_null_reports_to) and has_get:
             mutable = data.copy()
-            clean_ids = [val for val in mutable.getlist('committee_tabs') if str(val).strip() != '']
-            mutable.setlist('committee_tabs', clean_ids)
+            if submitted_flag and hasattr(mutable, 'getlist'):
+                clean_ids = [val for val in mutable.getlist('committee_tabs') if str(val).strip() != '']
+                mutable.setlist('committee_tabs', clean_ids)
+            if needs_null_reports_to:
+                if hasattr(mutable, 'setlist'):
+                    mutable['reports_to'] = ''
+                else:
+                    mutable['reports_to'] = None
             data = mutable
 
         ret = super().to_internal_value(data)
+        if needs_null_reports_to:
+            ret['reports_to'] = None
 
-        raw_assignments = data.get('committee_assignments') if hasattr(data, 'get') else None
+        raw_assignments = data.get('committee_assignments') if has_get else None
         if raw_assignments is not None:
             if isinstance(raw_assignments, str):
                 try:
@@ -546,13 +991,117 @@ class BarangayOfficialSerializer(serializers.ModelSerializer):
                 if order_val < 0:
                     raise serializers.ValidationError({'committee_assignments': 'Hierarchy order cannot be negative.'})
 
+                raw_sub_parent = entry.get('reports_to', None)
+                if raw_sub_parent is None or str(raw_sub_parent).strip().lower() in ('', 'null', 'none', 'undefined'):
+                    sub_parent_id = None
+                else:
+                    try:
+                        sub_parent_id = int(raw_sub_parent)
+                    except (TypeError, ValueError):
+                        raise serializers.ValidationError({'committee_assignments': f'Invalid supervisor ID for committee tab {tab_id}.'})
+                    if not BarangayOfficial.objects.filter(pk=sub_parent_id).exists():
+                        raise serializers.ValidationError({'committee_assignments': f'Supervisor official ID {sub_parent_id} does not exist.'})
+                    if self.instance and sub_parent_id == self.instance.pk:
+                        raise serializers.ValidationError({'committee_assignments': 'An official cannot report to themselves within a committee.'})
+
                 pos_val = normalize_whitespace(entry.get('position') or '')[:100]
-                parsed_assignments.append({'tab_id': tab_id, 'order': order_val, 'position': pos_val})
+                parsed_assignments.append({
+                    'tab_id': tab_id,
+                    'order': order_val,
+                    'position': pos_val,
+                    'reports_to_id': sub_parent_id,
+                })
 
             ret['_committee_assignments'] = parsed_assignments
             ret['committee_tabs'] = [valid_tabs_by_id[item['tab_id']] for item in parsed_assignments]
 
         return ret
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+
+        name_changed = (not self.instance) or (
+            'name' in attrs
+            and normalize_official_name_key(attrs['name']) != normalize_official_name_key(self.instance.name)
+        )
+        became_primary_captain = (
+            ('position' in attrs or not self.instance)
+            and is_captain_position_title(attrs.get('position', ''))
+            and (not self.instance or not is_captain_position_title(self.instance.position))
+        )
+
+        parsed_assignments = attrs.get('_committee_assignments')
+        new_captain_committee_positions = []
+        if parsed_assignments:
+            existing_mem_positions = {}
+            if self.instance:
+                existing_mem_positions = {
+                    m.tab_id: m.position for m in self.instance.committee_memberships.all()
+                }
+            for item in parsed_assignments:
+                pos = item.get('position') or ''
+                if is_captain_position_title(pos):
+                    prev_pos = existing_mem_positions.get(item['tab_id'], '')
+                    if not is_captain_position_title(prev_pos):
+                        new_captain_committee_positions.append(pos)
+
+        conflict_errors = find_barangay_official_conflicts(
+            name=attrs.get('name', ''),
+            check_name=name_changed,
+            check_primary_captain=became_primary_captain,
+            committee_positions=new_captain_committee_positions,
+            exclude_pk=self.instance.pk if self.instance else None,
+        )
+        if conflict_errors:
+            raise serializers.ValidationError(conflict_errors)
+
+        if not self.instance:
+            return attrs
+
+        official_id = self.instance.pk
+        primary_parent = attrs.get('reports_to', self.instance.reports_to)
+        if primary_parent is not None:
+            if primary_parent.pk == official_id:
+                raise serializers.ValidationError({'reports_to': 'An official cannot report to themselves.'})
+            parent_lookup = dict(BarangayOfficial.objects.values_list('id', 'reports_to_id'))
+            parent_lookup[official_id] = primary_parent.pk
+            seen = set()
+            cursor = official_id
+            while cursor is not None:
+                if cursor in seen:
+                    raise serializers.ValidationError({
+                        'reports_to': 'Circular reporting hierarchy detected. Choose a different supervisor.'
+                    })
+                seen.add(cursor)
+                cursor = parent_lookup.get(cursor)
+
+        if parsed_assignments:
+            all_primary_parents = dict(BarangayOfficial.objects.values_list('id', 'reports_to_id'))
+            all_primary_tabs = dict(BarangayOfficial.objects.values_list('id', 'tab_id'))
+            for item in parsed_assignments:
+                sub_parent_id = item.get('reports_to_id')
+                if not sub_parent_id:
+                    continue
+                tab_id = item['tab_id']
+                tab_parent_map = {}
+                for oid, ptid in all_primary_tabs.items():
+                    if ptid == tab_id and all_primary_parents.get(oid):
+                        tab_parent_map[oid] = all_primary_parents[oid]
+                for mem in OfficialCommitteeMembership.objects.filter(tab_id=tab_id).values('official_id', 'reports_to_id'):
+                    if mem['reports_to_id']:
+                        tab_parent_map[mem['official_id']] = mem['reports_to_id']
+                tab_parent_map[official_id] = sub_parent_id
+                seen = set()
+                cursor = official_id
+                while cursor is not None:
+                    if cursor in seen:
+                        raise serializers.ValidationError({
+                            'committee_assignments': f'Circular reporting hierarchy detected inside committee tab {tab_id}.'
+                        })
+                    seen.add(cursor)
+                    cursor = tab_parent_map.get(cursor)
+
+        return attrs
 
     def _sync_committee_label(self, instance):
         tabs = sorted(instance.committee_tabs.all(), key=lambda t: (natural_sort_key(t.name), t.id))
@@ -572,7 +1121,11 @@ class BarangayOfficialSerializer(serializers.ModelSerializer):
                 OfficialCommitteeMembership.objects.update_or_create(
                     official=instance,
                     tab_id=item['tab_id'],
-                    defaults={'order': item['order'], 'position': item['position']},
+                    defaults={
+                        'order': item['order'],
+                        'position': item['position'],
+                        'reports_to_id': item.get('reports_to_id'),
+                    },
                 )
         elif committee_tabs_provided:
             selected_tab_ids = {

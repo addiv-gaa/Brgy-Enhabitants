@@ -16,6 +16,8 @@ import Documents from "./pages/Documents"
 import Announcements from "./pages/Announcements"
 import { AuthProvider, AuthContext } from "./components/AuthContext"
 import { SettingsProvider } from "./components/SettingsContext"
+import { NotificationProvider } from "./components/NotificationContext"
+import NotificationToast from "./components/NotificationToast"
 import StaffSchedulePage from "./pages/BarangayCalendarStaff"
 import ResidentSchedulePage from "./pages/BarangayCalendarUser"
 import Profile from "./pages/UserProfile"
@@ -32,7 +34,9 @@ function Logout() {
       if (auth) {
         await auth.logout();
       }
-      localStorage.clear();
+      localStorage.removeItem('access_token');
+      localStorage.removeItem('refresh_token');
+      sessionStorage.clear();
       navigate('/login', { replace: true });
     };
     doLogout();
@@ -49,7 +53,9 @@ function RegisterAndLogout() {
       if (auth) {
         await auth.logout();
       }
-      localStorage.clear();
+      localStorage.removeItem('access_token');
+      localStorage.removeItem('refresh_token');
+      sessionStorage.clear();
     };
     doLogout();
   }, [auth]);
@@ -100,6 +106,7 @@ function AppLayout({ children }: { children: React.ReactNode }) {
   return (
     <>
       <MustChangePasswordModal />
+      <NotificationToast />
       <DashboardLayout>{children}</DashboardLayout>
     </>
   );
@@ -109,8 +116,9 @@ function App() {
   return (
     <AuthProvider>
       <SettingsProvider>
-        <BrowserRouter>
-          <AppLayout>
+        <NotificationProvider>
+          <BrowserRouter>
+            <AppLayout>
           <Routes>
             
             {/* =========================================
@@ -167,8 +175,9 @@ function App() {
             />  
 
           </Routes>
-        </AppLayout>
-      </BrowserRouter>
+          </AppLayout>
+          </BrowserRouter>
+        </NotificationProvider>
       </SettingsProvider>
     </AuthProvider>
   )

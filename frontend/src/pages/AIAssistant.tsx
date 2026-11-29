@@ -2,6 +2,7 @@ import React, { useState, useRef, useEffect, useContext } from "react";
 import { AuthContext } from "../components/AuthContext";
 import ReactMarkdown from 'react-markdown';
 import api from "../api";
+import { extractApiError } from "../utils/errorHelpers";
 
 // Define the shape of a chat message
 interface Message {
@@ -20,6 +21,22 @@ interface BarangayFAQ {
     is_active: boolean;
 }
 
+const ANNOUNCEMENTS_CATEGORY = {
+    title: "Announcements & Upcoming Events",
+    prompts: [
+        "What are the upcoming barangay events?",
+        "Summarize all active announcements right now.",
+        "Are there any urgent advisories or cancelled announcements?",
+        "Are any barangay events ongoing today?",
+    ],
+};
+
+let aiMsgSeq = 0;
+function nextAiMessageId(prefix: string): string {
+    aiMsgSeq += 1;
+    return `${prefix}-${aiMsgSeq}`;
+}
+
 export default function AiAssistant() {
     const authContext = useContext(AuthContext);
     const settings = authContext?.settings;
@@ -27,11 +44,12 @@ export default function AiAssistant() {
     const [messages, setMessages] = useState<Message[]>([
         {
             id: 'welcome-msg',
-            text: "Hello! I'm your BarangayKo AI Assistant. I can help with certificate requirements, permit procedures, office hours, and welfare programs. How can I help you today?",
+            text: "Hello! I'm your BarangayKo AI Assistant. I can answer questions about active announcements and upcoming events (strictly from posted announcements), as well as certificate requirements, permit procedures, office hours, and emergency hotlines. How can I help you today?",
             sender: 'bot'
         }
     ]);
     const [inputValue, setInputValue] = useState("");
+    const [errorMessage, setErrorMessage] = useState<string | null>(null);
     const [isLoading, setIsLoading] = useState(false);
     const [dbFaqs, setDbFaqs] = useState<BarangayFAQ[]>([]);
 
@@ -67,22 +85,25 @@ export default function AiAssistant() {
         GENERAL: "General Info & Safety",
     };
 
-    const displayCategories = dbFaqs.length > 0
+    const faqCategories = dbFaqs.length > 0
         ? Object.keys(categoryLabels).map(catKey => ({
             title: categoryLabels[catKey],
             prompts: dbFaqs.filter(f => f.category === catKey).map(f => f.question)
         })).filter(c => c.prompts.length > 0)
         : defaultFaqCategories;
 
+    const displayCategories = [ANNOUNCEMENTS_CATEGORY, ...faqCategories];
+
     const quickPrompts = [
+        "📅 Upcoming events & announcements",
+        "🚨 Urgent or cancelled advisories",
         "💰 Magkano ang Barangay Clearance?",
-        "📄 Requirements para sa Residency?",
         "⏰ Ano ang operating hours?",
         "🚨 Emergency Hotlines",
-        ...(dbFaqs.slice(0, 3).map(f => f.question))
-    ].filter((v, i, a) => a.indexOf(v) === i).slice(0, 5);
+        ...(dbFaqs.slice(0, 2).map(f => f.question))
+    ].filter((v, i, a) => a.indexOf(v) === i);
 
-    const [expandedCategory, setExpandedCategory] = useState<string | null>("Fees & Official Rates");
+    const [expandedCategory, setExpandedCategory] = useState<string | null>("Announcements & Upcoming Events");
     
     // Auto-scroll reference
     const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -94,29 +115,43 @@ export default function AiAssistant() {
         messagesEndRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
     }, [messages]);
 
-    const handleSendMessage = async (text: string) => {
-        if (!text.trim()) return;
+    const handleSendMessage = async (text: string, clearInput = false) => {
+        const cleanText = text.trim();
+        if (!cleanText || isLoading) return;
 
-        // 1. Add user message to UI immediately
-        const newUserMsg: Message = { id: Date.now().toString(), text, sender: 'user' };
+        const priorHistory = messages
+            .filter(m => m.id !== 'welcome-msg')
+            .slice(-12)
+            .map(m => ({ role: m.sender === 'bot' ? 'assistant' : 'user', text: m.text }));
+
+        const newUserMsg: Message = { id: nextAiMessageId('u'), text: cleanText, sender: 'user' };
         setMessages(prev => [...prev, newUserMsg]);
-        setInputValue("");
+        if (clearInput) {
+            setInputValue("");
+        }
+        setErrorMessage(null);
         setIsLoading(true);
 
         try {
-            const response = await api.post('/api/ai-assistant/', { prompt: text });
-            if (response.data) {
-                const newBotMsg: Message = { id: (Date.now() + 1).toString(), text: response.data.reply, sender: 'bot' };
+            const response = await api.post('/api/ai-assistant/', {
+                prompt: cleanText,
+                history: priorHistory,
+            });
+            if (response.data?.reply) {
+                const newBotMsg: Message = { id: nextAiMessageId('bot'), text: response.data.reply, sender: 'bot' };
                 setMessages(prev => [...prev, newBotMsg]);
-            }
-        } catch (error: any) {
-            if (error.response?.status === 429) {
-                alert("You are sending messages too quickly. Please wait a moment.");
             } else {
-                console.error("AI Assistant error:", error);
-                const msg = error.response?.data?.error || error.response?.data?.detail || "Something went wrong connecting to the assistant.";
-                alert(msg);
+                setMessages(prev => prev.filter(m => m.id !== newUserMsg.id));
+                if (clearInput) setInputValue(cleanText);
+                setErrorMessage("No response was generated. Please try again.");
             }
+        } catch (error: unknown) {
+            console.error("AI Assistant error:", error);
+            setMessages(prev => prev.filter(m => m.id !== newUserMsg.id));
+            if (clearInput) setInputValue(cleanText);
+            setErrorMessage(
+                extractApiError(error, "Something went wrong connecting to the assistant. Please try again.")
+            );
         } finally {
             setIsLoading(false);
         }
@@ -124,7 +159,7 @@ export default function AiAssistant() {
 
     const onSubmit = (e: React.FormEvent) => {
         e.preventDefault();
-        handleSendMessage(inputValue);
+        handleSendMessage(inputValue, true);
     };
 
     return (
@@ -187,14 +222,14 @@ export default function AiAssistant() {
                                                 {msg.sender === 'bot' ? (
                                                     <ReactMarkdown 
                                                         components={{
-                                                            p: ({node, ...props}) => <p className="mb-2 last:mb-0 leading-relaxed" {...props} />,
-                                                            ul: ({node, ...props}) => <ul className="list-disc pl-5 mb-2 space-y-1" {...props} />,
-                                                            ol: ({node, ...props}) => <ol className="list-decimal pl-5 mb-2 space-y-1" {...props} />,
-                                                            li: ({node, ...props}) => <li className="leading-relaxed" {...props} />,
-                                                            strong: ({node, ...props}) => <strong className="font-bold text-gray-900" {...props} />,
-                                                            h1: ({node, ...props}) => <h1 className="text-lg font-bold mb-2 text-gray-900 mt-3" {...props} />,
-                                                            h2: ({node, ...props}) => <h2 className="text-base font-bold mb-2 text-gray-900 mt-3" {...props} />,
-                                                            h3: ({node, ...props}) => <h3 className="text-sm font-bold mb-1 text-gray-900 mt-2" {...props} />,
+                                                            p: ({ ...props }) => <p className="mb-2 last:mb-0 leading-relaxed" {...props} />,
+                                                            ul: ({ ...props }) => <ul className="list-disc pl-5 mb-2 space-y-1" {...props} />,
+                                                            ol: ({ ...props }) => <ol className="list-decimal pl-5 mb-2 space-y-1" {...props} />,
+                                                            li: ({ ...props }) => <li className="leading-relaxed" {...props} />,
+                                                            strong: ({ ...props }) => <strong className="font-bold text-gray-900" {...props} />,
+                                                            h1: ({ ...props }) => <h1 className="text-lg font-bold mb-2 text-gray-900 mt-3" {...props} />,
+                                                            h2: ({ ...props }) => <h2 className="text-base font-bold mb-2 text-gray-900 mt-3" {...props} />,
+                                                            h3: ({ ...props }) => <h3 className="text-sm font-bold mb-1 text-gray-900 mt-2" {...props} />,
                                                         }}
                                                     >
                                                         {msg.text}
@@ -227,6 +262,12 @@ export default function AiAssistant() {
 
                                 {/* Input Form & Suggestions Area */}
                                 <div className="p-4 border-t border-gray-200 bg-gray-50 rounded-b-lg shrink-0">
+                                    {errorMessage && (
+                                        <div role="alert" className="mb-3 px-3 py-2 rounded-md border border-red-200 bg-red-50 text-xs text-red-700 font-medium">
+                                            {errorMessage}
+                                        </div>
+                                    )}
+
                                     {/* Suggested Quick Prompt Chips */}
                                     <div className="flex items-center gap-2 overflow-x-auto pb-2.5 mb-2 scrollbar-none">
                                         <span className="text-[10px] font-bold text-gray-400 shrink-0 uppercase tracking-wider">Suggested:</span>
@@ -247,9 +288,12 @@ export default function AiAssistant() {
                                         <input 
                                             type="text" 
                                             value={inputValue}
-                                            onChange={(e) => setInputValue(e.target.value)}
+                                            onChange={(e) => {
+                                                setErrorMessage(null);
+                                                setInputValue(e.target.value);
+                                            }}
                                             disabled={isLoading}
-                                            placeholder="Ask about barangay services, clearance fees, or requirements..." 
+                                            placeholder="Ask about announcements, upcoming events, clearance fees, or requirements..." 
                                             className="flex-1 border border-gray-300 rounded-md p-3 text-sm outline-none focus:ring-2 focus:ring-green-600 transition-shadow disabled:bg-gray-100 disabled:text-gray-400"
                                         />
                                         <button 

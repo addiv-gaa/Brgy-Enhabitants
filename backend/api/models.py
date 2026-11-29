@@ -1,6 +1,11 @@
 from django.contrib.gis.db import models
 from django.contrib.auth.models import User
 from django.conf import settings
+from django.core.files.storage import default_storage
+from django.core.validators import MaxValueValidator, MinValueValidator
+from django.db import transaction
+from django.db.models.signals import post_delete
+from django.dispatch import receiver
 from simple_history.models import HistoricalRecords
 from datetime import date
 
@@ -15,6 +20,7 @@ class UserProfile(models.Model):
 
     user = models.OneToOneField(User, on_delete=models.CASCADE, related_name='otp_profile')
     role = models.CharField(max_length=20, choices=ROLE_CHOICES, default='RESIDENT') # New Role Field
+    display_name = models.CharField(max_length=100, blank=True, default='')
     email_otp = models.CharField(max_length=128, blank=True, null=True)
     otp_created_at = models.DateTimeField(blank=True, null=True)
     otp_attempts = models.IntegerField(default=0)
@@ -101,6 +107,20 @@ class Announcement(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
     author = models.ForeignKey(User, on_delete=models.CASCADE)
     is_archived = models.BooleanField(default=False)
+    archived_at = models.DateTimeField(null=True, blank=True)
+    is_cancelled = models.BooleanField(default=False)
+    cancelled_at = models.DateTimeField(null=True, blank=True)
+    cancelled_by = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='cancelled_announcements',
+    )
+    cancellation_reason = models.TextField(blank=True, default='')
+    auto_archive_at = models.DateTimeField(null=True, blank=True)
+    cancelled_event_start = models.DateTimeField(null=True, blank=True)
+    cancelled_event_end = models.DateTimeField(null=True, blank=True)
     history = HistoricalRecords()
 
     class Meta:
@@ -182,6 +202,7 @@ class Resident(models.Model):
     
     # --- Basic Info ---
     inhabitant_type = models.CharField(max_length=50, default='NON-MIGRANT', help_text="e.g., NON-MIGRANT, MIGRANT, TRANSIENT")
+    residency_start_date = models.DateField(null=True, blank=True, help_text="Optional date resident started residing in the barangay")
     first_name = models.CharField(max_length=100)
     middle_name = models.CharField(max_length=100, blank=True, null=True)
     last_name = models.CharField(max_length=100)
@@ -201,7 +222,16 @@ class Resident(models.Model):
         ('Unemployed', 'Unemployed'),
         ('Not in Labor Force', 'Not in Labor Force'),
     ]
+    NOT_IN_LABOR_FORCE_REASON_CHOICES = [
+        ('Student', 'Student'),
+        ('Homemaker', 'Homemaker'),
+        ('Retired', 'Retired'),
+        ('Unable to Work', 'Unable to Work'),
+        ('Minor/Dependent', 'Minor / Dependent'),
+        ('Other', 'Other'),
+    ]
     employment_status = models.CharField(max_length=50, choices=EMPLOYMENT_STATUS_CHOICES, blank=True, null=True)
+    not_in_labor_force_reason = models.CharField(max_length=50, choices=NOT_IN_LABOR_FORCE_REASON_CHOICES, blank=True, default='')
 
     # --- Verification, Two-Step Queue & Claim Lifecycle ---
     REQUEST_STATUS_CHOICES = [
@@ -252,6 +282,13 @@ class Resident(models.Model):
         blank=True,
         related_name='pending_resident_claim'
     )
+    update_requested_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='requested_resident_updates'
+    )
     pending_id_picture = models.ImageField(upload_to='residents/ids/', blank=True, null=True)
     request_status = models.CharField(max_length=25, choices=REQUEST_STATUS_CHOICES, default='NONE')
     approval_type = models.CharField(max_length=20, choices=APPROVAL_TYPE_CHOICES, default='NONE')
@@ -270,6 +307,7 @@ class Resident(models.Model):
 
     # --- Official Records ---
     id_picture = models.ImageField(upload_to='residents/ids/', blank=True, null=True)
+    adult_account_notified_at = models.DateTimeField(null=True, blank=True)
 
     # --- Vulnerability & Welfare Flags ---
     is_4ps_beneficiary = models.BooleanField(default=False)
@@ -317,6 +355,7 @@ class OfficialDocument(models.Model):
     uploaded_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, related_name='uploaded_documents')
     uploaded_at = models.DateTimeField(auto_now_add=True)
     is_archived = models.BooleanField(default=False)
+    admin_only = models.BooleanField(default=False)
     history = HistoricalRecords()
 
     def __str__(self):
@@ -369,6 +408,10 @@ class BarangaySettings(models.Model):
     # Workflow & Policy Limits
     max_pending_requests_per_user = models.IntegerField(default=3)
     reservation_lead_time_days = models.IntegerField(default=2)
+    migrant_to_nonmigrant_years = models.PositiveSmallIntegerField(
+        default=5,
+        validators=[MinValueValidator(1), MaxValueValidator(99)],
+    )
 
     def save(self, *args, **kwargs):
         self.pk = 1  # Forces this model to only ever have a single row (ID 1)
@@ -437,8 +480,15 @@ class OfficialTab(models.Model):
 
 
 class BarangayOfficial(models.Model):
+    ORG_CHART_ROLE_CHOICES = [
+        ('LINE', 'Line / Council Member'),
+        ('STAFF', 'Executive Staff / Secretariat Side-Branch'),
+    ]
+
     tab = models.ForeignKey(OfficialTab, on_delete=models.SET_NULL, null=True, blank=True, related_name='officials')
     committee_tabs = models.ManyToManyField(OfficialTab, blank=True, related_name='committee_officials')
+    reports_to = models.ForeignKey('self', on_delete=models.SET_NULL, null=True, blank=True, related_name='direct_reports')
+    org_chart_role = models.CharField(max_length=16, choices=ORG_CHART_ROLE_CHOICES, default='LINE')
     name = models.CharField(max_length=255)
     position = models.CharField(max_length=100)
     committee = models.CharField(max_length=255, blank=True, null=True)
@@ -455,6 +505,7 @@ class BarangayOfficial(models.Model):
 class OfficialCommitteeMembership(models.Model):
     official = models.ForeignKey(BarangayOfficial, on_delete=models.CASCADE, related_name='committee_memberships')
     tab = models.ForeignKey(OfficialTab, on_delete=models.CASCADE, related_name='committee_memberships')
+    reports_to = models.ForeignKey(BarangayOfficial, on_delete=models.SET_NULL, null=True, blank=True, related_name='committee_subordinates')
     order = models.IntegerField(default=1)
     position = models.CharField(max_length=100, blank=True, default='')
     created_at = models.DateTimeField(auto_now_add=True)
@@ -517,3 +568,92 @@ class SessionLog(models.Model):
     @property
     def history_type(self):
         return '*'
+
+
+class ResidentAttachment(models.Model):
+    SCOPE_CHOICES = [
+        ('APPROVED', 'Approved / Draft Attachment'),
+        ('PENDING', 'Pending Claim / Update Attachment'),
+    ]
+
+    resident = models.ForeignKey(
+        Resident,
+        on_delete=models.CASCADE,
+        related_name='attachments',
+    )
+    file = models.FileField(upload_to='residents/ids/')
+    original_name = models.CharField(max_length=255, blank=True, default='')
+    mime_type = models.CharField(max_length=100, blank=True, default='')
+    file_size = models.PositiveIntegerField(default=0)
+    scope = models.CharField(max_length=16, choices=SCOPE_CHOICES, default='APPROVED')
+    uploaded_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='uploaded_resident_attachments',
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['id']
+
+    def __str__(self):
+        return f"ResidentAttachment #{self.id} ({self.scope}) for Resident {self.resident_id}"
+
+
+@receiver(post_delete, sender=ResidentAttachment)
+def delete_resident_attachment_file(sender, instance, **kwargs):
+    file_name = instance.file.name if instance.file else ''
+    if file_name:
+        transaction.on_commit(lambda name=file_name: default_storage.delete(name))
+
+
+class Notification(models.Model):
+    CATEGORY_CHOICES = [
+        ('ANNOUNCEMENT', 'Announcement'),
+        ('RESIDENT_WORKFLOW', 'Resident Workflow'),
+        ('STAFF_QUEUE', 'Staff Verification Queue'),
+        ('CALENDAR_EVENT', 'Calendar Event'),
+        ('ADULT_MEMBER_ELIGIBILITY', 'Household Adult Eligibility'),
+        ('SYSTEM', 'System'),
+    ]
+    SEVERITY_CHOICES = [
+        ('info', 'Info'),
+        ('success', 'Success'),
+        ('warning', 'Warning'),
+        ('urgent', 'Urgent'),
+    ]
+
+    recipient = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='notifications',
+    )
+    category = models.CharField(max_length=40, choices=CATEGORY_CHOICES, default='SYSTEM')
+    severity = models.CharField(max_length=16, choices=SEVERITY_CHOICES, default='info')
+    title = models.CharField(max_length=180)
+    message = models.TextField()
+    link_url = models.CharField(max_length=255, blank=True, default='')
+    dedup_key = models.CharField(max_length=120, blank=True, null=True)
+    metadata = models.JSONField(default=dict, blank=True)
+    is_read = models.BooleanField(default=False)
+    read_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-created_at', '-id']
+        indexes = [
+            models.Index(fields=['recipient', 'is_read', '-created_at'], name='notif_recip_read_idx'),
+            models.Index(fields=['recipient', 'id'], name='notif_recip_id_idx'),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=['recipient', 'dedup_key'],
+                condition=models.Q(dedup_key__isnull=False),
+                name='uniq_notification_recipient_dedup_key',
+            ),
+        ]
+
+    def __str__(self):
+        return f"Notification #{self.id} -> {self.recipient_id} [{self.category}]"

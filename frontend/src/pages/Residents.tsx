@@ -1,17 +1,37 @@
 import api from '../api';
-import React, { useState, useEffect, useRef, useContext, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useContext, useCallback, useMemo } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { AuthContext } from '../components/AuthContext';
 import ResidentModal, { type ResidentHouseholdOption, type ResidentProperties } from '../components/ResidentModal';
+import ExportFieldsModal from '../components/ExportFieldsModal';
 import DialogModal, { type DialogModalProps } from '../components/DialogModal';
 import { useSettings } from '../components/SettingsContext';
-import { extractApiError } from '../utils/errorHelpers';
+import { extractApiError, extractBlobApiError } from '../utils/errorHelpers';
 import { mergeAlleyOptions } from '../utils/alleyHelpers';
-import { CIVIL_STATUS_OPTIONS, SEX_OPTIONS } from '../utils/residentOptions';
+import {
+    CIVIL_STATUS_OPTIONS,
+    SEX_OPTIONS,
+    formatUserAttributionLabel,
+    isRowPiiHidden,
+    type ResidentAttachmentItem,
+} from '../utils/residentOptions';
+import {
+    DEFAULT_COLUMN_ORDER,
+    REGISTRY_COLUMN_MAP,
+    REGISTRY_COLUMNS,
+    loadColumnPreferences,
+    moveColumnInOrder,
+    saveColumnPreferences,
+    stepColumnAmongVisible,
+    type RegistryColumnPrefs,
+} from '../utils/registryColumns';
 
 export interface ResidentData {
     id: number;
     formatted_id?: string | null;
     inhabitant_type: string;
+    residency_start_date?: string | null;
+    years_of_residency?: number | null;
     first_name: string;
     last_name: string;
     middle_name?: string;
@@ -21,6 +41,8 @@ export interface ResidentData {
     sex: string;
     civil_status: string;
     citizenship: string;
+    employment_status?: string;
+    not_in_labor_force_reason?: string | null;
     occupation?: string;
     contact_number?: string;
     email_address?: string;
@@ -42,16 +64,26 @@ export interface ResidentData {
     is_out_of_school: boolean;
     is_approved?: boolean;
     is_validated?: boolean;
+    pii_redacted?: boolean;
     validated_by_username?: string | null;
+    validated_by_display_name?: string | null;
     approved_by_username?: string | null;
+    approved_by_display_name?: string | null;
     submitted_by_username?: string | null;
+    submitted_by_display_name?: string | null;
+    update_requested_by_username?: string | null;
+    update_requested_by_display_name?: string | null;
     linked_username?: string | null;
+    linked_display_name?: string | null;
     pending_user_username?: string | null;
+    pending_user_display_name?: string | null;
     request_status?: string;
     approval_type?: string;
     rejection_reason?: string | null;
     id_picture?: string | null;
     pending_id_picture?: string | null;
+    attachments?: ResidentAttachmentItem[];
+    pending_attachments?: ResidentAttachmentItem[];
     pending_updates?: Record<string, unknown>;
 }
 
@@ -64,9 +96,20 @@ const REQUEST_BADGE_MAP: Record<string, { label: string; classes: string }> = {
 
 export default function ResidentPage() {
     const authContext = useContext(AuthContext);
+    const currentUsername = authContext?.user?.username;
     const userRole = String(authContext?.user?.role || (authContext?.user?.roles && authContext?.user?.roles[0]) || '').toUpperCase();
     const isAdmin = userRole === 'ADMIN';
     const isCaptain = userRole === 'CAPTAIN';
+
+    // Sensitive PII Visibility Toggle (Admin-only, always masked by default)
+    const [showSensitivePii, setShowSensitivePii] = useState(false);
+
+    // Custom Registry Columns & Drag-and-Drop State
+    const [columnPrefs, setColumnPrefs] = useState<RegistryColumnPrefs>(() => loadColumnPreferences(currentUsername));
+    const [showColumnsPopover, setShowColumnsPopover] = useState(false);
+    const columnsPopoverRef = useRef<HTMLDivElement>(null);
+    const [draggedColKey, setDraggedColKey] = useState<string | null>(null);
+    const [dragOverColKey, setDragOverColKey] = useState<string | null>(null);
 
     const [residents, setResidents] = useState<ResidentData[]>([]);
     const { activeAlleyNames } = useSettings();
@@ -95,8 +138,11 @@ export default function ResidentPage() {
     const [totalCount, setTotalCount] = useState(0);
     const [ordering, setOrdering] = useState('-id');
 
-    // Tab State: Resident Directory | Validation Queue (Admin) | Approval Queue (Captain)
-    const [activeTab, setActiveTab] = useState<'directory' | 'validation' | 'approval'>('directory');
+    // Tab State synced with ?tab=validation | ?tab=approval | directory
+    const [searchParams, setSearchParams] = useSearchParams();
+    const rawTabParam = (searchParams.get('tab') || '').toLowerCase();
+    const activeTab: 'directory' | 'validation' | 'approval' =
+        rawTabParam === 'validation' ? 'validation' : rawTabParam === 'approval' ? 'approval' : 'directory';
 
     // Modal State
     const [isModalOpen, setIsModalOpen] = useState(false);
@@ -112,6 +158,7 @@ export default function ResidentPage() {
     const fileInputRef = useRef<HTMLInputElement>(null);
     const [isUploading, setIsUploading] = useState(false);
     const [isExporting, setIsExporting] = useState(false);
+    const [showExportModal, setShowExportModal] = useState(false);
     const [importResults, setImportResults] = useState<{ message: string; errors: string[] } | null>(null);
 
     // Bulk Selection & Update State
@@ -228,6 +275,72 @@ export default function ResidentPage() {
     }, []);
 
     useEffect(() => {
+        setColumnPrefs(loadColumnPreferences(currentUsername));
+    }, [currentUsername]);
+
+    useEffect(() => {
+        const handleOutside = (e: MouseEvent) => {
+            if (columnsPopoverRef.current && !columnsPopoverRef.current.contains(e.target as Node)) {
+                setShowColumnsPopover(false);
+            }
+        };
+        const handleEscape = (e: KeyboardEvent) => {
+            if (e.key === 'Escape') setShowColumnsPopover(false);
+        };
+        if (showColumnsPopover) {
+            document.addEventListener('mousedown', handleOutside);
+            window.addEventListener('keydown', handleEscape);
+        }
+        return () => {
+            document.removeEventListener('mousedown', handleOutside);
+            window.removeEventListener('keydown', handleEscape);
+        };
+    }, [showColumnsPopover]);
+
+    const updateAndPersistColumnPrefs = (updater: (prev: RegistryColumnPrefs) => RegistryColumnPrefs) => {
+        setColumnPrefs((prev) => {
+            const next = updater(prev);
+            saveColumnPreferences(currentUsername, next);
+            return next;
+        });
+    };
+
+    const handleToggleColumnVisibility = (key: string) => {
+        if (key === 'formatted_id') return;
+        updateAndPersistColumnPrefs((prev) => {
+            const isHidden = prev.hidden.includes(key);
+            const nextHidden = isHidden
+                ? prev.hidden.filter((k) => k !== key)
+                : [...prev.hidden, key];
+            return { ...prev, hidden: nextHidden };
+        });
+    };
+
+    const handleStepColumn = (key: string, delta: -1 | 1) => {
+        updateAndPersistColumnPrefs((prev) => ({
+            ...prev,
+            order: stepColumnAmongVisible(prev.order, applicableColumnKeys, key, delta),
+        }));
+    };
+
+    const handleResetColumnPrefs = () => {
+        const resetPrefs: RegistryColumnPrefs = { order: [...DEFAULT_COLUMN_ORDER], hidden: [] };
+        setColumnPrefs(resetPrefs);
+        saveColumnPreferences(currentUsername, resetPrefs);
+    };
+
+    const handleHeaderDrop = (targetKey: string) => {
+        if (draggedColKey && draggedColKey !== targetKey) {
+            updateAndPersistColumnPrefs((prev) => ({
+                ...prev,
+                order: moveColumnInOrder(prev.order, draggedColKey, targetKey),
+            }));
+        }
+        setDraggedColKey(null);
+        setDragOverColKey(null);
+    };
+
+    useEffect(() => {
         const delayDebounceFn = setTimeout(() => {
             fetchResidents();
         }, 300);
@@ -264,13 +377,13 @@ export default function ResidentPage() {
             setDialog({
                 isOpen: true,
                 variant: 'confirm',
-                title: 'Validate Resident Submission(s)?',
+                title: 'Approve Resident Submission(s)?',
                 message: (
                     <span>
-                        Confirm Admin Validation for <strong>{countText}</strong>? Your username will be recorded under <strong>Validated By</strong> and the record will move to the Captain&apos;s Approval Queue.
+                        Confirm Admin approval for <strong>{countText}</strong>? Your username will be recorded under <strong>Validated By</strong> and the record will move to the Captain&apos;s Approval Queue.
                     </span>
                 ),
-                confirmText: 'Yes, Validate',
+                confirmText: 'Yes, Approve',
                 onConfirm: async () => {
                     setDialog(prev => ({ ...prev, loading: true }));
                     try {
@@ -451,14 +564,31 @@ export default function ResidentPage() {
         }
     };
 
-    // Excel Export Handler
-    const handleExportExcel = async () => {
+    // Excel Export Handler (Triggered after user confirms fields in ExportFieldsModal)
+    const executeExportExcel = async (selectedFieldKeys: string[]) => {
         setIsExporting(true);
         try {
             const isSelective = selectedRows.length > 0;
-            const response = isSelective
-                ? await api.post('/api/residents/export_excel/', { ids: selectedRows }, { responseType: 'blob' })
-                : await api.get('/api/residents/export_excel/', { responseType: 'blob' });
+            const payload: Record<string, unknown> = { fields: selectedFieldKeys };
+            if (isSelective) {
+                payload.ids = selectedRows;
+            } else {
+                if (searchQuery) payload.search = searchQuery;
+                if (ordering) payload.ordering = ordering;
+                if (filters.purok) payload.purok = filters.purok;
+                if (filters.sex) payload.sex = filters.sex;
+                if (filters.civil_status) payload.civil_status = filters.civil_status;
+                if (filters.is_4ps_beneficiary) payload.is_4ps_beneficiary = true;
+                if (filters.is_senior_citizen) payload.is_senior_citizen = true;
+                if (filters.is_pwd) payload.is_pwd = true;
+                if (filters.is_solo_parent) payload.is_solo_parent = true;
+                if (filters.is_indigenous) payload.is_indigenous = true;
+                if (filters.is_ofw) payload.is_ofw = true;
+                if (filters.is_out_of_school) payload.is_out_of_school = true;
+                if (filters.is_registered_voter) payload.is_registered_voter = true;
+            }
+
+            const response = await api.post('/api/residents/export_excel/', payload, { responseType: 'blob' });
 
             if (!(response.status >= 200 && response.status < 300)) throw new Error('Failed to export registry');
 
@@ -477,6 +607,7 @@ export default function ResidentPage() {
             link.parentNode?.removeChild(link);
             window.URL.revokeObjectURL(url);
 
+            setShowExportModal(false);
             showFeedbackModal(
                 'success',
                 'Registry Exported',
@@ -485,7 +616,8 @@ export default function ResidentPage() {
                     : 'Resident registry exported successfully and automatically archived to Documents & Records.'
             );
         } catch (error: unknown) {
-            showFeedbackModal('error', 'Export Failed', extractApiError(error, 'An error occurred while exporting the resident registry.'));
+            const errMessage = await extractBlobApiError(error, 'An error occurred while exporting the resident registry.');
+            showFeedbackModal('error', 'Export Failed', errMessage);
         } finally {
             setIsExporting(false);
         }
@@ -569,7 +701,202 @@ export default function ResidentPage() {
 
     const activeFilterCount = Object.values(filters).filter(val => val === true || (typeof val === 'string' && val !== '')).length;
     const isQueueTab = activeTab === 'validation' || activeTab === 'approval';
-    const emptyColSpan = 23 + (showCheckboxes ? 1 : 0) + (isQueueTab ? 1 : 0);
+    const canQueryDob = isAdmin || (isCaptain && activeTab === 'approval');
+
+    const applicableColumnKeys = useMemo(
+        () =>
+            columnPrefs.order.filter((key) => {
+                const def = REGISTRY_COLUMN_MAP[key];
+                return Boolean(def && (!def.queueOnly || isQueueTab));
+            }),
+        [columnPrefs.order, isQueueTab]
+    );
+
+    const visibleColumns = useMemo(
+        () =>
+            applicableColumnKeys
+                .filter((key) => key === 'formatted_id' || !columnPrefs.hidden.includes(key))
+                .map((key) => REGISTRY_COLUMN_MAP[key] || REGISTRY_COLUMNS[0]),
+        [applicableColumnKeys, columnPrefs.hidden]
+    );
+
+    const emptyColSpan = visibleColumns.length + (showCheckboxes ? 1 : 0) + 1;
+
+    const handleTabChange = (nextTab: 'directory' | 'validation' | 'approval') => {
+        if (nextTab === activeTab) return;
+        setResidents([]);
+        setSelectedRows([]);
+        setPage(1);
+        if (!isAdmin && ordering.replace('-', '') === 'birth_date') {
+            setOrdering('-id');
+        }
+        setSearchParams(nextTab === 'directory' ? {} : { tab: nextTab }, { replace: false });
+    };
+
+    const renderMaskedPill = () => (
+        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-gray-100 text-gray-500 border border-gray-200 text-[11px] font-mono">
+            ••••• <span className="font-sans text-[10px] text-gray-400">Hidden</span>
+        </span>
+    );
+
+    const renderResidentCell = (colKey: string, resident: ResidentData) => {
+        const pkLabel = resident.formatted_id || `RES-${String(resident.id).padStart(5, '0')}`;
+        const reqMeta = resident.approval_type ? REQUEST_BADGE_MAP[resident.approval_type] : null;
+        const hidePii = isRowPiiHidden(resident, isAdmin, showSensitivePii);
+
+        switch (colKey) {
+            case 'formatted_id':
+                return (
+                    <span className="inline-block px-2 py-0.5 rounded bg-gray-900 text-white text-xs font-bold font-mono">
+                        {pkLabel}
+                    </span>
+                );
+            case 'request_type':
+                return (
+                    <div className="flex flex-col gap-0.5">
+                        {reqMeta ? (
+                            <span className={`px-2 py-0.5 rounded text-[11px] font-bold border w-fit ${reqMeta.classes}`}>
+                                {reqMeta.label}
+                            </span>
+                        ) : (
+                            <span className="text-gray-400 text-xs">—</span>
+                        )}
+                        {resident.pending_user_username && (
+                            <span className="text-[11px] text-purple-700 font-medium">
+                                Claimant: {formatUserAttributionLabel(resident.pending_user_display_name, resident.pending_user_username)}
+                            </span>
+                        )}
+                        {resident.approval_type === 'NEW' && !resident.linked_username && resident.submitted_by_username && (
+                            <span className="text-[11px] text-emerald-700 font-medium">
+                                By Head: {formatUserAttributionLabel(resident.submitted_by_display_name, resident.submitted_by_username)}
+                            </span>
+                        )}
+                        {resident.approval_type === 'UPDATE' &&
+                            resident.update_requested_by_username &&
+                            resident.update_requested_by_username !== resident.linked_username && (
+                                <span className="text-[11px] text-amber-800 font-medium">
+                                    By Head: {formatUserAttributionLabel(resident.update_requested_by_display_name, resident.update_requested_by_username)}
+                                </span>
+                            )}
+                    </div>
+                );
+            case 'inhabitant_type':
+                return <span className="font-medium text-gray-900">{resident.inhabitant_type}</span>;
+            case 'last_name':
+                return <span className="font-bold text-gray-900">{resident.last_name}</span>;
+            case 'first_name':
+                return <span className="font-medium text-gray-900">{resident.first_name}</span>;
+            case 'middle_name':
+                return <span className="text-gray-600">{resident.middle_name || '-'}</span>;
+            case 'suffix':
+                return <span className="text-gray-600">{resident.suffix || '-'}</span>;
+            case 'residency_start_date':
+                return <span className="text-gray-600">{resident.residency_start_date || '—'}</span>;
+            case 'years_of_residency':
+                return (
+                    <span className="text-gray-700 font-medium">
+                        {resident.years_of_residency !== null && resident.years_of_residency !== undefined
+                            ? `${resident.years_of_residency} yr${resident.years_of_residency === 1 ? '' : 's'}`
+                            : '—'}
+                    </span>
+                );
+            case 'birth_place':
+                return hidePii ? renderMaskedPill() : <span className="text-gray-600">{resident.birth_place || '-'}</span>;
+            case 'birth_date':
+                return hidePii
+                    ? renderMaskedPill()
+                    : <span className="text-gray-600">{resident.birth_date ? new Date(resident.birth_date).toLocaleDateString() : '-'}</span>;
+            case 'sex':
+                return <span className="text-gray-600">{resident.sex}</span>;
+            case 'civil_status':
+                return <span className="text-gray-600">{resident.civil_status}</span>;
+            case 'citizenship':
+                return <span className="text-gray-600">{resident.citizenship}</span>;
+            case 'employment_status':
+                return <span className="text-gray-700 font-medium">{resident.employment_status || '-'}</span>;
+            case 'not_in_labor_force_reason':
+                return (
+                    <span className="text-gray-600">
+                        {resident.employment_status === 'Not in Labor Force' && resident.not_in_labor_force_reason
+                            ? resident.not_in_labor_force_reason
+                            : '—'}
+                    </span>
+                );
+            case 'occupation':
+                return <span className="text-gray-600">{resident.occupation || '-'}</span>;
+            case 'contact_number':
+                return hidePii ? renderMaskedPill() : <span className="text-gray-600">{resident.contact_number || '-'}</span>;
+            case 'email_address':
+                return hidePii ? renderMaskedPill() : <span className="text-gray-600">{resident.email_address || '-'}</span>;
+            case 'highest_education':
+                return <span className="text-gray-600">{resident.highest_education || '-'}</span>;
+            case 'mothers_first_name':
+                return hidePii ? renderMaskedPill() : <span className="text-gray-600">{resident.mothers_first_name || '-'}</span>;
+            case 'mothers_middle_name':
+                return hidePii ? renderMaskedPill() : <span className="text-gray-600">{resident.mothers_middle_name || '-'}</span>;
+            case 'mothers_last_name':
+                return hidePii ? renderMaskedPill() : <span className="text-gray-600">{resident.mothers_last_name || '-'}</span>;
+            case 'purok':
+                return <span className="font-medium text-gray-900">{resident.purok}</span>;
+            case 'is_registered_voter':
+                return resident.is_registered_voter ? (
+                    <span className="bg-emerald-100 text-emerald-700 px-2 py-0.5 rounded text-[10px] font-bold border border-emerald-200">Registered</span>
+                ) : (
+                    <span className="bg-gray-100 text-gray-600 px-2 py-0.5 rounded text-[10px] font-bold border border-gray-200">Not Registered</span>
+                );
+            case 'welfare_sectors':
+                return (
+                    <div className="flex gap-1.5 flex-wrap w-48">
+                        {resident.is_4ps_beneficiary && <span className="bg-purple-100 text-purple-700 px-2 py-0.5 rounded text-[10px] font-bold border border-purple-200">4Ps</span>}
+                        {resident.is_senior_citizen && <span className="bg-orange-100 text-orange-700 px-2 py-0.5 rounded text-[10px] font-bold border border-orange-200">Senior</span>}
+                        {resident.is_pwd && <span className="bg-blue-100 text-blue-700 px-2 py-0.5 rounded text-[10px] font-bold border border-blue-200">PWD</span>}
+                        {resident.is_solo_parent && <span className="bg-pink-100 text-pink-700 px-2 py-0.5 rounded text-[10px] font-bold border border-pink-200">Solo Parent</span>}
+                        {resident.is_indigenous && <span className="bg-yellow-100 text-yellow-700 px-2 py-0.5 rounded text-[10px] font-bold border border-yellow-200">IP</span>}
+                        {resident.is_ofw && <span className="bg-cyan-100 text-cyan-700 px-2 py-0.5 rounded text-[10px] font-bold border border-cyan-200">OFW</span>}
+                        {resident.is_out_of_school && <span className="bg-red-100 text-red-700 px-2 py-0.5 rounded text-[10px] font-bold border border-red-200">OSC/OSY</span>}
+                        {!resident.is_4ps_beneficiary && !resident.is_senior_citizen && !resident.is_pwd && !resident.is_solo_parent && !resident.is_indigenous && !resident.is_ofw && !resident.is_out_of_school && (
+                            <span className="text-gray-400 text-xs italic">None</span>
+                        )}
+                    </div>
+                );
+            case 'validated_by':
+                return (
+                    <span className="text-xs">
+                        {activeTab === 'validation' ? (
+                            <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-800 font-bold border border-amber-200">
+                                Pending Validation
+                            </span>
+                        ) : resident.validated_by_username ? (
+                            <span className="px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 font-bold border border-emerald-200">
+                                {formatUserAttributionLabel(resident.validated_by_display_name, resident.validated_by_username)}
+                            </span>
+                        ) : (
+                            <span className="text-gray-400 italic">Legacy Record</span>
+                        )}
+                    </span>
+                );
+            case 'approved_by':
+                return (
+                    <span className="text-xs">
+                        {activeTab === 'approval' ? (
+                            <span className="px-2 py-0.5 rounded bg-indigo-100 text-indigo-800 font-bold border border-indigo-200">
+                                Pending Approval
+                            </span>
+                        ) : resident.approved_by_username ? (
+                            <span className="px-2 py-0.5 rounded bg-blue-50 text-blue-800 font-bold border border-blue-200">
+                                {formatUserAttributionLabel(resident.approved_by_display_name, resident.approved_by_username)}
+                            </span>
+                        ) : activeTab === 'validation' ? (
+                            <span className="text-gray-400 italic">Awaiting Validation</span>
+                        ) : (
+                            <span className="text-gray-400 italic">Legacy Record</span>
+                        )}
+                    </span>
+                );
+            default:
+                return <span className="text-gray-400">—</span>;
+        }
+    };
 
     return (
         <div className="h-full w-full flex flex-col bg-gray-100 overflow-hidden text-gray-800">
@@ -600,7 +927,7 @@ export default function ResidentPage() {
                                         </>
                                     )}
                                     <button
-                                        onClick={handleExportExcel}
+                                        onClick={() => setShowExportModal(true)}
                                         disabled={isExporting}
                                         className="flex-1 sm:flex-initial justify-center bg-teal-600 text-white px-3 sm:px-5 py-2 rounded-lg text-xs sm:text-sm font-semibold hover:bg-teal-700 shadow-sm transition-colors flex items-center gap-1.5 sm:gap-2 disabled:opacity-50 min-h-[38px]"
                                     >
@@ -614,7 +941,7 @@ export default function ResidentPage() {
                     {/* TABS: DIRECTORY | VALIDATION QUEUE | APPROVAL QUEUE */}
                     <div className="flex flex-wrap gap-1 border-b border-gray-200 mb-6">
                         <button
-                            onClick={() => { setActiveTab('directory'); setPage(1); setSelectedRows([]); }}
+                            onClick={() => handleTabChange('directory')}
                             className={`py-2 px-4 text-sm font-semibold border-b-2 transition-colors ${
                                 activeTab === 'directory'
                                     ? 'border-green-600 text-green-700'
@@ -624,7 +951,7 @@ export default function ResidentPage() {
                             Resident Directory
                         </button>
                         <button
-                            onClick={() => { setActiveTab('validation'); setPage(1); setSelectedRows([]); }}
+                            onClick={() => handleTabChange('validation')}
                             className={`py-2 px-4 text-sm font-semibold border-b-2 transition-colors ${
                                 activeTab === 'validation'
                                     ? 'border-amber-500 text-amber-700'
@@ -634,7 +961,7 @@ export default function ResidentPage() {
                             Validation Queue (Admin)
                         </button>
                         <button
-                            onClick={() => { setActiveTab('approval'); setPage(1); setSelectedRows([]); }}
+                            onClick={() => handleTabChange('approval')}
                             className={`py-2 px-4 text-sm font-semibold border-b-2 transition-colors ${
                                 activeTab === 'approval'
                                     ? 'border-indigo-600 text-indigo-700'
@@ -645,11 +972,11 @@ export default function ResidentPage() {
                         </button>
                     </div>
 
-                    <div className="bg-white rounded-xl shadow-sm border border-gray-200 overflow-hidden mb-6 relative">
+                    <div className="bg-white rounded-xl shadow-sm border border-gray-200 mb-6 relative">
 
                         {/* FLOATING BULK ACTION BAR */}
                         {selectedRows.length > 0 && (
-                            <div className="absolute top-0 left-0 w-full bg-green-600 text-white px-3 sm:px-6 py-2.5 sm:py-3 flex flex-wrap gap-2 justify-between items-center z-20 shadow-md">
+                            <div className="rounded-t-xl absolute top-0 left-0 w-full bg-green-600 text-white px-3 sm:px-6 py-2.5 sm:py-3 flex flex-wrap gap-2 justify-between items-center z-20 shadow-md">
                                 <div className="font-semibold flex items-center gap-2">
                                     <span className="bg-white text-green-700 px-2 py-0.5 rounded-md text-xs">{selectedRows.length}</span>
                                     Residents Selected
@@ -657,7 +984,7 @@ export default function ResidentPage() {
                                 <div className="flex flex-wrap gap-2 sm:gap-3 items-center">
                                     {activeTab === 'directory' && (
                                         <button
-                                            onClick={handleExportExcel}
+                                            onClick={() => setShowExportModal(true)}
                                             disabled={isExporting}
                                             className="bg-white text-teal-700 hover:bg-teal-50 px-3 sm:px-4 py-1.5 rounded-md text-xs sm:text-sm font-bold shadow-sm transition-colors flex items-center gap-1.5 sm:gap-2 disabled:opacity-50"
                                         >
@@ -685,9 +1012,9 @@ export default function ResidentPage() {
                                         <>
                                             <button
                                                 onClick={() => triggerQueueAction('validate', true)}
-                                                className="bg-white text-amber-700 hover:bg-amber-50 px-3 sm:px-4 py-1.5 rounded-md text-xs sm:text-sm font-bold shadow-sm transition-colors"
+                                                className="bg-white text-green-700 hover:bg-green-50 px-3 sm:px-4 py-1.5 rounded-md text-xs sm:text-sm font-bold shadow-sm transition-colors"
                                             >
-                                                Validate Selected
+                                                Approve Selected
                                             </button>
                                             <button
                                                 onClick={() => triggerQueueAction('reject_validation', true)}
@@ -722,28 +1049,135 @@ export default function ResidentPage() {
                         )}
 
                         {/* Search & Filter Trigger Bar */}
-                        <div className="p-4 border-b border-gray-200 flex flex-wrap gap-3 justify-between items-center bg-white">
-                            <div className="relative flex-1 max-w-2xl">
+                        <div className="rounded-t-xl p-4 border-b border-gray-200 flex flex-wrap gap-3 justify-between items-center bg-white">
+                            <div className="relative flex-1 min-w-[220px] max-w-2xl">
                                 <svg className="w-4 h-4 absolute left-3 top-3 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" /></svg>
                                 <input
                                     type="text"
-                                    placeholder="Search by Resident ID (e.g. RES-00104), name, alley, or birthdate..."
+                                    placeholder={
+                                        canQueryDob
+                                            ? "Search by ID, name, alley, household, occupation, welfare, phone, email, birthplace, or birthdate..."
+                                            : "Search by ID, name, alley, household, occupation, education, residency, or welfare..."
+                                    }
                                     value={searchQuery}
                                     onChange={(e) => { setSearchQuery(e.target.value); setPage(1); }}
                                     className="w-full pl-10 pr-4 py-2 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-1 focus:ring-green-500 transition-colors"
                                 />
                             </div>
-                            <button
-                                onClick={() => setShowFilters(!showFilters)}
-                                className={`px-4 py-2 rounded-lg text-sm font-semibold border flex items-center gap-2 transition-colors ${
-                                    showFilters || activeFilterCount > 0
-                                        ? 'bg-green-50 border-green-200 text-green-700'
-                                        : 'bg-white border-gray-300 text-gray-700 hover:bg-gray-50'
-                                }`}
-                            >
-                                <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M3 4a1 1 0 011-1h16a1 1 0 011 1v2.586a1 1 0 01-.293.707l-6.414 6.414a1 1 0 00-.293.707V17l-4 4v-6.586a1 1 0 00-.293-.707L3.293 7.293A1 1 0 013 6.586V4z" /></svg>
-                                Filters {activeFilterCount > 0 && <span className="bg-green-600 text-white rounded-full px-2 py-0.5 text-xs">{activeFilterCount}</span>}
-                            </button>
+                            <div className="flex flex-wrap items-center gap-2">
+                                {isAdmin && (
+                                    <button
+                                        type="button"
+                                        onClick={() => setShowSensitivePii(v => !v)}
+                                        className={`px-3.5 py-2 rounded-lg text-sm font-semibold border flex items-center gap-2 transition-colors ${
+                                            showSensitivePii
+                                                ? 'bg-amber-50 border-amber-300 text-amber-800 hover:bg-amber-100'
+                                                : 'bg-white border-gray-300 text-gray-700 hover:bg-gray-50'
+                                        }`}
+                                        title={showSensitivePii ? 'Mask sensitive PII columns' : 'Reveal sensitive PII columns (Contact, Email, Birth Date/Place, Mother\'s Name)'}
+                                    >
+                                        <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                            {showSensitivePii ? (
+                                                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13.875 18.825A10.05 10.05 0 0112 19c-4.478 0-8.268-2.943-9.543-7a9.97 9.97 0 011.563-3.029m5.858.908a3 3 0 114.243 4.243M9.878 9.878l4.242 4.242M9.88 9.88l-3.29-3.29m7.532 7.532l3.29 3.29M3 3l3.59 3.59m0 0A9.953 9.953 0 0112 5c4.478 0 8.268 2.943 9.543 7a10.025 10.025 0 01-4.132 5.411m0 0L21 21" />
+                                            ) : (
+                                                <>
+                                                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
+                                                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z" />
+                                                </>
+                                            )}
+                                        </svg>
+                                        <span>{showSensitivePii ? 'Hide Sensitive Info' : 'Unhide Sensitive Info'}</span>
+                                    </button>
+                                )}
+
+                                <div className="relative" ref={columnsPopoverRef}>
+                                    <button
+                                        type="button"
+                                        onClick={() => setShowColumnsPopover(v => !v)}
+                                        className={`px-3.5 py-2 rounded-lg text-sm font-semibold border flex items-center gap-2 transition-colors ${
+                                            showColumnsPopover
+                                                ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                                                : 'bg-white border-gray-300 text-gray-700 hover:bg-gray-50'
+                                        }`}
+                                    >
+                                        <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 17V7m0 10a2 2 0 01-2 2H5a2 2 0 01-2-2V7a2 2 0 012-2h2a2 2 0 012 2m0 10a2 2 0 002 2h2a2 2 0 002-2M9 7a2 2 0 012-2h2a2 2 0 012 2m0 10V7m0 10a2 2 0 002 2h2a2 2 0 002-2V7a2 2 0 00-2-2h-2a2 2 0 00-2 2" />
+                                        </svg>
+                                        <span>Columns</span>
+                                    </button>
+
+                                    {showColumnsPopover && (
+                                        <div className="absolute right-0 mt-2 w-80 bg-white rounded-xl shadow-xl border border-gray-200 z-40 overflow-hidden">
+                                            <div className="px-4 py-3 bg-gray-50 border-b border-gray-200 flex items-center justify-between">
+                                                <div>
+                                                    <h4 className="text-xs font-bold text-gray-800 uppercase tracking-wider">Customize Columns</h4>
+                                                    <p className="text-[11px] text-gray-500">Drag headers or reorder below</p>
+                                                </div>
+                                                <button
+                                                    type="button"
+                                                    onClick={handleResetColumnPrefs}
+                                                    className="text-xs font-semibold text-blue-600 hover:underline"
+                                                >
+                                                    Reset to Default
+                                                </button>
+                                            </div>
+                                            <div className="max-h-72 overflow-y-auto divide-y divide-gray-100 p-2">
+                                                {applicableColumnKeys.map((key, idx) => {
+                                                    const def = REGISTRY_COLUMN_MAP[key];
+                                                    if (!def) return null;
+                                                    const isVisible = key === 'formatted_id' || !columnPrefs.hidden.includes(key);
+                                                    return (
+                                                        <div key={key} className="flex items-center justify-between gap-2 px-2 py-1.5 rounded hover:bg-gray-50">
+                                                            <label className="flex items-center gap-2 text-xs font-medium text-gray-700 cursor-pointer min-w-0 flex-1">
+                                                                <input
+                                                                    type="checkbox"
+                                                                    checked={isVisible}
+                                                                    disabled={def.core}
+                                                                    onChange={() => handleToggleColumnVisibility(key)}
+                                                                    className="w-3.5 h-3.5 rounded text-green-600 disabled:opacity-50"
+                                                                />
+                                                                <span className="truncate">{def.label}</span>
+                                                            </label>
+                                                            <div className="flex items-center gap-1 shrink-0">
+                                                                <button
+                                                                    type="button"
+                                                                    disabled={idx === 0}
+                                                                    onClick={() => handleStepColumn(key, -1)}
+                                                                    className="px-1.5 py-0.5 text-[11px] font-bold border border-gray-200 rounded bg-white hover:bg-gray-100 disabled:opacity-30"
+                                                                    title="Move Up"
+                                                                >
+                                                                    ↑
+                                                                </button>
+                                                                <button
+                                                                    type="button"
+                                                                    disabled={idx === applicableColumnKeys.length - 1}
+                                                                    onClick={() => handleStepColumn(key, 1)}
+                                                                    className="px-1.5 py-0.5 text-[11px] font-bold border border-gray-200 rounded bg-white hover:bg-gray-100 disabled:opacity-30"
+                                                                    title="Move Down"
+                                                                >
+                                                                    ↓
+                                                                </button>
+                                                            </div>
+                                                        </div>
+                                                    );
+                                                })}
+                                            </div>
+                                        </div>
+                                    )}
+                                </div>
+
+                                <button
+                                    onClick={() => setShowFilters(!showFilters)}
+                                    className={`px-4 py-2 rounded-lg text-sm font-semibold border flex items-center gap-2 transition-colors ${
+                                        showFilters || activeFilterCount > 0
+                                            ? 'bg-green-50 border-green-200 text-green-700'
+                                            : 'bg-white border-gray-300 text-gray-700 hover:bg-gray-50'
+                                    }`}
+                                >
+                                    <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M3 4a1 1 0 011-1h16a1 1 0 011 1v2.586a1 1 0 01-.293.707l-6.414 6.414a1 1 0 00-.293.707V17l-4 4v-6.586a1 1 0 00-.293-.707L3.293 7.293A1 1 0 013 6.586V4z" /></svg>
+                                    Filters {activeFilterCount > 0 && <span className="bg-green-600 text-white rounded-full px-2 py-0.5 text-xs">{activeFilterCount}</span>}
+                                </button>
+                            </div>
                         </div>
 
                         {/* Expandable Filter Panel */}
@@ -833,51 +1267,67 @@ export default function ResidentPage() {
                                                 />
                                             </th>
                                         )}
-                                        <th
-                                            className="px-6 py-4 cursor-pointer hover:bg-gray-200"
-                                            onClick={() => { setOrdering(ordering === 'id' ? '-id' : 'id'); setPage(1); }}
-                                        >
-                                            <div className="flex items-center gap-1">Resident ID {ordering === 'id' ? '↑' : ordering === '-id' ? '↓' : ''}</div>
-                                        </th>
-                                        {isQueueTab && <th className="px-6 py-4">Request Type</th>}
-                                        <th className="px-6 py-4">Inhabitant Type</th>
-                                        <th className="px-6 py-4 cursor-pointer hover:bg-gray-200" onClick={() => { setOrdering(ordering === 'last_name' ? '-last_name' : 'last_name'); setPage(1); }}>
-                                            <div className="flex items-center gap-1">Last Name {ordering === 'last_name' ? '↑' : ordering === '-last_name' ? '↓' : ''}</div>
-                                        </th>
-                                        <th className="px-6 py-4 cursor-pointer hover:bg-gray-200" onClick={() => { setOrdering(ordering === 'first_name' ? '-first_name' : 'first_name'); setPage(1); }}>
-                                            <div className="flex items-center gap-1">First Name {ordering === 'first_name' ? '↑' : ordering === '-first_name' ? '↓' : ''}</div>
-                                        </th>
-                                        <th className="px-6 py-4">Middle Name</th>
-                                        <th className="px-6 py-4">Suffix</th>
-                                        <th className="px-6 py-4">Birth Place</th>
-                                        <th className="px-6 py-4 cursor-pointer hover:bg-gray-200" onClick={() => { setOrdering(ordering === 'birth_date' ? '-birth_date' : 'birth_date'); setPage(1); }}>
-                                            <div className="flex items-center gap-1">Birthdate {ordering === 'birth_date' ? '↑' : ordering === '-birth_date' ? '↓' : ''}</div>
-                                        </th>
-                                        <th className="px-6 py-4">Sex</th>
-                                        <th className="px-6 py-4">Civil Status</th>
-                                        <th className="px-6 py-4">Citizenship</th>
-                                        <th className="px-6 py-4">Occupation</th>
-                                        <th className="px-6 py-4">Contact Number</th>
-                                        <th className="px-6 py-4">Email Address</th>
-                                        <th className="px-6 py-4">Highest Education</th>
-                                        <th className="px-6 py-4">Mother&apos;s First Name</th>
-                                        <th className="px-6 py-4">Mother&apos;s Middle Name</th>
-                                        <th className="px-6 py-4">Mother&apos;s Last Name</th>
-                                        <th className="px-6 py-4 cursor-pointer hover:bg-gray-200" onClick={() => { setOrdering(ordering === 'purok' ? '-purok' : 'purok'); setPage(1); }}>
-                                            <div className="flex items-center gap-1">Alley {ordering === 'purok' ? '↑' : ordering === '-purok' ? '↓' : ''}</div>
-                                        </th>
-                                        <th className="px-6 py-4">Voter Status</th>
-                                        <th className="px-6 py-4">Welfare Status</th>
-                                        <th className="px-6 py-4">Validated By</th>
-                                        <th className="px-6 py-4">Approved By</th>
+                                        {visibleColumns.map((col) => {
+                                            const canSort = Boolean(col.sortField && (col.sortField !== 'birth_date' || canQueryDob));
+                                            const isDragOver = dragOverColKey === col.key && draggedColKey !== col.key;
+                                            return (
+                                                <th
+                                                    key={col.key}
+                                                    draggable
+                                                    onDragStart={(e) => {
+                                                        setDraggedColKey(col.key);
+                                                        e.dataTransfer.effectAllowed = 'move';
+                                                        e.dataTransfer.setData('text/plain', col.key);
+                                                    }}
+                                                    onDragOver={(e) => {
+                                                        e.preventDefault();
+                                                        if (dragOverColKey !== col.key) setDragOverColKey(col.key);
+                                                    }}
+                                                    onDragLeave={() => {
+                                                        if (dragOverColKey === col.key) setDragOverColKey(null);
+                                                    }}
+                                                    onDrop={(e) => {
+                                                        e.preventDefault();
+                                                        handleHeaderDrop(col.key);
+                                                    }}
+                                                    onDragEnd={() => {
+                                                        setDraggedColKey(null);
+                                                        setDragOverColKey(null);
+                                                    }}
+                                                    title="Drag column header to reorder"
+                                                    className={`px-6 py-4 select-none transition-colors cursor-grab active:cursor-grabbing ${
+                                                        isDragOver ? 'bg-green-100 border-l-2 border-l-green-600' : 'hover:bg-gray-100'
+                                                    }`}
+                                                >
+                                                    <div className="flex items-center gap-1.5">
+                                                        <span className="text-gray-400 text-[11px] leading-none" aria-hidden="true">⋮⋮</span>
+                                                        {canSort && col.sortField ? (
+                                                            <button
+                                                                type="button"
+                                                                onClick={(e) => {
+                                                                    e.stopPropagation();
+                                                                    const sf = col.sortField!;
+                                                                    setOrdering(ordering === sf ? `-${sf}` : sf);
+                                                                    setPage(1);
+                                                                }}
+                                                                className="flex items-center gap-1 font-bold uppercase tracking-wider hover:text-green-700"
+                                                            >
+                                                                <span>{col.label}</span>
+                                                                <span>{ordering === col.sortField ? '↑' : ordering === `-${col.sortField}` ? '↓' : ''}</span>
+                                                            </button>
+                                                        ) : (
+                                                            <span>{col.label}</span>
+                                                        )}
+                                                    </div>
+                                                </th>
+                                            );
+                                        })}
                                         <th className="px-6 py-4 text-center sticky right-0 bg-gray-50 shadow-[-4px_0_10px_-4px_rgba(0,0,0,0.1)] z-10">Actions</th>
                                     </tr>
                                 </thead>
                                 <tbody className="divide-y divide-gray-100 bg-white">
                                     {residents.length > 0 ? residents.map((resident) => {
                                         const isSelected = selectedRows.includes(resident.id);
-                                        const pkLabel = resident.formatted_id || `RES-${String(resident.id).padStart(5, '0')}`;
-                                        const reqMeta = resident.approval_type ? REQUEST_BADGE_MAP[resident.approval_type] : null;
                                         return (
                                             <tr key={resident.id} className={`group hover:bg-gray-50 transition-colors ${isSelected ? 'bg-green-50' : 'bg-white'}`}>
                                                 {showCheckboxes && (
@@ -890,101 +1340,11 @@ export default function ResidentPage() {
                                                         />
                                                     </td>
                                                 )}
-                                                <td className="px-6 py-4">
-                                                    <span className="inline-block px-2 py-0.5 rounded bg-gray-900 text-white text-xs font-bold font-mono">
-                                                        {pkLabel}
-                                                    </span>
-                                                </td>
-                                                {isQueueTab && (
-                                                    <td className="px-6 py-4">
-                                                        <div className="flex flex-col gap-0.5">
-                                                            {reqMeta ? (
-                                                                <span className={`px-2 py-0.5 rounded text-[11px] font-bold border w-fit ${reqMeta.classes}`}>
-                                                                    {reqMeta.label}
-                                                                </span>
-                                                            ) : (
-                                                                <span className="text-gray-400 text-xs">—</span>
-                                                            )}
-                                                            {resident.pending_user_username && (
-                                                                <span className="text-[11px] text-purple-700 font-medium">
-                                                                    Claimant: @{resident.pending_user_username}
-                                                                </span>
-                                                            )}
-                                                            {resident.approval_type === 'NEW' && !resident.linked_username && resident.submitted_by_username && (
-                                                                <span className="text-[11px] text-emerald-700 font-medium">
-                                                                    By Head: @{resident.submitted_by_username}
-                                                                </span>
-                                                            )}
-                                                        </div>
+                                                {visibleColumns.map((col) => (
+                                                    <td key={col.key} className="px-6 py-4">
+                                                        {renderResidentCell(col.key, resident)}
                                                     </td>
-                                                )}
-                                                <td className="px-6 py-4 font-medium text-gray-900">{resident.inhabitant_type}</td>
-                                                <td className="px-6 py-4 font-bold text-gray-900">{resident.last_name}</td>
-                                                <td className="px-6 py-4 font-medium text-gray-900">{resident.first_name}</td>
-                                                <td className="px-6 py-4 text-gray-600">{resident.middle_name || '-'}</td>
-                                                <td className="px-6 py-4 text-gray-600">{resident.suffix || '-'}</td>
-                                                <td className="px-6 py-4 text-gray-600">{resident.birth_place || '-'}</td>
-                                                <td className="px-6 py-4 text-gray-600">
-                                                    {resident.birth_date ? new Date(resident.birth_date).toLocaleDateString() : '-'}
-                                                </td>
-                                                <td className="px-6 py-4 text-gray-600">{resident.sex}</td>
-                                                <td className="px-6 py-4 text-gray-600">{resident.civil_status}</td>
-                                                <td className="px-6 py-4 text-gray-600">{resident.citizenship}</td>
-                                                <td className="px-6 py-4 text-gray-600">{resident.occupation || '-'}</td>
-                                                <td className="px-6 py-4 text-gray-600">{resident.contact_number || '-'}</td>
-                                                <td className="px-6 py-4 text-gray-600">{resident.email_address || '-'}</td>
-                                                <td className="px-6 py-4 text-gray-600">{resident.highest_education || '-'}</td>
-                                                <td className="px-6 py-4 text-gray-600">{resident.mothers_first_name || '-'}</td>
-                                                <td className="px-6 py-4 text-gray-600">{resident.mothers_middle_name || '-'}</td>
-                                                <td className="px-6 py-4 text-gray-600">{resident.mothers_last_name || '-'}</td>
-                                                <td className="px-6 py-4 font-medium text-gray-900">{resident.purok}</td>
-                                                <td className="px-6 py-4">
-                                                    {resident.is_registered_voter ? (
-                                                        <span className="bg-emerald-100 text-emerald-700 px-2 py-0.5 rounded text-[10px] font-bold border border-emerald-200">Registered</span>
-                                                    ) : (
-                                                        <span className="bg-gray-100 text-gray-600 px-2 py-0.5 rounded text-[10px] font-bold border border-gray-200">Not Registered</span>
-                                                    )}
-                                                </td>
-                                                <td className="px-6 py-4 flex gap-1.5 flex-wrap w-48">
-                                                    {resident.is_4ps_beneficiary && <span className="bg-purple-100 text-purple-700 px-2 py-0.5 rounded text-[10px] font-bold border border-purple-200">4Ps</span>}
-                                                    {resident.is_senior_citizen && <span className="bg-orange-100 text-orange-700 px-2 py-0.5 rounded text-[10px] font-bold border border-orange-200">Senior</span>}
-                                                    {resident.is_pwd && <span className="bg-blue-100 text-blue-700 px-2 py-0.5 rounded text-[10px] font-bold border border-blue-200">PWD</span>}
-                                                    {resident.is_solo_parent && <span className="bg-pink-100 text-pink-700 px-2 py-0.5 rounded text-[10px] font-bold border border-pink-200">Solo Parent</span>}
-                                                    {resident.is_indigenous && <span className="bg-yellow-100 text-yellow-700 px-2 py-0.5 rounded text-[10px] font-bold border border-yellow-200">IP</span>}
-                                                    {resident.is_ofw && <span className="bg-cyan-100 text-cyan-700 px-2 py-0.5 rounded text-[10px] font-bold border border-cyan-200">OFW</span>}
-                                                    {resident.is_out_of_school && <span className="bg-red-100 text-red-700 px-2 py-0.5 rounded text-[10px] font-bold border border-red-200">OSC/OSY</span>}
-                                                    {!resident.is_4ps_beneficiary && !resident.is_senior_citizen && !resident.is_pwd && !resident.is_solo_parent && !resident.is_indigenous && !resident.is_ofw && !resident.is_out_of_school && (
-                                                        <span className="text-gray-400 text-xs italic">None</span>
-                                                    )}
-                                                </td>
-                                                <td className="px-6 py-4 text-xs">
-                                                    {activeTab === 'validation' ? (
-                                                        <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-800 font-bold border border-amber-200">
-                                                            Pending Validation
-                                                        </span>
-                                                    ) : resident.validated_by_username ? (
-                                                        <span className="px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 font-bold border border-emerald-200 font-mono">
-                                                            @{resident.validated_by_username}
-                                                        </span>
-                                                    ) : (
-                                                        <span className="text-gray-400 italic">Legacy Record</span>
-                                                    )}
-                                                </td>
-                                                <td className="px-6 py-4 text-xs">
-                                                    {activeTab === 'approval' ? (
-                                                        <span className="px-2 py-0.5 rounded bg-indigo-100 text-indigo-800 font-bold border border-indigo-200">
-                                                            Pending Approval
-                                                        </span>
-                                                    ) : resident.approved_by_username ? (
-                                                        <span className="px-2 py-0.5 rounded bg-blue-50 text-blue-800 font-bold border border-blue-200 font-mono">
-                                                            @{resident.approved_by_username}
-                                                        </span>
-                                                    ) : activeTab === 'validation' ? (
-                                                        <span className="text-gray-400 italic">Awaiting Validation</span>
-                                                    ) : (
-                                                        <span className="text-gray-400 italic">Legacy Record</span>
-                                                    )}
-                                                </td>
+                                                ))}
 
                                                 <td className={`px-6 py-4 text-center sticky right-0 z-10 shadow-[-4px_0_10px_-4px_rgba(0,0,0,0.1)] transition-colors ${isSelected ? 'bg-green-50 group-hover:bg-gray-50' : 'bg-white group-hover:bg-gray-50'}`}>
                                                     <div className="flex gap-2 justify-center">
@@ -1017,9 +1377,9 @@ export default function ResidentPage() {
                                                             <>
                                                                 <button
                                                                     onClick={() => triggerQueueAction('validate', false, resident.id)}
-                                                                    className="text-amber-700 hover:text-amber-900 bg-amber-50 px-2.5 py-1.5 rounded-lg border border-amber-200 transition-colors font-bold text-xs"
+                                                                    className="text-green-700 hover:text-green-900 bg-green-50 px-2.5 py-1.5 rounded-lg border border-green-200 transition-colors font-bold text-xs"
                                                                 >
-                                                                    Validate
+                                                                    Approve
                                                                 </button>
                                                                 <button
                                                                     onClick={() => triggerQueueAction('reject_validation', false, resident.id)}
@@ -1212,6 +1572,9 @@ export default function ResidentPage() {
                     mode={modalMode}
                     resident={selectedResident}
                     households={householdOptions}
+                    piiHidden={isRowPiiHidden(selectedResident, isAdmin, showSensitivePii)}
+                    canTogglePii={isAdmin && modalMode === 'view'}
+                    onTogglePii={() => setShowSensitivePii((v) => !v)}
                     onClose={() => {
                         setIsModalOpen(false);
                         setIsConfirmingSave(false);
@@ -1223,6 +1586,15 @@ export default function ResidentPage() {
                     }}
                 />
             )}
+
+            <ExportFieldsModal
+                isOpen={showExportModal}
+                isAdmin={isAdmin}
+                selectedRowCount={selectedRows.length}
+                isExporting={isExporting}
+                onClose={() => setShowExportModal(false)}
+                onConfirmExport={executeExportExcel}
+            />
 
             {isConfirmingSave && (
                 <div className="fixed inset-0 z-[99999] flex items-center justify-center bg-black/50 backdrop-blur-sm p-4">

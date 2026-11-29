@@ -1,4 +1,4 @@
-from datetime import date
+from django.utils import timezone
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
@@ -12,13 +12,56 @@ import openpyxl
 from openpyxl.styles import Font, Alignment, Border, Side
 from django.http import HttpResponse
 
-def get_rbi_form_c_data():
-    residents = Resident.objects.filter(is_approved=True)
-    res_data = residents.values(
-        'birth_date', 'sex', 'is_indigenous', 'is_out_of_school', 'is_pwd', 'is_ofw', 'is_solo_parent', 'is_senior_citizen', 'employment_status', 'civil_status', 'citizenship', 'occupation'
-    )
+def compute_age_months_years(birth_date, ref_date):
+    """Computes exact completed months and years as of ref_date; returns (0, 0) if unset."""
+    if not birth_date:
+        return 0, 0
+    months = (ref_date.year - birth_date.year) * 12 + ref_date.month - birth_date.month
+    if ref_date.day < birth_date.day:
+        months -= 1
+    months = max(months, 0)
+    return months, months // 12
 
-    today = date.today()
+
+def resolve_effective_employment_status(employment_status, occupation):
+    """Applies RBI Form C fallback classification for legacy rows lacking explicit employment_status."""
+    if employment_status:
+        return employment_status
+    occ = (occupation or '').strip().lower()
+    if not occ:
+        return employment_status
+    if occ in ('none', 'n/a', 'unemployed', 'wala'):
+        return 'Unemployed'
+    if occ == 'student':
+        return 'Not in Labor Force'
+    return 'Employed'
+
+
+def resolve_not_in_labor_force_reason(raw_reason, occupation, valid_reasons):
+    """Normalizes Not in Labor Force reason with legacy Student occupation fallback."""
+    reason_val = (raw_reason or '').strip()
+    occ = (occupation or '').strip().lower()
+    if not reason_val and occ == 'student':
+        reason_val = 'Student'
+    return reason_val if reason_val in valid_reasons else 'Unspecified'
+
+
+def is_effective_ofw(is_ofw_flag, occupation):
+    """Identifies OFW residents using explicit boolean flag or occupation indicator."""
+    occ = (occupation or '').strip().lower()
+    return bool(is_ofw_flag or ('ofw' in occ or 'overseas' in occ))
+
+
+def get_rbi_form_c_data(res_data=None):
+    if res_data is None:
+        residents = Resident.objects.filter(is_approved=True)
+        res_data = list(residents.values(
+            'birth_date', 'sex', 'is_indigenous', 'is_out_of_school', 'is_pwd', 'is_ofw',
+            'is_solo_parent', 'is_senior_citizen', 'employment_status', 'not_in_labor_force_reason',
+            'civil_status', 'citizenship', 'occupation'
+        ))
+
+    today = timezone.localdate()
 
     def init_sector():
         return {'male': 0, 'female': 0, 'total': 0}
@@ -46,19 +89,15 @@ def get_rbi_form_c_data():
     }
     civil_status = {'single': init_sector(), 'married': init_sector()}
     citizenship = {'filipino': init_sector(), 'foreigner': init_sector()}
+    valid_nilf_reasons = {choice_val for choice_val, _ in Resident.NOT_IN_LABOR_FORCE_REASON_CHOICES}
+    not_in_labor_force_breakdown = {choice_val: 0 for choice_val, _ in Resident.NOT_IN_LABOR_FORCE_REASON_CHOICES}
+    not_in_labor_force_breakdown['Unspecified'] = 0
 
     for r in res_data:
         sex = 'male' if r['sex'] == 'Male' else 'female'
         
         # AGE CALCULATION
-        months = 0
-        years = 0
-        bdate = r['birth_date']
-        if bdate:
-            months = (today.year - bdate.year) * 12 + today.month - bdate.month
-            if today.day < bdate.day:
-                months -= 1
-            years = months // 12
+        months, years = compute_age_months_years(r['birth_date'], today)
         
         # Age Brackets Mapping
         bracket = None
@@ -86,18 +125,8 @@ def get_rbi_form_c_data():
         age_brackets[bracket]['total'] += 1
 
         # --- FALLBACK LOGIC FOR EXISTING DATA ---
-        emp_status = r['employment_status']
-        occ = (r['occupation'] or '').strip().lower()
-        
-        if not emp_status and occ:
-            if occ in ['none', 'n/a', 'unemployed', 'wala']:
-                emp_status = 'Unemployed'
-            elif occ == 'student':
-                emp_status = 'Not in Labor Force'
-            else:
-                emp_status = 'Employed'
-
-        is_ofw = r['is_ofw'] or ('ofw' in occ or 'overseas' in occ)
+        emp_status = resolve_effective_employment_status(r['employment_status'], r['occupation'])
+        is_ofw = is_effective_ofw(r['is_ofw'], r['occupation'])
 
         # SECTORS
         # Labor Force: 15+, Employed or Unemployed
@@ -109,6 +138,13 @@ def get_rbi_form_c_data():
         if years >= 15 and emp_status == 'Unemployed':
             sectors['unemployed'][sex] += 1
             sectors['unemployed']['total'] += 1
+
+        # Expanded Not in Labor Force Breakdown (15+, Not in Labor Force)
+        if years >= 15 and emp_status == 'Not in Labor Force':
+            reason_val = resolve_not_in_labor_force_reason(
+                r.get('not_in_labor_force_reason'), r['occupation'], valid_nilf_reasons
+            )
+            not_in_labor_force_breakdown[reason_val] += 1
         
         # OSC: 6-14, out of school
         if 6 <= years <= 14 and r['is_out_of_school']:
@@ -203,7 +239,8 @@ def get_rbi_form_c_data():
         'age_brackets': age_brackets,
         'sectors': sectors,
         'civil_status': civil_status,
-        'citizenship': citizenship
+        'citizenship': citizenship,
+        'not_in_labor_force_breakdown': not_in_labor_force_breakdown,
     }
 
 class RBIFormCReportView(APIView):

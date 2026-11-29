@@ -2,7 +2,17 @@ import api from '../api';
 import { useState, useEffect, useContext } from "react";
 import { AuthContext } from "../components/AuthContext";
 import { useSettings } from "../components/SettingsContext";
+import PasswordInput from "../components/PasswordInput";
 import { extractApiError } from "../utils/errorHelpers";
+import {
+    DISPLAY_NAME_MAX_LENGTH,
+    DISPLAY_NAME_MIN_LENGTH,
+    USERNAME_MAX_LENGTH,
+    USERNAME_MIN_LENGTH,
+    validateDisplayNameInput,
+    validatePasswordNotUsername,
+    validateUsernameInput,
+} from "../utils/identityValidation";
 import { type AlleyItem, normalizeFormPurok } from "../utils/alleyHelpers";
 import { sortByLabelNaturally } from "../utils/sortHelpers";
 import { Database, Camera, Upload, Copy, Check, Image as ImageIcon, Clock, AlertTriangle, Plus, Pencil, Trash2, Search, HelpCircle, X, CheckCircle, XCircle, Shield } from 'lucide-react';
@@ -15,6 +25,8 @@ interface AuditLog {
     target: string;
     action: string;
     user: string;
+    user_username?: string | null;
+    user_display_name?: string | null;
     date: string;
     details: string;
 }
@@ -22,6 +34,8 @@ interface AuditLog {
 interface StaffMember {
     id: number;
     username: string;
+    display_name?: string;
+    custom_display_name?: string;
     email: string;
     role: string;
     is_active: boolean;
@@ -60,6 +74,7 @@ interface SystemSettings {
     maintenance_mode: boolean;
     max_pending_requests_per_user: number;
     reservation_lead_time_days: number;
+    migrant_to_nonmigrant_years?: number | string;
     captain_message?: string;
     barangay_classification?: string;
     barangay_city?: string;
@@ -98,14 +113,15 @@ export default function AdminHub() {
     const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
     const [actionFeedback, setActionFeedback] = useState<{ title: string; message: string; type: 'success' | 'error' | 'warning'; } | null>(null);
     const [staffActionModal, setStaffActionModal] = useState<{
-        type: 'toggle_status' | 'delete_account' | 'reset_password' | 'change_role' | 'create_account';
+        type: 'toggle_status' | 'delete_account' | 'reset_password' | 'change_role' | 'create_account' | 'update_display_name';
         userId?: number;
         username: string;
         newRole?: string;
     } | null>(null);
     const [resetPasswordInput, setResetPasswordInput] = useState("");
     const [resetPasswordConfirmInput, setResetPasswordConfirmInput] = useState("");
-    const [staffForm, setStaffForm] = useState({ username: "", email: "", password: "", role: "STAFF" });
+    const [displayNameInput, setDisplayNameInput] = useState("");
+    const [staffForm, setStaffForm] = useState({ username: "", display_name: "", email: "", password: "", role: "STAFF" });
     const [createdCredentials, setCreatedCredentials] = useState<{ username: string; password: string; role: string; } | null>(null);
     const [confirmSettingsModal, setConfirmSettingsModal] = useState<boolean>(false);
     const [confirmSnapshotModal, setConfirmSnapshotModal] = useState<boolean>(false);
@@ -163,6 +179,7 @@ export default function AdminHub() {
         maintenance_mode: false,
         max_pending_requests_per_user: 3,
         reservation_lead_time_days: 2,
+        migrant_to_nonmigrant_years: 5,
         captain_message: "",
         barangay_classification: "",
         barangay_city: "",
@@ -469,9 +486,28 @@ export default function AdminHub() {
             });
             return;
         }
+        const unameCheck = validateUsernameInput(staffForm.username, { allowReserved: true });
+        if (unameCheck.error) {
+            setActionFeedback({ title: "Invalid Username", message: unameCheck.error, type: "warning" });
+            return;
+        }
+        const dnCheck = validateDisplayNameInput(staffForm.display_name, { allowReservedTitles: true });
+        if (dnCheck.error) {
+            setActionFeedback({ title: "Invalid Display Name", message: dnCheck.error, type: "warning" });
+            return;
+        }
+        if (staffForm.password.length < 6) {
+            setActionFeedback({ title: "Weak Password", message: "Password must be at least 6 characters long.", type: "warning" });
+            return;
+        }
+        const pwdErr = validatePasswordNotUsername(unameCheck.value, staffForm.password);
+        if (pwdErr) {
+            setActionFeedback({ title: "Weak Password", message: pwdErr, type: "warning" });
+            return;
+        }
         setStaffActionModal({ 
             type: 'create_account', 
-            username: staffForm.username, 
+            username: unameCheck.value, 
             newRole: staffForm.role === 'CAPTAIN' ? 'Punong Barangay' : staffForm.role 
         });
     };
@@ -494,6 +530,11 @@ export default function AdminHub() {
         setStaffActionModal({ type: 'change_role', userId, username, newRole });
     };
 
+    const handleEditDisplayName = (userId: number, username: string, currentDisplayName?: string) => {
+        setDisplayNameInput(currentDisplayName || "");
+        setStaffActionModal({ type: 'update_display_name', userId, username });
+    };
+
     const executeStaffAction = async () => {
         if (!staffActionModal) return;
         const { type, userId, newRole } = staffActionModal;
@@ -501,14 +542,20 @@ export default function AdminHub() {
         if (type === 'create_account') {
             setIsSubmitting(true);
             try {
-                const res = await api.post(`/api/admin/staff-management/`, staffForm);
+                const payload = {
+                    ...staffForm,
+                    username: validateUsernameInput(staffForm.username, { allowReserved: true }).value,
+                    display_name: validateDisplayNameInput(staffForm.display_name, { allowReservedTitles: true }).value,
+                    email: staffForm.email.trim(),
+                };
+                const res = await api.post(`/api/admin/staff-management/`, payload);
                 if (res.status >= 200 && res.status < 300) {
                     setCreatedCredentials({
-                        username: staffForm.username,
+                        username: payload.username,
                         password: staffForm.password,
                         role: staffForm.role === 'CAPTAIN' ? 'Punong Barangay' : staffForm.role,
                     });
-                    setStaffForm({ username: "", email: "", password: "", role: "STAFF" });
+                    setStaffForm({ username: "", display_name: "", email: "", password: "", role: "STAFF" });
                     fetchData();
                 } else {
                     setActionFeedback({ title: "Error", message: res.data.error || "An error occurred.", type: "error" });
@@ -526,11 +573,21 @@ export default function AdminHub() {
             let payload: any = { user_id: userId, action_type: type };
             if (type === 'reset_password') {
                 if (!resetPasswordInput) return setActionFeedback({ title: "Warning", message: "Password is required", type: "warning" });
+                if (resetPasswordInput.length < 6) return setActionFeedback({ title: "Warning", message: "Password must be at least 6 characters long.", type: "warning" });
                 if (resetPasswordInput !== resetPasswordConfirmInput) return setActionFeedback({ title: "Warning", message: "Passwords do not match", type: "warning" });
+                const pwdErr = validatePasswordNotUsername(staffActionModal.username || '', resetPasswordInput);
+                if (pwdErr) return setActionFeedback({ title: "Warning", message: pwdErr, type: "warning" });
                 payload.new_password = resetPasswordInput;
             }
             if (type === 'change_role') {
                 payload.new_role = newRole;
+            }
+            if (type === 'update_display_name') {
+                const dnCheck = validateDisplayNameInput(displayNameInput, { allowReservedTitles: true });
+                if (dnCheck.error) {
+                    return setActionFeedback({ title: "Invalid Display Name", message: dnCheck.error, type: "warning" });
+                }
+                payload.display_name = dnCheck.value;
             }
 
             const res = await api.patch(`/api/admin/staff-management/`, payload);
@@ -541,6 +598,8 @@ export default function AdminHub() {
                     setActionFeedback({ title: "Success", message: "Account deleted successfully.", type: "success" });
                 } else if (type === 'toggle_status') {
                     setActionFeedback({ title: "Success", message: res.data.message || "Status updated successfully.", type: "success" });
+                } else if (type === 'update_display_name') {
+                    setActionFeedback({ title: "Success", message: res.data.message || "Display name updated successfully.", type: "success" });
                 }
                 fetchData();
             } else {
@@ -561,8 +620,22 @@ export default function AdminHub() {
     const executeSettingsSave = async () => {
         setIsSubmitting(true);
         try {
+            const parsedYears = Number(settingsForm.migrant_to_nonmigrant_years);
+            if (!Number.isFinite(parsedYears) || parsedYears < 1 || parsedYears > 99) {
+                setActionFeedback({
+                    title: "Invalid Threshold",
+                    message: "Residency auto-promotion threshold must be a whole number between 1 and 99 years.",
+                    type: "warning",
+                });
+                setIsSubmitting(false);
+                setConfirmSettingsModal(false);
+                return;
+            }
             const formData = new FormData();
-            Object.entries(settingsForm).forEach(([key, value]) => {
+            Object.entries({
+                ...settingsForm,
+                migrant_to_nonmigrant_years: Math.trunc(parsedYears),
+            }).forEach(([key, value]) => {
                 if ((key === 'captain_image' || key === 'barangay_seal') && value instanceof File) {
                     formData.append(key, value);
                 } else if ((key === 'captain_image' || key === 'barangay_seal') && (value === null || value === '')) {
@@ -688,7 +761,13 @@ export default function AdminHub() {
                                             </div>
                                             <div>
                                                 <label className="block text-xs font-semibold text-gray-500 uppercase tracking-wider mb-2">Username</label>
-                                                <input type="text" required value={staffForm.username} onChange={(e) => setStaffForm({...staffForm, username: e.target.value})} className={inputClass} placeholder="jdelacruz_tanod" />
+                                                <input type="text" required maxLength={USERNAME_MAX_LENGTH} value={staffForm.username} onChange={(e) => setStaffForm({...staffForm, username: e.target.value})} className={inputClass} placeholder="jdelacruz_tanod" />
+                                                <p className="mt-1 text-[11px] text-gray-400">{USERNAME_MIN_LENGTH}–{USERNAME_MAX_LENGTH} characters</p>
+                                            </div>
+                                            <div>
+                                                <label className="block text-xs font-semibold text-gray-500 uppercase tracking-wider mb-2">Display Name <span className="font-normal lowercase text-gray-400">(optional)</span></label>
+                                                <input type="text" maxLength={DISPLAY_NAME_MAX_LENGTH} value={staffForm.display_name} onChange={(e) => setStaffForm({...staffForm, display_name: e.target.value})} className={inputClass} placeholder="Juan Dela Cruz" />
+                                                <p className="mt-1 text-[11px] text-gray-400">{DISPLAY_NAME_MIN_LENGTH}–{DISPLAY_NAME_MAX_LENGTH} characters</p>
                                             </div>
                                             <div>
                                                 <label className="block text-xs font-semibold text-gray-500 uppercase tracking-wider mb-2">Official Email</label>
@@ -740,7 +819,12 @@ export default function AdminHub() {
                                                 {staffList.map((staff) => (
                                                     <tr key={staff.id} className="hover:bg-gray-50/50 transition-colors">
                                                         <td className="px-6 py-4">
-                                                             <div className="font-semibold text-gray-900">{staff.username}</div>
+                                                             <div className="font-semibold text-gray-900">
+                                                                {staff.display_name || staff.username}
+                                                                {staff.display_name && staff.display_name !== staff.username && (
+                                                                    <span className="ml-2 text-xs font-mono font-normal text-gray-500">@{staff.username}</span>
+                                                                )}
+                                                            </div>
                                                              <div className="text-xs text-gray-500 mt-0.5">{staff.email}</div>
                                                         </td>
                                                         <td className="px-6 py-4">
@@ -749,23 +833,26 @@ export default function AdminHub() {
                                                              </span>
                                                         </td>
                                                         <td className="px-6 py-4">
-                                                             <span className={`px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider rounded-md ${staff.is_active ? 'bg-green-50 text-green-700 border border-green-100' : 'bg-red-50 text-red-700 border border-red-100'}`}>
+                                                             <span className={`inline-flex items-center justify-center text-center whitespace-nowrap px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider rounded-md ${staff.is_active ? 'bg-green-50 text-green-700 border border-green-100' : 'bg-red-50 text-red-700 border border-red-100'}`}>
                                                                  {staff.is_active ? 'Active' : 'Revoked'}
                                                              </span>
                                                         </td>
-                                                        <td className="px-6 py-4 text-right space-x-2">
+                                                        <td className="px-6 py-4 text-right">
                                                              {staff.role.toUpperCase() !== 'ADMIN' && (
-                                                                 <>
-                                                                     <button onClick={() => handleDeleteAccount(staff.id, staff.username)} className="px-3 py-1.5 text-xs font-semibold text-red-600 bg-white border border-red-200 hover:bg-red-50 rounded-md transition-colors shadow-sm">
+                                                                 <div className="inline-flex flex-wrap justify-end gap-2">
+                                                                     <button onClick={() => handleEditDisplayName(staff.id, staff.username, staff.custom_display_name ?? staff.display_name)} className="px-3 py-1.5 text-xs font-semibold text-blue-700 bg-white border border-blue-200 hover:bg-blue-50 rounded-md transition-colors shadow-sm whitespace-nowrap">
+                                                                        Edit Name
+                                                                    </button>
+                                                                    <button onClick={() => handleDeleteAccount(staff.id, staff.username)} className="px-3 py-1.5 text-xs font-semibold text-red-600 bg-white border border-red-200 hover:bg-red-50 rounded-md transition-colors shadow-sm whitespace-nowrap">
                                                                          Delete
                                                                      </button>
-                                                                     <button onClick={() => handleResetPassword(staff.id, staff.username)} className="px-3 py-1.5 text-xs font-semibold text-gray-600 bg-white border border-gray-200 hover:bg-gray-50 rounded-md transition-colors shadow-sm">
+                                                                     <button onClick={() => handleResetPassword(staff.id, staff.username)} className="px-3 py-1.5 text-xs font-semibold text-gray-600 bg-white border border-gray-200 hover:bg-gray-50 rounded-md transition-colors shadow-sm whitespace-nowrap">
                                                                          Reset Pw
                                                                      </button>
-                                                                     <button onClick={() => handleToggleStatus(staff.id, staff.username)} className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors shadow-sm ${staff.is_active ? 'text-red-700 bg-white border border-red-200 hover:bg-red-50' : 'text-green-700 bg-white border border-green-200 hover:bg-green-50'}`}>
+                                                                     <button onClick={() => handleToggleStatus(staff.id, staff.username)} className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors shadow-sm whitespace-nowrap ${staff.is_active ? 'text-red-700 bg-white border border-red-200 hover:bg-red-50' : 'text-green-700 bg-white border border-green-200 hover:bg-green-50'}`}>
                                                                          {staff.is_active ? 'Revoke' : 'Restore'}
                                                                      </button>
-                                                                 </>
+                                                                 </div>
                                                              )}
                                                         </td>
                                                     </tr>
@@ -817,7 +904,7 @@ export default function AdminHub() {
                                         </select>
                                     </div>
                                     <div className="flex items-center gap-2 flex-1">
-                                        <input type="text" placeholder="Search by username..." value={logUserFilter} onChange={e => {setLogUserFilter(e.target.value); setLogPage(1);}} className="text-sm border border-gray-200 rounded-md py-1.5 px-3 w-full max-w-xs" />
+                                        <input type="text" placeholder="Search by username or display name..." value={logUserFilter} onChange={e => {setLogUserFilter(e.target.value); setLogPage(1);}} className="text-sm border border-gray-200 rounded-md py-1.5 px-3 w-full max-w-xs" />
                                     </div>
                                 </div>
                                 <div className="overflow-x-auto overflow-y-auto flex-1">
@@ -837,7 +924,7 @@ export default function AdminHub() {
                                                     <td className="px-6 py-4 text-gray-500 text-xs whitespace-nowrap">{new Date(log.date).toLocaleString(undefined, {dateStyle: 'medium', timeStyle: 'short'})}</td>
                                                     <td className="px-6 py-4 font-semibold text-gray-900">{log.user}</td>
                                                     <td className="px-6 py-4">
-                                                        <span className={`px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider rounded-md border ${log.action === 'Created' ? 'text-green-700 bg-green-50 border-green-200/60' : log.action === 'Updated' ? 'text-blue-700 bg-blue-50 border-blue-200/60' : log.action === 'Session Event' ? 'text-purple-700 bg-purple-50 border-purple-200/60' : 'text-red-700 bg-red-50 border-red-200/60'}`}>
+                                                        <span className={`inline-flex items-center justify-center text-center whitespace-nowrap px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider rounded-md border ${log.action === 'Created' ? 'text-green-700 bg-green-50 border-green-200/60' : log.action === 'Updated' ? 'text-blue-700 bg-blue-50 border-blue-200/60' : log.action === 'Session Event' ? 'text-purple-700 bg-purple-50 border-purple-200/60' : 'text-red-700 bg-red-50 border-red-200/60'}`}>
                                                             {log.action}
                                                         </span>
                                                     </td>
@@ -939,6 +1026,30 @@ export default function AdminHub() {
                                                         <div className={`absolute left-1 top-1 bg-white w-5 h-5 rounded-full transition-transform duration-300 shadow-sm ${settingsForm.maintenance_mode ? 'transform translate-x-5' : ''}`}></div>
                                                     </div>
                                                 </label>
+
+                                                {/* Residency Threshold Setting */}
+                                                <div className="md:col-span-2 p-4 bg-white border border-gray-200 rounded-xl shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                                                    <div>
+                                                        <div className="text-sm font-bold text-gray-900">Migrant to Non-Migrant Threshold (Years)</div>
+                                                        <div className="text-xs text-gray-500 mt-0.5">
+                                                            Automatically reclassifies approved <span className="font-semibold">MIGRANT</span> residents who provide an optional <span className="font-semibold">Residing Since</span> date once they reach this number of years (default: 5). Transient residents are unaffected.
+                                                        </div>
+                                                    </div>
+                                                    <div className="w-full sm:w-32 shrink-0">
+                                                        <input
+                                                            type="number"
+                                                            min={1}
+                                                            max={99}
+                                                            required
+                                                            value={settingsForm.migrant_to_nonmigrant_years ?? 5}
+                                                            onChange={(e) => setSettingsForm({
+                                                                ...settingsForm,
+                                                                migrant_to_nonmigrant_years: e.target.value,
+                                                            })}
+                                                            className={inputClass}
+                                                        />
+                                                    </div>
+                                                </div>
                                             </div>
                                         </div>
 
@@ -1506,6 +1617,7 @@ export default function AdminHub() {
                                 {staffActionModal.type === 'reset_password' && 'Reset Account Password'}
                                 {staffActionModal.type === 'change_role' && 'Confirm Role Change'}
                                 {staffActionModal.type === 'create_account' && 'Confirm Account Creation'}
+                                {staffActionModal.type === 'update_display_name' && 'Update Display Name'}
                             </h3>
                             <button onClick={() => setStaffActionModal(null)} className="text-gray-400 hover:text-gray-600 transition-colors">
                                 <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M6 18L18 6M6 6l12 12" /></svg>
@@ -1526,22 +1638,38 @@ export default function AdminHub() {
                             {staffActionModal.type === 'create_account' && (
                                 <p className="text-sm text-gray-600 mb-4">Are you sure you want to create a new <strong>{staffActionModal.newRole}</strong> account for <strong>{staffActionModal.username}</strong>?</p>
                             )}
+                            {staffActionModal.type === 'update_display_name' && (
+                                <div className="mb-4">
+                                    <p className="text-sm text-gray-600 mb-3">Set the portal Display Name for <strong>@{staffActionModal.username}</strong> (leave blank to clear and fall back to username):</p>
+                                    <input
+                                        type="text"
+                                        maxLength={DISPLAY_NAME_MAX_LENGTH}
+                                        value={displayNameInput}
+                                        onChange={(e) => setDisplayNameInput(e.target.value)}
+                                        className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:border-blue-500 focus:ring-blue-500"
+                                        placeholder="Display Name"
+                                        autoFocus
+                                    />
+                                    <p className="mt-1 text-[11px] text-gray-400">{DISPLAY_NAME_MIN_LENGTH}–{DISPLAY_NAME_MAX_LENGTH} characters</p>
+                                </div>
+                            )}
                             {staffActionModal.type === 'reset_password' && (
                                 <div className="mb-4">
                                     <p className="text-sm text-gray-600 mb-3">Please enter the new temporary password for <strong>{staffActionModal.username}</strong>:</p>
-                                    <input 
-                                        type="password"
+                                    <PasswordInput
+                                        wrapperClassName="mb-3"
                                         value={resetPasswordInput}
                                         onChange={(e) => setResetPasswordInput(e.target.value)}
-                                        className="w-full border-gray-300 rounded-lg shadow-sm focus:border-blue-500 focus:ring-blue-500 mb-3"
+                                        className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm shadow-sm focus:border-blue-500 focus:ring-blue-500"
+                                        buttonClassName="focus-visible:ring-blue-500"
                                         placeholder="New Password"
                                         autoFocus
                                     />
-                                    <input 
-                                        type="password"
+                                    <PasswordInput
                                         value={resetPasswordConfirmInput}
                                         onChange={(e) => setResetPasswordConfirmInput(e.target.value)}
-                                        className="w-full border-gray-300 rounded-lg shadow-sm focus:border-blue-500 focus:ring-blue-500"
+                                        className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm shadow-sm focus:border-blue-500 focus:ring-blue-500"
+                                        buttonClassName="focus-visible:ring-blue-500"
                                         placeholder="Confirm New Password"
                                     />
                                 </div>

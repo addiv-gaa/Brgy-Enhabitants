@@ -49,6 +49,12 @@ from api.views import (
     ForceDemographicSnapshotView,
     AiQueryStatisticViewSet,
     ProtectedMediaView,
+
+    # Live Notifications
+    NotificationListView,
+    NotificationMarkReadView,
+    NotificationMarkAllReadView,
+    notification_stream_view,
 )
 from api.reports import RBIFormCReportView, RBIFormCDownloadView
 
@@ -84,6 +90,12 @@ urlpatterns = [
     path('api/user/profile/', UserProfileView.as_view(), name='user-profile'),
     path('api/user/profile/household-members/', UserHouseholdMembersView.as_view(), name='user-household-members'),
     path('api/user/profile/household-members/<int:member_id>/', UserHouseholdMemberDetailView.as_view(), name='user-household-member-detail'),
+
+    # --- Live Notifications ---
+    path('api/notifications/', NotificationListView.as_view(), name='notifications-list'),
+    path('api/notifications/stream/', notification_stream_view, name='notifications-stream'),
+    path('api/notifications/mark-all-read/', NotificationMarkAllReadView.as_view(), name='notifications-mark-all-read'),
+    path('api/notifications/<int:notif_id>/mark-read/', NotificationMarkReadView.as_view(), name='notifications-mark-read'),
                     
     # --- Profile Corrections ---
             

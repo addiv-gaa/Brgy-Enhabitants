@@ -24,3 +24,24 @@ export function extractApiError(error: unknown, fallback = 'An unexpected error 
     }
     return fallback;
 }
+
+/**
+ * Extracts a human-readable error message from Axios errors whose responseType was 'blob'
+ * (e.g., 400/403 JSON validation errors from Excel export endpoints).
+ */
+export async function extractBlobApiError(error: unknown, fallback = 'An unexpected error occurred.'): Promise<string> {
+    if (error && typeof error === 'object') {
+        const maybeAxios = error as { response?: { data?: unknown } };
+        const data = maybeAxios.response?.data;
+        if (typeof Blob !== 'undefined' && data instanceof Blob) {
+            try {
+                const rawText = await data.text();
+                const parsed = JSON.parse(rawText);
+                return extractApiError({ response: { data: parsed } }, fallback);
+            } catch {
+                return fallback;
+            }
+        }
+    }
+    return extractApiError(error, fallback);
+}

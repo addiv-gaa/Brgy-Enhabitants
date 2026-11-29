@@ -97,6 +97,7 @@ REST_FRAMEWORK = {
     ],
     'DEFAULT_THROTTLE_RATES': {
         'ai_chat': '5/min', # Limits a user to 5 messages per minute. Adjust as needed.
+        'staff_ai': '15/min',
         'incident_report': '3/day', # 3 reports per user per day maximum
     }
 }
