@@ -202,18 +202,15 @@ def get_rbi_form_c_data(res_data=None):
 
     from .models import BarangaySettings, BarangayOfficial
     settings_obj = BarangaySettings.objects.first()
-    sec_official = BarangayOfficial.objects.filter(position__icontains='Secretary', is_active=True).first()
+    from .validators import find_active_captain, find_active_secretary
+    sec_official = find_active_secretary()
     cap_official = (
+        find_active_captain() or
         BarangayOfficial.objects.filter(position__icontains='Captain', is_active=True).first() or
         BarangayOfficial.objects.filter(order__in=[0, 1], is_active=True).first()
     )
-    secretary_name = (
-        (settings_obj.secretary_name.strip() if settings_obj and settings_obj.secretary_name and settings_obj.secretary_name.strip() else None) or
-        (sec_official.name if sec_official else 'MAICA ANN M. MENDOZA')
-    ).upper()
-    captain_name = (
-        cap_official.name if cap_official else (settings_obj.captain_name if settings_obj and settings_obj.captain_name else 'ALLAN A. PEDRAZA')
-    ).upper()
+    secretary_name = (sec_official.name if sec_official else 'MAICA ANN M. MENDOZA').upper()
+    captain_name = (cap_official.name if cap_official else 'ALLAN A. PEDRAZA').upper()
 
     semester_text = f"{'1st' if today.month <= 6 else '2nd'} Semester of CY {today.year}"
 

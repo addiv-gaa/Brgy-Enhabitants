@@ -19,15 +19,8 @@ interface SystemSettings {
     barangay_hall_address: string;
     official_contact_email: string;
     official_contact_number: string;
-    emergency_hotline: string;
-    police_hotline: string;
-    fire_hotline: string;
     ai_chatbot_enabled: boolean;
-    accept_permit_requests: boolean;
-    accept_reservations: boolean;
     maintenance_mode: boolean;
-    max_pending_requests_per_user: number;
-    reservation_lead_time_days: number;
     migrant_to_nonmigrant_years?: number;
 }
 

@@ -15,9 +15,6 @@ export interface BarangaySettings {
     official_contact_email: string;
     official_contact_number: string;
     barangay_seal?: string | null;
-    emergency_hotline: string;
-    police_hotline: string;
-    fire_hotline: string;
     captain_image?: string | null;
     captain_message?: string;
     captain_message_title?: string;
@@ -25,7 +22,6 @@ export interface BarangaySettings {
     barangay_city?: string;
     barangay_province?: string;
     barangay_region?: string;
-    number_of_puroks?: string;
     registered_residents_override?: number | null;
     total_registered_residents?: number;
     live_residents_count?: number;
@@ -37,8 +33,6 @@ export interface BarangaySettings {
     community_culture_text?: string;
     services_facilities_text?: string;
     ai_chatbot_enabled?: boolean;
-    accept_permit_requests?: boolean;
-    accept_reservations?: boolean;
     maintenance_mode?: boolean;
     migrant_to_nonmigrant_years?: number;
 }
@@ -55,7 +49,7 @@ interface SettingsContextType {
 
 const defaultSettings: BarangaySettings = {
     barangay_name: "Barangay San Gabriel",
-    captain_name: "Punong Barangay",
+    captain_name: "",
     barangay_hall_address: "Barangay Hall",
     official_contact_email: "official@barangay.gov.ph",
     official_contact_number: "09123456789",
@@ -63,9 +57,6 @@ const defaultSettings: BarangaySettings = {
     barangay_city: "City of General Trias",
     barangay_province: "Cavite",
     barangay_region: "IV-A CALABARZON",
-    emergency_hotline: "911",
-    police_hotline: "117",
-    fire_hotline: "112",
     operating_hours: "Monday – Friday: 8:00 AM – 5:00 PM",
     show_advisory_banner: false,
     advisory_banner_text: "",

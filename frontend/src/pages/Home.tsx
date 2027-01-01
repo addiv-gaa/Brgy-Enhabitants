@@ -283,7 +283,7 @@ export default function Home() {
                                         </div>
                                         <div className="flex-1 text-center md:text-left">
                                             <h4 className="text-gray-500 uppercase tracking-widest text-xs font-bold mb-1">{settings.captain_message_title || "MESSAGE FROM THE PUNONG BARANGAY"}</h4>
-                                            <h2 className="text-2xl font-bold text-gray-900 mb-1">Hon. {settings.captain_name || "Ricardo B. Magsaysay"}</h2>
+                                            <h2 className="text-2xl font-bold text-gray-900 mb-1">{settings.captain_name ? `Hon. ${settings.captain_name.replace(/^hon(orable)?\b\.?\s*/i, '')}` : "Punong Barangay"}</h2>
                                             <p className="text-green-700 font-semibold text-sm mb-4">Punong Barangay &middot; {settings.barangay_name || "Barangay San Gabriel"}</p>
                                             
                                             <div className="md:pl-4 md:border-l-4 md:border-green-500 text-gray-600 italic mb-4 leading-relaxed max-w-3xl mx-auto md:mx-0">

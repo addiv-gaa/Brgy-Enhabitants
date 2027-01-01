@@ -17,7 +17,17 @@ from django.test import override_settings
 from rest_framework import status
 from rest_framework.test import APITestCase
 
-from .models import Alley, BarangayOfficial, Household, OfficialTab, Resident, UserProfile
+from .models import (
+    Alley,
+    Announcement,
+    AnnouncementCategory,
+    AnnouncementTag,
+    BarangayOfficial,
+    Household,
+    OfficialTab,
+    Resident,
+    UserProfile,
+)
 from .validators import format_resident_id, natural_sort_key
 
 TEST_MEDIA_ROOT = tempfile.mkdtemp(prefix='brgy_test_media_')
@@ -31,6 +41,13 @@ def make_test_image(name='valid_id.png'):
         b'\x02\x00\x01H\xaf\xa4q\x00\x00\x00\x00IEND\xaeB`\x82'
     )
     return SimpleUploadedFile(name, png_bytes, content_type='image/png')
+
+
+def create_announcement(*, categories=(), tags=(), **fields):
+    announcement = Announcement.objects.create(**fields)
+    announcement.categories.set([AnnouncementCategory.objects.get_or_create(name=name)[0] for name in categories])
+    announcement.tags.set([AnnouncementTag.objects.get_or_create(name=name)[0] for name in tags])
+    return announcement
 
 
 @override_settings(MEDIA_ROOT=TEST_MEDIA_ROOT)
@@ -1250,10 +1267,10 @@ class ResidentLifecycleAndDeduplicationTests(APITestCase):
             last_name='Target',
             birth_date=date(1994, 9, 9),
             purok='Alley 1',
-            id_picture=make_test_image('census_secret.png'),
             is_approved=True,
             is_validated=True,
         )
+        census_target.attachments.create(file=make_test_image('census_secret.png'))
         claimer = User.objects.create_user(username='claimer_u', email='claim@test.local', password='Password123!')
         UserProfile.objects.create(user=claimer, role='RESIDENT')
         self.client.force_authenticate(user=claimer)
@@ -1322,9 +1339,9 @@ class ResidentLifecycleAndDeduplicationTests(APITestCase):
             submitted_by=self.admin_user,
             approval_type='IMPORT',
             request_status='PENDING_VALIDATION',
-            id_picture=make_test_image('import_row.png'),
             is_approved=False,
         )
+        import_row.attachments.create(file=make_test_image('import_row.png'))
         self.client.force_authenticate(user=self.admin_user)
         admin_prof = self.client.get('/api/user/profile/')
         self.assertEqual(admin_prof.data.get('household_member_submissions'), [])
@@ -2176,12 +2193,12 @@ class FeatureImprovementsAndSecurityTests(APITestCase):
             inhabitant_type='NON-MIGRANT',
             employment_status='Employed',
             occupation='Vendor',
-            id_picture=make_test_image('sonia_id.png'),
-            pending_id_picture=make_test_image('sonia_pending.png'),
             is_approved=True,
             is_validated=True,
             request_status='NONE',
         )
+        res.attachments.create(file=make_test_image('sonia_id.png'))
+        res.attachments.create(file=make_test_image('sonia_pending.png'), scope='PENDING')
         orig_id_pic = res.id_picture.name
         orig_pending_pic = res.pending_id_picture.name
 
@@ -2570,19 +2587,17 @@ class AnnouncementArchiveFacetsAndSortingTests(APITestCase):
         self.resident_user = User.objects.create_user(username='arch_res', email='arch_res@test.local', password='Password123!')
         UserProfile.objects.create(user=self.resident_user, role='RESIDENT')
 
-        self.active_ann = Announcement.objects.create(
+        self.active_ann = create_announcement(
             title='Active Advisory',
             content='Active live bulletin.',
             categories=['Announcement'],
-            is_archived=False,
             author=self.admin_user,
         )
         # 2026-03-31 18:00:00 UTC == 2026-04-01 02:00:00 Asia/Manila
-        self.apr_manila_ann = Announcement.objects.create(
+        self.apr_manila_ann = create_announcement(
             title='Manila April Archive',
             content='Posted just past Manila midnight.',
             categories=['Emergency', 'Welfare'],
-            is_archived=True,
             archived_at=timezone.now(),
             author=self.admin_user,
         )
@@ -2590,11 +2605,10 @@ class AnnouncementArchiveFacetsAndSortingTests(APITestCase):
             created_at=datetime(2026, 3, 31, 18, 0, 0, tzinfo=dt_timezone.utc),
         )
 
-        self.old_ann = Announcement.objects.create(
+        self.old_ann = create_announcement(
             title='2025 Event Archive',
             content='Older 2025 cleanup drive.',
             categories=['Event'],
-            is_archived=True,
             archived_at=timezone.now(),
             author=self.staff_user,
         )
@@ -2728,14 +2742,14 @@ class AnnouncementArchiveFacetsAndSortingTests(APITestCase):
             end_time=now - timedelta(minutes=10),
             organizer=self.admin_user,
         )
-        ongoing_ann = Announcement.objects.create(
+        ongoing_ann = create_announcement(
             title='Vaccination Ongoing Post',
             content='Visit hall until 2h later.',
             categories=['Event'],
             linked_event=ongoing_event,
             author=self.admin_user,
         )
-        ended_ann = Announcement.objects.create(
+        ended_ann = create_announcement(
             title='Assembly Ended Post',
             content='Already concluded.',
             categories=['Event'],
@@ -2825,7 +2839,7 @@ class AnnouncementArchiveFacetsAndSortingTests(APITestCase):
             end_time=now + timedelta(days=5, hours=6),
             organizer=self.admin_user,
         )
-        future_ann = Announcement.objects.create(
+        future_ann = create_announcement(
             title='Fiesta Announcement',
             content='Next week.',
             categories=['Event'],
@@ -2858,7 +2872,7 @@ class AnnouncementArchiveFacetsAndSortingTests(APITestCase):
         self.assertTrue(self.active_ann.is_cancelled)
         self.assertIsNone(self.active_ann.cancelled_event_start)
         self.assertEqual(self.active_ann.auto_archive_at, self.active_ann.cancelled_at + timedelta(hours=24))
-        uncancelled_notice = Announcement.objects.create(
+        uncancelled_notice = create_announcement(
             title='Permanent Hotline Notice',
             content='Emergency lines open 24/7.',
             categories=['Announcement'],
@@ -2878,7 +2892,7 @@ class AnnouncementArchiveFacetsAndSortingTests(APITestCase):
             end_time=now + timedelta(hours=2),
             organizer=self.admin_user,
         )
-        short_ann = Announcement.objects.create(
+        short_ann = create_announcement(
             title='Shortened Event Post',
             content='Active until shortened.',
             categories=['Event'],
@@ -2902,7 +2916,7 @@ class AnnouncementArchiveFacetsAndSortingTests(APITestCase):
             end_time=now - timedelta(minutes=1),
             organizer=self.admin_user,
         )
-        boundary_ann = Announcement.objects.create(
+        boundary_ann = create_announcement(
             title='Boundary Post',
             content='Ended before cancel click.',
             categories=['Event'],
@@ -3779,14 +3793,14 @@ class StaffDemographicsAiTests(APITestCase):
 
         DemographicSnapshot.objects.create(
             snapshot_date=dt_date(2025, 12, 31),
-            total_residents=10,
+            adults=8,
             seniors=2,
             pwd=1,
             registered_voters=5,
         )
         DemographicSnapshot.objects.create(
             snapshot_date=dt_date(2026, 10, 31),
-            total_residents=12,
+            adults=9,
             seniors=3,
             pwd=1,
             registered_voters=7,
@@ -3973,11 +3987,11 @@ class AiAssistantAnnouncementGroundingTests(APITestCase):
             end_time=now + timedelta(hours=3),
             organizer=self.staff_user,
         )
-        Announcement.objects.create(
+        create_announcement(
             title='Medical Mission Ongoing Advisory',
             content='Bring your barangay ID for free consultation.',
             categories=['Announcement', 'Event', 'Welfare'],
-            tags='Medical, Senior',
+            tags=['Medical', 'Senior'],
             is_urgent=True,
             attachment=make_test_image('poster.png'),
             linked_event=ongoing_evt,
@@ -3993,7 +4007,7 @@ class AiAssistantAnnouncementGroundingTests(APITestCase):
             end_time=now + timedelta(days=2, hours=4),
             organizer=self.staff_user,
         )
-        upcoming_ann = Announcement.objects.create(
+        upcoming_ann = create_announcement(
             title='Upcoming Barangay Clean-Up Drive',
             content='Volunteers are welcome to join this Saturday morning.',
             categories=['Event', 'SK'],
@@ -4004,7 +4018,7 @@ class AiAssistantAnnouncementGroundingTests(APITestCase):
         # Backdate upcoming_ann and add 22 newer undated notices so priority ordering keeps upcoming_ann
         Announcement.objects.filter(pk=upcoming_ann.pk).update(created_at=now - timedelta(days=30))
         for i in range(22):
-            Announcement.objects.create(
+            create_announcement(
                 title=f'General Notice #{i}',
                 content=f'Routine advisory content {i}',
                 categories=['Announcement'],
@@ -4012,11 +4026,10 @@ class AiAssistantAnnouncementGroundingTests(APITestCase):
             )
 
         # 2. Active cancelled advisory (still visible before auto_archive_at)
-        Announcement.objects.create(
+        create_announcement(
             title='Cancelled Anti-Rabies Drive',
             content='Free vaccination drive originally set at Plaza.',
             categories=['Event', 'Welfare'],
-            is_cancelled=True,
             cancelled_at=now - timedelta(hours=2),
             cancellation_reason='Vaccine delivery delayed until next month.',
             auto_archive_at=now + timedelta(days=2),
@@ -4034,7 +4047,7 @@ class AiAssistantAnnouncementGroundingTests(APITestCase):
             end_time=now - timedelta(hours=1),
             organizer=self.staff_user,
         )
-        expired_ann = Announcement.objects.create(
+        expired_ann = create_announcement(
             title='Ended General Assembly Announcement',
             content='This event ended an hour ago.',
             categories=['Announcement', 'Event'],
@@ -4043,11 +4056,10 @@ class AiAssistantAnnouncementGroundingTests(APITestCase):
         )
 
         # 4. Archived announcement (staff-only archive) and standalone unannounced Events
-        Announcement.objects.create(
+        create_announcement(
             title='Secret Staff Archived Post 2024',
             content='Old archived data not for public chatbot.',
             categories=['Announcement'],
-            is_archived=True,
             archived_at=now - timedelta(days=10),
             author=self.staff_user,
         )

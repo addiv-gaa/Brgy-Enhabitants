@@ -6,7 +6,7 @@ import random
 os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'backend.settings')
 django.setup()
 
-from api.models import DemographicSnapshot
+from api.models import Alley, DemographicSnapshot
 
 months = [
     date(2025, 12, 31),
@@ -24,13 +24,12 @@ months = [
 base_pop = 1900
 for m in months:
     base_pop += random.randint(10, 35)
-    DemographicSnapshot.objects.update_or_create(
+    snapshot, _ = DemographicSnapshot.objects.update_or_create(
         snapshot_date=m,
         defaults={
-            'total_residents': base_pop,
             'children': int(base_pop * 0.2),
             'youth': int(base_pop * 0.25),
-            'adults': int(base_pop * 0.4),
+            'adults': base_pop - int(base_pop * 0.2) - int(base_pop * 0.25) - int(base_pop * 0.15),
             'seniors': int(base_pop * 0.15),
             'four_ps': int(base_pop * 0.1),
             'pwd': int(base_pop * 0.05),
@@ -41,7 +40,9 @@ for m in months:
             'registered_voters': int(base_pop * 0.7),
             'male': int(base_pop * 0.49),
             'female': int(base_pop * 0.51),
-            'purok_data': {"Purok 1": int(base_pop * 0.25), "Purok 2": int(base_pop * 0.25), "Purok 3": int(base_pop * 0.25), "Purok 4": int(base_pop * 0.25)}
         }
     )
+    for number in range(1, 5):
+        alley, _ = Alley.objects.get_or_create(name=f"Alley {number}")
+        snapshot.alley_counts.update_or_create(alley=alley, defaults={'residents': int(base_pop * 0.25)})
 print("Mock historical snapshot data generated successfully.")

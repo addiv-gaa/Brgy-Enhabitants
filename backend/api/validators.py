@@ -2,11 +2,12 @@ import datetime
 import os
 import re
 import unicodedata
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 from rest_framework import serializers
-from .models import BarangayOfficial, BarangaySettings, OfficialTab, Resident
+from .models import Alley, BarangayOfficial, BarangaySettings, OfficialTab, Resident
 
 
 def format_resident_id(resident_id):
@@ -78,6 +79,28 @@ def _coerce_date(value):
         except ValueError:
             continue
     return None
+
+
+def validate_alley_name(value):
+    """Returns the official spelling of an existing Alley, "Unassigned" or "", else raises a 400 error."""
+    cleaned = normalize_whitespace(value)
+    try:
+        alley = Alley.resolve(cleaned)
+    except DjangoValidationError as exc:
+        raise serializers.ValidationError(exc.message_dict)
+    return alley.name if alley else cleaned
+
+
+def validate_alley_follows_household(alley_name, household, current_household_id):
+    """Rejects asking for another alley while staying in a household that already has one."""
+    if household and household.pk == current_household_id and household.alley:
+        if alley_name not in ('', 'Unassigned', household.purok):
+            raise serializers.ValidationError({
+                'purok': (
+                    f'This household is in {household.purok}, so its members are too. '
+                    'Choose a different household, or change the alley of the household.'
+                )
+            })
 
 
 def find_duplicate_resident(
@@ -894,11 +917,10 @@ def validate_announcement_attachment(uploaded_file, *, field_name='attachment'):
 
 def archive_announcement_as_system(announcement, archived_at, reason):
     """Archives an Announcement under System attribution without blaming viewing users in history."""
-    announcement.is_archived = True
     announcement.archived_at = archived_at
     announcement._history_user = None
     announcement._change_reason = str(reason)[:100]
-    announcement.save(update_fields=['is_archived', 'archived_at'])
+    announcement.save(update_fields=['archived_at'])
 
 
 def archive_due_announcements(reference_now=None, *, skip_locked=False):
@@ -911,18 +933,18 @@ def archive_due_announcements(reference_now=None, *, skip_locked=False):
 
     now = reference_now or timezone.now()
     due_q = Q(linked_event__isnull=False, linked_event__end_time__lte=now) | Q(
-        is_cancelled=True,
+        cancelled_at__isnull=False,
         auto_archive_at__isnull=False,
         auto_archive_at__lte=now,
     )
-    if not Announcement.objects.filter(is_archived=False).filter(due_q).exists():
+    if not Announcement.objects.filter(archived_at__isnull=True).filter(due_q).exists():
         return 0
 
     with transaction.atomic():
         due_rows = list(
             Announcement.objects.select_related('linked_event')
             .select_for_update(of=('self',), skip_locked=skip_locked)
-            .filter(is_archived=False)
+            .filter(archived_at__isnull=True)
             .filter(due_q)
             .order_by('id')
         )
@@ -961,11 +983,13 @@ def build_announcements_ai_context(reference_now=None, *, max_active=20, max_can
     now_local = timezone.localtime(now)
 
     active_qs = list(
-        Announcement.objects.filter(is_archived=False, is_cancelled=False)
+        Announcement.objects.filter(archived_at__isnull=True, cancelled_at__isnull=True)
         .select_related('linked_event')
+        .prefetch_related('categories', 'tags')
     )
     cancelled_qs = list(
-        Announcement.objects.filter(is_archived=False, is_cancelled=True)
+        Announcement.objects.filter(archived_at__isnull=True, cancelled_at__isnull=False)
+        .prefetch_related('categories')
         .order_by('-cancelled_at', '-created_at', '-id')[:max_cancelled]
     )
 
@@ -1003,8 +1027,8 @@ def build_announcements_ai_context(reference_now=None, *, max_active=20, max_can
         else:
             badges.append('[ACTIVE ANNOUNCEMENT]')
 
-        cats = ', '.join(str(c) for c in (ann.categories or []) if str(c).strip()) or 'Announcement'
-        tags = normalize_whitespace(ann.tags or '')
+        cats = ', '.join(ann.category_names) or 'Announcement'
+        tags = ', '.join(ann.tag_names)
         tag_part = f" | Tags: {tags}" if tags else ''
         content_clean = normalize_whitespace(ann.content)
         if len(content_clean) > 2000:
@@ -1032,7 +1056,7 @@ def build_announcements_ai_context(reference_now=None, *, max_active=20, max_can
         badges = ['[CANCELLED]']
         if ann.is_urgent:
             badges.append('[URGENT]')
-        cats = ', '.join(str(c) for c in (ann.categories or []) if str(c).strip()) or 'Announcement'
+        cats = ', '.join(ann.category_names) or 'Announcement'
         reason = normalize_whitespace(ann.cancellation_reason) or 'No reason specified.'
         content_clean = normalize_whitespace(ann.content)
         if len(content_clean) > 1000:
@@ -1070,6 +1094,7 @@ CAPTAIN_CANONICAL_TITLES = frozenset({
 CAPTAIN_QUALIFIER_WORDS = frozenset({
     'acting', 'deputy', 'vice', 'assistant', 'asst', 'former', 'oic', 'officer',
 })
+SECRETARY_QUALIFIER_WORDS = CAPTAIN_QUALIFIER_WORDS | {'sk', 'sangguniang', 'kabataan', 'youth'}
 RESERVED_OFFICIAL_TAB_NAMES = frozenset({
     'all officials',
 })
@@ -1189,4 +1214,15 @@ def find_barangay_official_conflicts(
     return errors
 
 
+def find_active_captain():
+    """The captain is whoever holds that position in the officials list; no second copy is stored."""
+    officials = BarangayOfficial.objects.filter(is_active=True).order_by('order', 'id')
+    return next((o for o in officials if is_captain_position_title(o.position)), None)
 
+
+def find_active_secretary():
+    """The barangay secretary, never the SK or an assistant secretary."""
+    officials = BarangayOfficial.objects.filter(is_active=True, position__icontains='Secretary').order_by('order', 'id')
+    titles = [(set(re.sub(r'[^a-z]+', ' ', o.position.lower()).split()), o) for o in officials]
+    titles = [(words, o) for words, o in titles if not words & SECRETARY_QUALIFIER_WORDS]
+    return next((o for words, o in titles if words & {'barangay', 'brgy'}), titles[0][1] if titles else None)

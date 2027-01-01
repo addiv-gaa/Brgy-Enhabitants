@@ -8,7 +8,7 @@ class UserProfileInline(admin.StackedInline):
     can_delete = False
     verbose_name_plural = 'User Profile & Role'
     # Specify the fields you want visible in the admin panel
-    fields = ('role', 'email_otp', 'otp_attempts') 
+    fields = ('role',)
 
 # 2. Unregister the default User admin
 admin.site.unregister(User)

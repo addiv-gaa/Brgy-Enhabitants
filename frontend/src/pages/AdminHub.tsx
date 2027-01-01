@@ -1,5 +1,6 @@
 import api from '../api';
 import { useState, useEffect, useContext } from "react";
+import { Link } from "react-router-dom";
 import { AuthContext } from "../components/AuthContext";
 import { useSettings } from "../components/SettingsContext";
 import PasswordInput from "../components/PasswordInput";
@@ -65,25 +66,17 @@ interface SystemSettings {
     official_contact_email: string;
     official_contact_number: string;
     barangay_seal?: File | string | null;
-    emergency_hotline: string;
-    police_hotline: string;
-    fire_hotline: string;
     operating_hours?: string;
     show_advisory_banner?: boolean;
     advisory_banner_text?: string;
     ai_chatbot_enabled: boolean;
-    accept_permit_requests: boolean;
-    accept_reservations: boolean;
     maintenance_mode: boolean;
-    max_pending_requests_per_user: number;
-    reservation_lead_time_days: number;
     migrant_to_nonmigrant_years?: number | string;
     captain_message?: string;
     barangay_classification?: string;
     barangay_city?: string;
     barangay_province?: string;
     barangay_region?: string;
-    number_of_puroks?: string;
     registered_residents_override?: number | string | null;
     total_registered_residents?: number;
     live_residents_count?: number;
@@ -171,25 +164,17 @@ export default function AdminHub() {
         official_contact_email: "",
         official_contact_number: "",
         barangay_seal: null,
-        emergency_hotline: "", 
-        police_hotline: "", 
-        fire_hotline: "", 
         operating_hours: "Monday – Friday: 8:00 AM – 5:00 PM",
         show_advisory_banner: false,
         advisory_banner_text: "",
         ai_chatbot_enabled: true,
-        accept_permit_requests: true,
-        accept_reservations: true,
         maintenance_mode: false,
-        max_pending_requests_per_user: 3,
-        reservation_lead_time_days: 2,
         migrant_to_nonmigrant_years: 5,
         captain_message: "",
         barangay_classification: "",
         barangay_city: "",
         barangay_province: "",
         barangay_region: "",
-        number_of_puroks: "",
         registered_residents_override: "",
         history_text: "",
         location_geography_text: "",
@@ -1012,12 +997,20 @@ export default function AdminHub() {
                                                     <input type="text" required value={settingsForm.barangay_name} onChange={(e) => setSettingsForm({...settingsForm, barangay_name: e.target.value})} className={inputClass} />
                                                 </div>
                                                 <div>
-                                                    <label className="block text-xs font-semibold text-gray-500 uppercase tracking-wider mb-2">Punong Barangay</label>
-                                                    <input type="text" required value={settingsForm.captain_name} onChange={(e) => setSettingsForm({...settingsForm, captain_name: e.target.value})} className={inputClass} placeholder="e.g. Juan Dela Cruz" />
-                                                </div>
-                                                <div>
-                                                    <label className="block text-xs font-semibold text-gray-500 uppercase tracking-wider mb-2">Barangay Secretary</label>
-                                                    <input type="text" value={settingsForm.secretary_name || ""} onChange={(e) => setSettingsForm({...settingsForm, secretary_name: e.target.value})} className={inputClass} placeholder="e.g. Maica Ann M. Mendoza" />
+                                                    <dl className="space-y-3 text-sm">
+                                                        <div>
+                                                            <dt className="text-xs font-semibold text-gray-600 uppercase tracking-wider">Punong Barangay</dt>
+                                                            <dd className="text-gray-900">{settingsForm.captain_name || "Not listed yet"}</dd>
+                                                        </div>
+                                                        <div>
+                                                            <dt className="text-xs font-semibold text-gray-600 uppercase tracking-wider">Barangay Secretary</dt>
+                                                            <dd className="text-gray-900">{settingsForm.secretary_name || "Not listed yet"}</dd>
+                                                        </div>
+                                                    </dl>
+                                                    <p className="mt-3 text-xs text-gray-700">
+                                                        These names come from the officials list.{" "}
+                                                        <Link to="/barangayofficials" className="inline-block py-1 font-semibold text-blue-700 underline rounded focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700">Edit Barangay Officials</Link>
+                                                    </p>
                                                 </div>
                                                 <div>
                                                     <label className="block text-xs font-semibold text-gray-500 uppercase tracking-wider mb-2">Hall Address</label>

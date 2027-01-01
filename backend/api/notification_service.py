@@ -318,8 +318,8 @@ def notify_approval_result(
         Notification.objects.filter(
             recipient__isnull=False,
             dedup_key=f"adult_member_{resident.id}",
-            is_read=False,
-        ).update(is_read=True, read_at=timezone.now())
+            read_at__isnull=True,
+        ).update(read_at=timezone.now())
 
     if recipient and recipient.pk != actor_id:
         res_code = format_resident_id(resident.id)

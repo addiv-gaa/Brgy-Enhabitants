@@ -86,7 +86,7 @@ from django.shortcuts import render
 from django.contrib.auth.models import User
 from django.db import close_old_connections, transaction
 from django.db.models import Count, F, Q, Sum
-from django_filters.rest_framework import DjangoFilterBackend
+from django_filters.rest_framework import CharFilter, DjangoFilterBackend, FilterSet
 from rest_framework import generics
 
 from .minor_adult_notifications import check_and_notify_unlinked_adult_members
@@ -105,9 +105,11 @@ from .notification_service import (
 )
 from . import email_utils
 from .models import (
+    RESIDENT_ALLEY_NAME,
     Alley,
     AiQueryStatistic,
     Announcement,
+    AnnouncementCategory,
     ReadAnnouncement,
     DemographicSnapshot,
     Household,
@@ -629,8 +631,6 @@ class ResetPasswordView(APIView):
 
             profile = getattr(user, 'otp_profile', None)
             if profile is not None:
-                profile.email_otp = ''
-                profile.otp_attempts = 0
                 profile.must_change_password = False
                 profile.save()
 
@@ -1385,13 +1385,21 @@ class UserHouseholdMemberDetailView(APIView):
             return Response(exc.detail, status=status.HTTP_400_BAD_REQUEST)
 
 
+class HouseholdFilter(FilterSet):
+    purok = CharFilter(field_name='alley__name')
+
+    class Meta:
+        model = Household
+        fields = ['housing_status', 'dwelling_type']
+
+
 class HouseholdViewSet(viewsets.ModelViewSet):
     permission_classes = [IsInternalUser]
-    queryset = Household.objects.prefetch_related('residents').all()
+    queryset = Household.objects.select_related('alley').prefetch_related('residents').all()
     serializer_class = HouseholdSerializer
     filter_backends = [filters.SearchFilter, DjangoFilterBackend]
-    search_fields = ['address', 'purok', 'residents__first_name', 'residents__last_name']
-    filterset_fields = ['housing_status', 'dwelling_type', 'purok']
+    search_fields = ['address', 'alley__name', 'residents__first_name', 'residents__last_name']
+    filterset_class = HouseholdFilter
 
     def filter_queryset(self, queryset):
         return super().filter_queryset(queryset).distinct()
@@ -1434,7 +1442,9 @@ class RoleAwareOrderingFilter(OrderingFilter):
     """Strips birth_date ordering for non-Admin callers outside Captain's Approval Queue."""
 
     def get_ordering(self, request, queryset, view):
-        ordering = super().get_ordering(request, queryset, view)
+        ordering = [
+            field.replace('purok', 'alley_name') for field in super().get_ordering(request, queryset, view) or []
+        ]
         if not ordering or _can_query_sensitive_resident_fields(request, view):
             return ordering
         return [field for field in ordering if field.lstrip('-') != 'birth_date'] or list(
@@ -1472,7 +1482,7 @@ class ResidentSearchFilter(filters.SearchFilter):
         'middle_name',
         'last_name',
         'suffix',
-        'purok',
+        'alley_name',
         'household__address',
         'household_notes',
         'relationship_to_head',
@@ -1644,10 +1654,25 @@ class ResidentSearchFilter(filters.SearchFilter):
         return queryset
 
 
+class ResidentFilter(FilterSet):
+    purok = CharFilter(field_name='alley_name')
+
+    class Meta:
+        model = Resident
+        fields = [
+            'household',
+            'relationship_to_head',
+            'is_registered_voter',
+            'sex',
+            'civil_status',
+            'inhabitant_type',
+        ]
+
+
 class ResidentViewSet(viewsets.ModelViewSet):
     permission_classes = [IsInternalUser]
-    queryset = Resident.objects.select_related(
-        'household',
+    queryset = Resident.objects.annotate(alley_name=RESIDENT_ALLEY_NAME).select_related(
+        'alley', 'household__alley',
         'validated_by', 'validated_by__otp_profile', 'validated_by__resident_profile',
         'approved_by', 'approved_by__otp_profile', 'approved_by__resident_profile',
         'submitted_by', 'submitted_by__otp_profile', 'submitted_by__resident_profile',
@@ -1659,15 +1684,7 @@ class ResidentViewSet(viewsets.ModelViewSet):
     pagination_class = ResidentPagination
     # Role-aware field search matrix is implemented directly in ResidentSearchFilter
     filter_backends = [ResidentSearchFilter, DjangoFilterBackend, RoleAwareOrderingFilter]
-    filterset_fields = [
-        'purok',
-        'household',
-        'relationship_to_head',
-        'is_registered_voter',
-        'sex',
-        'civil_status',
-        'inhabitant_type'
-    ]
+    filterset_class = ResidentFilter
     ordering_fields = ['first_name', 'last_name', 'purok', 'birth_date', 'id']
     ordering = ['-id']
 
@@ -1918,6 +1935,7 @@ class ResidentViewSet(viewsets.ModelViewSet):
             created_count = 0
             updated_count = 0
             errors = []
+            listed_alleys = set(Alley.objects.values_list('pk', flat=True))
 
             for i, row in enumerate(rows[1:], start=2):
                 row_data = dict(zip(headers, row))
@@ -1936,7 +1954,7 @@ class ResidentViewSet(viewsets.ModelViewSet):
                 clean_middle = normalize_whitespace(row_data.get('MIDDLE NAME') or '')
                 clean_last = normalize_whitespace(raw_last)
                 clean_suffix = normalize_whitespace(row_data.get('SUFFIX') or '')
-                purok_val = normalize_whitespace(row_data.get('ALLEY') or row_data.get('PUROK') or '')
+                purok_val = normalize_whitespace(row_data.get('ALLEY') or row_data.get('PUROK') or '')[:50]
 
                 is_auto_senior = False
                 raw_birth_date = row_data.get('BIRTHDATE (YYYY-MM-DD)')
@@ -2011,9 +2029,6 @@ class ResidentViewSet(viewsets.ModelViewSet):
                             'mothers_middle_name': row_data.get("MOTHER'S MIDDLE NAME"),
                             'mothers_last_name': row_data.get("MOTHER'S LAST NAME"),
                         }
-                        if purok_val:
-                            field_map['purok'] = purok_val
-
                         for field, raw_val in field_map.items():
                             if raw_val is not None:
                                 val_str = normalize_whitespace(raw_val)
@@ -2057,7 +2072,15 @@ class ResidentViewSet(viewsets.ModelViewSet):
                         if is_auto_senior:
                             existing_resident.is_senior_citizen = True
                         existing_resident._change_reason = "Updated via RBI Excel import deduplication"
-                        existing_resident.save()
+                        household_alley = existing_resident.household and existing_resident.household.alley
+                        with transaction.atomic():  # a failed row must not leave a new alley behind
+                            if purok_val and not household_alley:
+                                existing_resident.alley = Alley.resolve(purok_val, create=True)
+                            existing_resident.save()
+                        if household_alley and purok_val and household_alley.name.lower() != purok_val.lower():
+                            errors.append(
+                                f"Row {i}: kept {household_alley.name} because that is the alley of the household."
+                            )
                         updated_count += 1
                     else:
                         inh_type_val = maybe_promote_migrant_type(
@@ -2108,18 +2131,24 @@ class ResidentViewSet(viewsets.ModelViewSet):
                             'request_status': 'PENDING_VALIDATION',
                             'approval_type': 'IMPORT',
                             'submitted_by': request.user if request.user.is_authenticated else None,
-                            'purok': purok_val or 'Unassigned',
                             'is_4ps_beneficiary': False,
                             'is_pwd': False,
                             'is_solo_parent': False,
                         }
-                        Resident.objects.create(**new_data)
+                        with transaction.atomic():
+                            Resident.objects.create(alley=Alley.resolve(purok_val, create=True), **new_data)
                         created_count += 1
 
                 except drf_serializers.ValidationError as exc:
                     errors.append(f"Row {i} Failed: {extract_validation_error_message(exc)}")
                 except Exception as e:
                     errors.append(f"Row {i} Failed: {str(e)}")
+
+            new_alleys = Alley.objects.exclude(pk__in=listed_alleys).values_list('name', flat=True)
+            if new_alleys:
+                errors.append(
+                    f"Alleys not on the list were added as inactive, please check them: {', '.join(new_alleys)}."
+                )
 
             if created_count or updated_count:
                 SessionLog.objects.create(
@@ -2263,8 +2292,8 @@ class ResidentViewSet(viewsets.ModelViewSet):
             cell.font = openpyxl.styles.Font(bold=True)
 
         residents = (
-            Resident.objects.select_related(
-                'household',
+            Resident.objects.annotate(alley_name=RESIDENT_ALLEY_NAME).select_related(
+                'alley', 'household__alley',
                 'validated_by', 'validated_by__otp_profile', 'validated_by__resident_profile',
                 'approved_by', 'approved_by__otp_profile', 'approved_by__resident_profile',
                 'submitted_by', 'submitted_by__otp_profile', 'submitted_by__resident_profile',
@@ -2309,10 +2338,15 @@ class ResidentViewSet(viewsets.ModelViewSet):
                 finally:
                     request._request.GET = saved_get
 
-            for exact_field in ('purok', 'sex', 'civil_status', 'inhabitant_type'):
-                val = normalize_whitespace(_param(exact_field) or '')
+            for param, field in (
+                ('purok', 'alley_name'),
+                ('sex', 'sex'),
+                ('civil_status', 'civil_status'),
+                ('inhabitant_type', 'inhabitant_type'),
+            ):
+                val = normalize_whitespace(_param(param) or '')
                 if val:
-                    residents = residents.filter(**{exact_field: val})
+                    residents = residents.filter(**{field: val})
 
             today = timezone.localdate()
             if _param('is_vulnerable') in (True, 'True', 'true', '1', 1):
@@ -2352,7 +2386,7 @@ class ResidentViewSet(viewsets.ModelViewSet):
             if ordering_param.lstrip('-') == 'birth_date' and not is_admin_caller:
                 residents = residents.order_by('last_name', 'first_name')
             else:
-                residents = residents.order_by(ordering_param)
+                residents = residents.order_by(ordering_param.replace('purok', 'alley_name'))
         else:
             residents = residents.order_by('last_name', 'first_name')
 
@@ -2575,7 +2609,7 @@ class AnnouncementViewSet(viewsets.ModelViewSet):
             'cancelled_by__otp_profile',
             'cancelled_by__resident_profile',
             'linked_event',
-        ).all()
+        ).prefetch_related('categories', 'tags')
 
         # Detail operations & mutations target both active and archived records
         if getattr(self, 'detail', False) or self.action in [
@@ -2587,9 +2621,9 @@ class AnnouncementViewSet(viewsets.ModelViewSet):
         if wants_archived:
             if not _is_internal_archive_reader(self.request.user):
                 raise PermissionDenied("Only internal barangay officials may access archived announcements.")
-            qs = qs.filter(is_archived=True)
+            qs = qs.filter(archived_at__isnull=False)
         else:
-            qs = qs.filter(is_archived=False)
+            qs = qs.filter(archived_at__isnull=True)
 
         raw_year = self.request.query_params.get('year')
         if raw_year not in (None, ''):
@@ -2611,7 +2645,7 @@ class AnnouncementViewSet(viewsets.ModelViewSet):
 
         raw_category = normalize_whitespace(self.request.query_params.get('category'))
         if raw_category:
-            qs = qs.filter(categories__contains=[raw_category])
+            qs = qs.filter(categories__name=raw_category)
 
         sort_param = str(self.request.query_params.get('sort', '')).strip().lower()
         if sort_param == 'oldest':
@@ -2640,23 +2674,14 @@ class AnnouncementViewSet(viewsets.ModelViewSet):
     @action(detail=False, methods=['get'], permission_classes=[IsInternalUser], url_path='archive-facets')
     def archive_facets(self, request):
         archive_due_announcements()
-        archived_rows = Announcement.objects.filter(is_archived=True).values_list('created_at', 'categories')
+        archived_dates = Announcement.objects.filter(archived_at__isnull=False).values_list('created_at', flat=True)
         years_set = set()
         months_by_year_sets = {}
-        categories_set = {choice[0] for choice in Announcement.CATEGORY_CHOICES}
 
-        for created_at, cats in archived_rows:
-            if created_at:
-                local_dt = timezone.localtime(created_at)
-                yr = local_dt.year
-                mo = local_dt.month
-                years_set.add(yr)
-                months_by_year_sets.setdefault(str(yr), set()).add(mo)
-            if isinstance(cats, list):
-                for cat in cats:
-                    clean_cat = normalize_whitespace(cat)
-                    if clean_cat:
-                        categories_set.add(clean_cat)
+        for created_at in archived_dates:
+            local_dt = timezone.localtime(created_at)
+            years_set.add(local_dt.year)
+            months_by_year_sets.setdefault(str(local_dt.year), set()).add(local_dt.month)
 
         months_by_year = {
             yr_key: sorted(months)
@@ -2665,7 +2690,7 @@ class AnnouncementViewSet(viewsets.ModelViewSet):
         return Response({
             'years': sorted(years_set, reverse=True),
             'months_by_year': months_by_year,
-            'categories': sorted(categories_set),
+            'categories': sorted(AnnouncementCategory.objects.values_list('name', flat=True)),
         })
 
     @action(detail=True, methods=['post'], permission_classes=[IsInternalUser])
@@ -2725,7 +2750,6 @@ class AnnouncementViewSet(viewsets.ModelViewSet):
             deadline_24h = now + timedelta(hours=24)
             event_to_delete = None
             update_fields = [
-                'is_cancelled',
                 'cancelled_at',
                 'cancelled_by',
                 'cancellation_reason',
@@ -2741,7 +2765,6 @@ class AnnouncementViewSet(viewsets.ModelViewSet):
             else:
                 ann.auto_archive_at = deadline_24h
 
-            ann.is_cancelled = True
             ann.cancelled_at = now
             ann.cancelled_by = request.user
             ann.cancellation_reason = clean_reason
@@ -2868,9 +2891,7 @@ class DashboardStatsView(APIView):
             "Female": by_sex.get('Female', {}).get('b_80', 0),
         })
 
-        purok_data = list(residents.values('purok').annotate(value=Count('id')))
-        for p in purok_data:
-            p['name'] = p.pop('purok') or 'Unknown'
+        purok_data = list(residents.values(name=RESIDENT_ALLEY_NAME).annotate(value=Count('id')))
 
         civil_data = list(residents.values('civil_status').annotate(value=Count('id')))
         for c in civil_data:
@@ -3095,7 +3116,7 @@ class AiAssistantView(APIView):
 
             # 1. Fetch live context from the database
             contacts = EmergencyContact.objects.all().order_by('category', 'order')
-            officials = BarangayOfficial.objects.filter(is_active=True).order_by('order')
+            officials = BarangayOfficial.objects.filter(is_active=True).prefetch_related('committee_tabs').order_by('order')
             faqs = BarangayFAQ.objects.filter(is_active=True).order_by('category', 'order', 'id')
             announcements_context = build_announcements_ai_context()
 
@@ -3110,7 +3131,7 @@ class AiAssistantView(APIView):
                     Alley.objects.filter(is_active=True).values_list('name', flat=True),
                     key=natural_sort_key,
                 )
-                purok_summary = ", ".join(active_alleys) if active_alleys else settings_obj.number_of_puroks
+                purok_summary = ", ".join(active_alleys) or "None recorded"
                 settings_context = f"""
                 Barangay Name: {settings_obj.barangay_name}
                 Address: {settings_obj.barangay_hall_address}
@@ -3417,6 +3438,7 @@ class AdminAuditLogAPIView(APIView):
             'DemographicSnapshot': 'Demographic Snapshot',
         }
 
+        alley_names = dict(Alley.objects.values_list('id', 'name'))
         log_data = []
         for record in paginated_logs:
             action_map = {'+': 'Created', '~': 'Updated', '-': 'Deleted', '*': 'Session Event'}
@@ -3474,6 +3496,9 @@ class AdminAuditLogAPIView(APIView):
                     delta = record.diff_against(prev_record)
                     changes = []
                     for change in delta.changes:
+                        if change.field == 'alley':
+                            changes.append(f"alley: {alley_names.get(change.old)} -> {alley_names.get(change.new)}")
+                            continue
                         changes.append(f"{change.field}: {change.old} -> {change.new}")
                     details = " | ".join(changes)
                 else:
@@ -3900,7 +3925,7 @@ class BarangayOfficialViewSet(AtomicWriteMixin, viewsets.ModelViewSet):
         tab_id = self.request.query_params.get('tab')
         if tab_id:
             qs = qs.filter(
-                Q(tab_id=tab_id) | Q(committee_tabs__id=tab_id) | Q(committee_memberships__tab_id=tab_id)
+                Q(tab_id=tab_id) | Q(committee_memberships__tab_id=tab_id)
             ).distinct()
         return qs
 
@@ -3974,48 +3999,21 @@ class ProtectedMediaView(APIView):
                         status=status.HTTP_403_FORBIDDEN,
                     )
 
+            # Both conditions sit in one filter() so they match the same attachment row.
             is_owner = Resident.objects.filter(
-                (
-                    Q(user=request.user)
-                    & (
-                        Q(id_picture=normalized_target)
-                        | Q(pending_id_picture=normalized_target)
-                        | Q(attachments__file=normalized_target)
-                    )
-                )
-                | (
-                    Q(pending_user=request.user)
-                    & (
-                        Q(pending_id_picture=normalized_target)
-                        | Q(attachments__file=normalized_target, attachments__scope='PENDING')
-                    )
-                )
-                | (
-                    Q(submitted_by=request.user, user__isnull=True, approval_type='NEW')
-                    & (
-                        Q(id_picture=normalized_target)
-                        | Q(attachments__file=normalized_target)
-                    )
-                )
-                | (
-                    Q(update_requested_by=request.user, approval_type='UPDATE')
-                    & (
-                        Q(pending_id_picture=normalized_target)
-                        | Q(attachments__file=normalized_target, attachments__scope='PENDING')
-                    )
-                )
+                Q(user=request.user)
+                | Q(pending_user=request.user, attachments__scope='PENDING')
+                | Q(submitted_by=request.user, user__isnull=True, approval_type='NEW')
+                | Q(update_requested_by=request.user, approval_type='UPDATE', attachments__scope='PENDING'),
+                attachments__file=normalized_target,
             ).exists()
 
             if lower_path.startswith('residents/'):
                 is_captain_approval_review = (
                     role == 'CAPTAIN'
                     and Resident.objects.filter(
-                        Q(request_status='PENDING_APPROVAL')
-                        & (
-                            Q(id_picture=normalized_target)
-                            | Q(pending_id_picture=normalized_target)
-                            | Q(attachments__file=normalized_target)
-                        )
+                        request_status='PENDING_APPROVAL',
+                        attachments__file=normalized_target,
                     ).exists()
                 )
                 if not (is_owner or request.user.is_superuser or role == 'ADMIN' or is_captain_approval_review):
@@ -4081,28 +4079,32 @@ class AlleyViewSet(viewsets.ModelViewSet):
     def perform_update(self, serializer):
         old_name = serializer.instance.name
         with transaction.atomic():
-            updated = serializer.save()
-            if updated.name != old_name:
-                reason = f"Alley renamed from {old_name} to {updated.name}"[:100]
-                for res_obj in Resident.objects.select_for_update().filter(purok__iexact=old_name):
-                    res_obj.purok = updated.name
-                    res_obj._change_reason = reason
-                    res_obj.save()
-                for hh_obj in Household.objects.select_for_update().filter(purok__iexact=old_name):
-                    hh_obj.purok = updated.name
-                    hh_obj._change_reason = reason
-                    hh_obj.save()
+            new_name = serializer.save().name
+            if new_name != old_name:
+                # Residents and households hold the key, not the name. Only requests still
+                # waiting for approval quote the name the requester picked.
+                waiting = Resident.objects.select_for_update().filter(pending_updates__purok__iexact=old_name)
+                for resident in waiting:
+                    resident.pending_updates['purok'] = new_name
+                    resident._change_reason = f"Alley renamed from {old_name} to {new_name}"[:100]
+                    resident.save(update_fields=['pending_updates'])
 
     def destroy(self, request, *args, **kwargs):
         instance = self.get_object()
-        resident_refs = Resident.objects.filter(purok__iexact=instance.name).count()
-        household_refs = Household.objects.filter(purok__iexact=instance.name).count()
-        if resident_refs > 0 or household_refs > 0:
+        resident_refs = Resident.objects.filter(
+            Q(household__alley=instance) | Q(household__alley__isnull=True, alley=instance)
+        ).count()
+        household_refs = instance.households.count()
+        snapshot_refs = instance.snapshot_counts.count()
+        request_refs = Resident.objects.filter(pending_updates__purok__iexact=instance.name).count()
+        if resident_refs or household_refs or snapshot_refs or request_refs:
             return Response(
                 {
                     'error': (
                         f'Cannot delete "{instance.name}" because it is assigned to '
-                        f'{resident_refs} resident(s) and {household_refs} household(s). '
+                        f'{resident_refs} resident(s) and {household_refs} household(s), '
+                        f'and appears in {snapshot_refs} demographic snapshot(s) '
+                        f'and {request_refs} waiting request(s). '
                         f'Deactivate it instead.'
                     )
                 },
@@ -4122,7 +4124,7 @@ class NotificationListView(APIView):
             check_and_notify_unlinked_adult_members(target_head_user=request.user)
 
         base_qs = Notification.objects.filter(recipient=request.user)
-        unread_count = base_qs.filter(is_read=False).count()
+        unread_count = base_qs.filter(read_at__isnull=True).count()
         items = list(base_qs.order_by('-created_at', '-id')[:30])
         return Response({
             'unread_count': unread_count,
@@ -4138,10 +4140,9 @@ class NotificationMarkReadView(APIView):
         if not notif:
             return Response({'error': 'Notification not found.'}, status=status.HTTP_404_NOT_FOUND)
         if not notif.is_read:
-            notif.is_read = True
             notif.read_at = timezone.now()
-            notif.save(update_fields=['is_read', 'read_at'])
-        unread_count = Notification.objects.filter(recipient=request.user, is_read=False).count()
+            notif.save(update_fields=['read_at'])
+        unread_count = Notification.objects.filter(recipient=request.user, read_at__isnull=True).count()
         return Response({'status': 'ok', 'unread_count': unread_count})
 
 
@@ -4149,8 +4150,7 @@ class NotificationMarkAllReadView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request):
-        Notification.objects.filter(recipient=request.user, is_read=False).update(
-            is_read=True,
+        Notification.objects.filter(recipient=request.user, read_at__isnull=True).update(
             read_at=timezone.now(),
         )
         return Response({'status': 'ok', 'unread_count': 0})
@@ -4203,7 +4203,7 @@ def notification_stream_view(request):
             missed = list(missed_qs)
             if missed:
                 last_id = max(last_id, missed[-1].id)
-            unread_count = Notification.objects.filter(recipient_id=user_id, is_read=False).count()
+            unread_count = Notification.objects.filter(recipient_id=user_id, read_at__isnull=True).count()
             yield _format_sse('snapshot', {
                 'unread_count': unread_count,
                 'notifications': NotificationSerializer(missed, many=True).data,
@@ -4224,14 +4224,14 @@ def notification_stream_view(request):
                 new_items = list(Notification.objects.filter(recipient_id=user_id, id__gt=last_id).order_by('id')[:20])
                 if new_items:
                     last_id = max(last_id, new_items[-1].id)
-                    unread_count = Notification.objects.filter(recipient_id=user_id, is_read=False).count()
+                    unread_count = Notification.objects.filter(recipient_id=user_id, read_at__isnull=True).count()
                     yield _format_sse('notifications', {
                         'unread_count': unread_count,
                         'notifications': NotificationSerializer(new_items, many=True).data,
                     })
                     last_heartbeat = time.monotonic()
                 elif triggered or (time.monotonic() - last_heartbeat >= 15.0):
-                    unread_count = Notification.objects.filter(recipient_id=user_id, is_read=False).count()
+                    unread_count = Notification.objects.filter(recipient_id=user_id, read_at__isnull=True).count()
                     yield _format_sse('heartbeat', {'unread_count': unread_count})
                     last_heartbeat = time.monotonic()
         finally:

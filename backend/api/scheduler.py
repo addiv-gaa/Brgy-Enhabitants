@@ -9,8 +9,10 @@ logger = logging.getLogger(__name__)
 
 def generate_monthly_snapshot():
     try:
-        from api.models import DemographicSnapshot, Resident
+        from api.models import DemographicSnapshot, DemographicSnapshotAlley, Resident
+        from django.db import transaction
         from django.db.models import Count, Q
+        from django.db.models.functions import Coalesce
         
         today = timezone.localdate()
         
@@ -41,55 +43,36 @@ def generate_monthly_snapshot():
         male_count = Resident.objects.filter(is_approved=True, sex='Male').count()
         female_count = Resident.objects.filter(is_approved=True, sex='Female').count()
 
-        purok_counts = dict(Resident.objects.filter(is_approved=True).values_list('purok').annotate(count=Count('id')))
+        alley_counts = (
+            Resident.objects.filter(is_approved=True)
+            .values(at=Coalesce('household__alley', 'alley'))
+            .annotate(count=Count('id'))
+        )
 
-        # Look for an existing snapshot for the current month and year
-        existing_snapshot = DemographicSnapshot.objects.filter(
-            snapshot_date__year=today.year,
-            snapshot_date__month=today.month
-        ).first()
-
-        if existing_snapshot:
-            # Overwrite existing month's snapshot with today's date and new data
-            existing_snapshot.snapshot_date = today
-            existing_snapshot.total_residents = total_residents
-            existing_snapshot.children = children
-            existing_snapshot.youth = youth
-            existing_snapshot.adults = adults
-            existing_snapshot.seniors = seniors
-            existing_snapshot.four_ps = status_stats['four_ps']
-            existing_snapshot.pwd = status_stats['pwd']
-            existing_snapshot.solo_parents = status_stats['solo_parents']
-            existing_snapshot.indigenous = status_stats['indigenous']
-            existing_snapshot.ofw = status_stats['ofw']
-            existing_snapshot.out_of_school = status_stats['out_of_school']
-            existing_snapshot.registered_voters = status_stats['registered_voters']
-            existing_snapshot.male = male_count
-            existing_snapshot.female = female_count
-            existing_snapshot.purok_data = purok_counts
-            existing_snapshot.save()
-            logger.info(f"Updated existing month's snapshot to {today}")
-        else:
-            # Create a brand new snapshot for this month
-            DemographicSnapshot.objects.create(
-                snapshot_date=today,
-                total_residents=total_residents,
-                children=children,
-                youth=youth,
-                adults=adults,
-                seniors=seniors,
-                four_ps=status_stats['four_ps'],
-                pwd=status_stats['pwd'],
-                solo_parents=status_stats['solo_parents'],
-                indigenous=status_stats['indigenous'],
-                ofw=status_stats['ofw'],
-                out_of_school=status_stats['out_of_school'],
-                registered_voters=status_stats['registered_voters'],
-                male=male_count,
-                female=female_count,
-                purok_data=purok_counts
+        with transaction.atomic():
+            # One snapshot per month: a later run replaces the earlier numbers.
+            snapshot = DemographicSnapshot.objects.filter(
+                snapshot_date__year=today.year,
+                snapshot_date__month=today.month
+            ).first() or DemographicSnapshot()
+            values = {
+                'snapshot_date': today,
+                'children': children,
+                'youth': youth,
+                'adults': adults,
+                'seniors': seniors,
+                'male': male_count,
+                'female': female_count,
+                **status_stats,
+            }
+            for field, value in values.items():
+                setattr(snapshot, field, value)
+            snapshot.save()
+            snapshot.alley_counts.all().delete()
+            DemographicSnapshotAlley.objects.bulk_create(
+                DemographicSnapshotAlley(snapshot=snapshot, alley_id=row['at'], residents=row['count'])
+                for row in alley_counts
             )
-            logger.info(f"Created new Demographic Snapshot for {today}")
         logger.info(f"Successfully generated Demographic Snapshot for {today}")
         return True
     except Exception as e:

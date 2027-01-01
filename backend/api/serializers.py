@@ -1,7 +1,7 @@
 import datetime
 import json
-import mimetypes
 import os
+from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 from django.contrib.auth.models import User
@@ -11,6 +11,8 @@ from rest_framework_gis.serializers import GeoFeatureModelSerializer
 
 from .validators import (
     compute_years_of_residency,
+    find_active_captain,
+    find_active_secretary,
     find_barangay_official_conflicts,
     find_duplicate_resident,
     format_household_id,
@@ -25,6 +27,8 @@ from .validators import (
     parse_residency_start_date,
     resolve_user_display_name,
     validate_age_constrained_resident_fields,
+    validate_alley_follows_household,
+    validate_alley_name,
     validate_announcement_attachment,
     validate_contact_number,
     validate_official_tab_name_uniqueness,
@@ -37,6 +41,9 @@ from .validators import (
 from .models import (
     Alley,
     Announcement, 
+    AnnouncementCategory,
+    AnnouncementTag,
+    announcement_history,
     ReadAnnouncement, 
     Household, 
     Resident,
@@ -104,7 +111,52 @@ class EventNestedSerializer(serializers.ModelSerializer):
         model = Event
         fields = ['start_time', 'end_time']
 
+class LabelListField(serializers.Field):
+    """Lookup-table rows shown to the API as plain names: a list, or one comma-separated string."""
+
+    def __init__(self, model, *, as_text=False, **kwargs):
+        self.model = model
+        self.as_text = as_text
+        super().__init__(**kwargs)
+
+    def get_value(self, dictionary):
+        if hasattr(dictionary, 'getlist') and self.field_name in dictionary and not self.as_text:
+            values = dictionary.getlist(self.field_name)
+            return values[0] if len(values) == 1 else values
+        return super().get_value(dictionary)
+
+    def to_representation(self, rows):
+        names = [row.name for row in rows.all()]
+        return ', '.join(names) if self.as_text else names
+
+    def to_internal_value(self, data):
+        if isinstance(data, str) and not self.as_text:
+            try:
+                data = json.loads(data)
+            except ValueError:
+                data = [data]
+        names = data.split(',') if isinstance(data, str) else data
+        if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+            raise serializers.ValidationError('Expected a list of names.')
+        unique = {normalize_compare(name): normalize_whitespace(name) for name in names}
+        unique.pop('', None)
+        max_length = self.model._meta.get_field('name').max_length
+        if any(len(name) > max_length for name in unique.values()):
+            raise serializers.ValidationError(f'Each name can have at most {max_length} characters.')
+        return list(unique.values())
+
+    def get_rows(self, names):
+        return [
+            self.model.objects.filter(name__iexact=name).first() or self.model.objects.create(name=name)
+            for name in names
+        ]
+
+
 class AnnouncementSerializer(serializers.ModelSerializer):
+    categories = LabelListField(AnnouncementCategory, required=False)
+    tags = LabelListField(AnnouncementTag, as_text=True, required=False, allow_null=True)
+    is_archived = serializers.ReadOnlyField()
+    is_cancelled = serializers.ReadOnlyField()
     author_name = serializers.CharField(source='author.username', read_only=True)
     author_display_name = serializers.SerializerMethodField()
     cancelled_by_display_name = serializers.SerializerMethodField()
@@ -150,6 +202,20 @@ class AnnouncementSerializer(serializers.ModelSerializer):
             'cancelled_event_start',
             'cancelled_event_end',
         ]
+
+    @transaction.atomic
+    def create(self, validated_data):
+        categories = self.fields['categories'].get_rows(validated_data.pop('categories', []))
+        tags = self.fields['tags'].get_rows(validated_data.pop('tags', None) or [])
+        announcement = Announcement(**validated_data)
+        # Record one "created" history row that already includes the labels.
+        announcement.skip_history_when_saving = True
+        announcement.save()
+        announcement.categories.set(categories)
+        announcement.tags.set(tags)
+        del announcement.skip_history_when_saving
+        announcement_history.create_historical_record(announcement, '+')
+        return announcement
 
     def get_author_display_name(self, obj):
         return resolve_user_display_name(obj.author) if obj.author else None
@@ -235,32 +301,11 @@ class ResidentAttachmentSerializer(serializers.ModelSerializer):
 
 
 def serialize_resident_attachments(resident, scope='APPROVED'):
-    """Returns serialized attachments for the given scope, with automatic legacy image fallback."""
+    """Returns serialized attachments for the given scope."""
     if not resident:
         return []
-    prefetched = list(resident.attachments.all())
-    scoped = [att for att in prefetched if att.scope == scope]
-    if scoped:
-        return ResidentAttachmentSerializer(scoped, many=True).data
-
-    legacy_field = resident.id_picture if scope == 'APPROVED' else resident.pending_id_picture
-    if legacy_field and getattr(legacy_field, 'name', ''):
-        guessed_mime, _ = mimetypes.guess_type(legacy_field.name)
-        is_pdf = legacy_field.name.lower().endswith('.pdf')
-        return [
-            {
-                'id': None,
-                'url': legacy_field.url,
-                'original_name': os.path.basename(legacy_field.name),
-                'mime_type': 'application/pdf' if is_pdf else (guessed_mime or 'image/jpeg'),
-                'file_size': 0,
-                'scope': scope,
-                'is_pdf': is_pdf,
-                'created_at': None,
-                'is_legacy': True,
-            }
-        ]
-    return []
+    scoped = [att for att in resident.attachments.all() if att.scope == scope]
+    return ResidentAttachmentSerializer(scoped, many=True).data
 
 
 def build_household_details(
@@ -272,7 +317,9 @@ def build_household_details(
     """Returns a unified summary of a Household and its officially approved members."""
     if not household:
         return None
-    approved_members = list(household.residents.filter(is_approved=True))
+    approved_members = list(household.residents.filter(is_approved=True).select_related('alley'))
+    for member in approved_members:
+        member.household = household  # already loaded, with its alley
     approved_members.sort(key=lambda m: (0 if m.relationship_to_head == 'Head' else 1, m.last_name or '', m.first_name or '', m.id))
     head = next((m for m in approved_members if m.relationship_to_head == 'Head'), None)
     today = timezone.localdate()
@@ -318,7 +365,7 @@ def build_household_details(
                 'is_registered_voter': bool(m.is_registered_voter),
                 'contact_number': m.contact_number or '',
                 'email_address': m.email_address or '',
-                'purok': normalize_whitespace(m.purok),
+                'purok': m.purok,
                 'occupation': m.occupation or '',
                 'employment_status': m.employment_status or 'Not in Labor Force',
                 'not_in_labor_force_reason': m.not_in_labor_force_reason or '',
@@ -352,7 +399,7 @@ def build_household_details(
         'id': household.id,
         'formatted_id': format_household_id(household.id),
         'address': household.address,
-        'purok': normalize_whitespace(household.purok),
+        'purok': household.purok,
         'housing_status': household.housing_status,
         'dwelling_type': household.dwelling_type,
         'head_of_household': f"{head.first_name} {head.last_name}" if head else "No Head Assigned",
@@ -401,6 +448,9 @@ def _should_redact_resident_pii(request, instance):
 
 class ResidentSerializer(serializers.ModelSerializer):
     formatted_id = serializers.ReadOnlyField()
+    purok = serializers.CharField(max_length=50)
+    id_picture = serializers.ImageField(read_only=True)
+    pending_id_picture = serializers.ImageField(read_only=True)
     validated_by_username = serializers.CharField(source='validated_by.username', read_only=True, default=None)
     validated_by_display_name = serializers.SerializerMethodField()
     approved_by_username = serializers.CharField(source='approved_by.username', read_only=True, default=None)
@@ -420,10 +470,8 @@ class ResidentSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Resident
-        fields = '__all__'
+        exclude = ('alley',)
         read_only_fields = (
-            'id_picture',
-            'pending_id_picture',
             'adult_account_notified_at',
             'user',
             'pending_user',
@@ -493,6 +541,14 @@ class ResidentSerializer(serializers.ModelSerializer):
                 }
         return ret
 
+    def validate_purok(self, value):
+        return validate_alley_name(value)
+
+    def update(self, instance, validated_data):
+        if 'household' in validated_data:
+            instance.move_to_household(validated_data['household'])
+        return super().update(instance, validated_data)
+
     def validate(self, data):
         for name_field in ('first_name', 'middle_name', 'last_name', 'suffix'):
             if name_field in data and isinstance(data[name_field], str):
@@ -548,9 +604,9 @@ class ResidentSerializer(serializers.ModelSerializer):
         household = data.get('household', getattr(self.instance, 'household', None))
         relationship = data.get('relationship_to_head', getattr(self.instance, 'relationship_to_head', 'Other'))
         validate_single_household_head(household, relationship, exclude_pk=exclude_pk)
-
-        if 'purok' in data and isinstance(data['purok'], str):
-            data['purok'] = normalize_whitespace(data['purok'])
+        validate_alley_follows_household(
+            data.get('purok', ''), household, getattr(self.instance, 'household_id', None),
+        )
 
         effective_emp = data.get('employment_status', getattr(self.instance, 'employment_status', None))
         effective_reason = data.get('not_in_labor_force_reason', getattr(self.instance, 'not_in_labor_force_reason', ''))
@@ -615,6 +671,8 @@ class ResidentSerializer(serializers.ModelSerializer):
 # --- 2. User-Facing Profile Serializer ---
 class ResidentProfileSerializer(serializers.ModelSerializer):
     formatted_id = serializers.ReadOnlyField()
+    id_picture = serializers.ImageField(read_only=True)
+    pending_id_picture = serializers.ImageField(read_only=True)
     validated_by_username = serializers.CharField(source='validated_by.username', read_only=True, default=None)
     validated_by_display_name = serializers.SerializerMethodField()
     approved_by_username = serializers.CharField(source='approved_by.username', read_only=True, default=None)
@@ -729,6 +787,7 @@ class ResidentMiniSerializer(serializers.ModelSerializer):
 
 
 class HouseholdSerializer(GeoFeatureModelSerializer):
+    purok = serializers.CharField(max_length=50, required=False, allow_blank=True)
     residents = serializers.SerializerMethodField()
 
     head_of_household = serializers.SerializerMethodField()
@@ -752,7 +811,16 @@ class HouseholdSerializer(GeoFeatureModelSerializer):
         ]
 
     def validate_purok(self, value):
-        return normalize_whitespace(value)
+        return validate_alley_name(value)
+
+    @transaction.atomic
+    def update(self, instance, validated_data):
+        old_alley_id = instance.alley_id
+        household = super().update(instance, validated_data)
+        if old_alley_id and not household.alley_id:
+            # The members still live there, so they keep the alley themselves.
+            household.residents.update(alley=old_alley_id)
+        return household
 
     def _approved_residents(self, obj):
         return [r for r in obj.residents.all() if r.is_approved]
@@ -840,12 +908,22 @@ class OfficialDocumentSerializer(serializers.ModelSerializer):
         return None
 
 class BarangaySettingsSerializer(serializers.ModelSerializer):
+    captain_name = serializers.SerializerMethodField()
+    secretary_name = serializers.SerializerMethodField()
     total_registered_residents = serializers.SerializerMethodField()
     live_residents_count = serializers.SerializerMethodField()
 
     class Meta:
         model = BarangaySettings
         fields = '__all__'
+
+    def get_captain_name(self, obj):
+        captain = find_active_captain()
+        return captain.name if captain else ''
+
+    def get_secretary_name(self, obj):
+        secretary = find_active_secretary()
+        return secretary.name if secretary else ''
 
     def get_live_residents_count(self, obj):
         from .models import Resident
@@ -891,7 +969,7 @@ class OfficialTabSerializer(serializers.ModelSerializer):
 
     def get_officials_count(self, obj):
         return BarangayOfficial.objects.filter(
-            Q(tab=obj) | Q(committee_tabs=obj) | Q(committee_memberships__tab=obj)
+            Q(tab=obj) | Q(committee_memberships__tab=obj)
         ).distinct().count()
 
     def validate_name(self, value):
@@ -914,6 +992,7 @@ class BarangayOfficialSerializer(serializers.ModelSerializer):
         queryset=OfficialTab.objects.all(),
         required=False,
     )
+    committee = serializers.ReadOnlyField()
     committee_tab_names = serializers.SerializerMethodField()
     committee_memberships = OfficialCommitteeMembershipSerializer(many=True, read_only=True)
 
@@ -1124,61 +1203,38 @@ class BarangayOfficialSerializer(serializers.ModelSerializer):
 
         return attrs
 
-    def _sync_committee_label(self, instance):
-        tabs = sorted(instance.committee_tabs.all(), key=lambda t: (natural_sort_key(t.name), t.id))
-        instance.committee = ', '.join(t.name for t in tabs if t.name)
-        instance.save(update_fields=['committee'])
-
-    def _sync_committee_memberships(self, instance, parsed_assignments, committee_tabs_provided):
+    def _save_committees(self, instance, assignments, tabs):
+        """Stores the committee list given as detailed assignments or as plain tabs (None = not sent)."""
+        memberships = instance.committee_memberships
         if instance.tab_id:
-            OfficialCommitteeMembership.objects.filter(official=instance, tab_id=instance.tab_id).delete()
-            if instance.committee_tabs.filter(id=instance.tab_id).exists():
-                instance.committee_tabs.remove(instance.tab_id)
-
-        if parsed_assignments is not None:
-            target_tab_ids = {item['tab_id'] for item in parsed_assignments}
-            OfficialCommitteeMembership.objects.filter(official=instance).exclude(tab_id__in=target_tab_ids).delete()
-            for item in parsed_assignments:
-                OfficialCommitteeMembership.objects.update_or_create(
-                    official=instance,
+            memberships.filter(tab_id=instance.tab_id).delete()
+        if assignments is not None:
+            memberships.exclude(tab_id__in=[item['tab_id'] for item in assignments]).delete()
+            for item in assignments:
+                memberships.update_or_create(
                     tab_id=item['tab_id'],
-                    defaults={
-                        'order': item['order'],
-                        'position': item['position'],
-                        'reports_to_id': item.get('reports_to_id'),
-                    },
+                    defaults={key: item[key] for key in ('order', 'position', 'reports_to_id')},
                 )
-        elif committee_tabs_provided:
-            selected_tab_ids = {
-                t.id for t in instance.committee_tabs.all()
-                if not instance.tab_id or t.id != instance.tab_id
-            }
-            if instance.tab_id and instance.committee_tabs.filter(id=instance.tab_id).exists():
-                instance.committee_tabs.remove(instance.tab_id)
-            OfficialCommitteeMembership.objects.filter(official=instance).exclude(tab_id__in=selected_tab_ids).delete()
-            for tab_id in selected_tab_ids:
-                OfficialCommitteeMembership.objects.get_or_create(
-                    official=instance,
-                    tab_id=tab_id,
-                    defaults={'order': 1, 'position': ''},
-                )
+        elif tabs is not None:
+            memberships.exclude(tab__in=tabs).delete()
+            for tab in tabs:
+                if tab.pk != instance.tab_id:
+                    memberships.get_or_create(tab=tab)
+        # The view prefetched these before the change.
+        getattr(instance, '_prefetched_objects_cache', {}).clear()
 
     def create(self, validated_data):
-        parsed_assignments = validated_data.pop('_committee_assignments', None)
-        committee_tabs_provided = 'committee_tabs' in validated_data
+        assignments = validated_data.pop('_committee_assignments', None)
+        tabs = validated_data.pop('committee_tabs', None)
         instance = super().create(validated_data)
-        self._sync_committee_memberships(instance, parsed_assignments, committee_tabs_provided)
-        if parsed_assignments is not None or committee_tabs_provided:
-            self._sync_committee_label(instance)
+        self._save_committees(instance, assignments, tabs)
         return instance
 
     def update(self, instance, validated_data):
-        parsed_assignments = validated_data.pop('_committee_assignments', None)
-        committee_tabs_provided = 'committee_tabs' in validated_data
+        assignments = validated_data.pop('_committee_assignments', None)
+        tabs = validated_data.pop('committee_tabs', None)
         instance = super().update(instance, validated_data)
-        self._sync_committee_memberships(instance, parsed_assignments, committee_tabs_provided)
-        if parsed_assignments is not None or committee_tabs_provided:
-            self._sync_committee_label(instance)
+        self._save_committees(instance, assignments, tabs)
         return instance
 
 

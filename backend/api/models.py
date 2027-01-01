@@ -1,14 +1,21 @@
+import os
 import uuid
 from django.contrib.gis.db import models
 from django.contrib.auth.models import User
 from django.conf import settings
+from django.core.exceptions import ValidationError
 from django.core.files.storage import default_storage
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import transaction
-from django.db.models.signals import post_delete
+from django.db.models import Value
+from django.db.models.functions import Coalesce
+from django.db.models.signals import post_delete, pre_delete
 from django.dispatch import receiver
 from simple_history.models import HistoricalRecords
 from datetime import date
+
+IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.webp'}
+
 
 class UserProfile(models.Model):
     # --- NEW: User Roles for RBAC ---
@@ -22,12 +29,9 @@ class UserProfile(models.Model):
     user = models.OneToOneField(User, on_delete=models.CASCADE, related_name='otp_profile')
     role = models.CharField(max_length=20, choices=ROLE_CHOICES, default='RESIDENT') # New Role Field
     display_name = models.CharField(max_length=100, blank=True, default='')
-    email_otp = models.CharField(max_length=128, blank=True, null=True)
-    otp_created_at = models.DateTimeField(blank=True, null=True)
-    otp_attempts = models.IntegerField(default=0)
     must_change_password = models.BooleanField(default=False)
     
-    history = HistoricalRecords(excluded_fields=['email_otp'])
+    history = HistoricalRecords()
 
     def __str__(self):
         return f"{self.user.email} - {self.get_role_display()}"
@@ -71,28 +75,39 @@ class Event(models.Model):
         return f"[{self.get_tags_display()}] {self.title}"
 
 
+class AnnouncementCategory(models.Model):
+    name = models.CharField(max_length=100, unique=True)
+
+    class Meta:
+        ordering = ['id']
+        verbose_name_plural = 'Announcement categories'
+
+    def __str__(self):
+        return self.name
+
+
+class AnnouncementTag(models.Model):
+    name = models.CharField(max_length=255, unique=True)
+
+    class Meta:
+        ordering = ['id']
+
+    def __str__(self):
+        return self.name
+
+
+announcement_history = HistoricalRecords(m2m_fields=['categories', 'tags'])
+
+
 class Announcement(models.Model):
-    # These choices will be used by the frontend to generate checkboxes/multi-selects
-    CATEGORY_CHOICES = [
-        ('Announcement', 'Announcement'),
-        ('Emergency', 'Emergency'),
-        ('Event', 'Event'),
-        ('Welfare', 'Welfare'),
-        ('Services', 'Services'),
-        ('SK', 'SK'),
-        ('PWD', 'PWD'), # NEW: Added PWD
-    ]
-    
     title = models.CharField(max_length=255)
     content = models.TextField()
     
-    # UPDATED: Changed to JSONField to support arrays (e.g., ["Event", "PWD"])
-    # We renamed it to 'categories' (plural) to reflect that it holds multiple values.
-    categories = models.JSONField(default=list, help_text="Stores multiple categories as an array")
+    categories = models.ManyToManyField(AnnouncementCategory, blank=True, related_name='announcements')
     
     # --- Rich Features ---
     is_urgent = models.BooleanField(default=False, help_text="Will highlight the announcement in red on the feed")
-    tags = models.CharField(max_length=255, blank=True, null=True, help_text="Comma-separated tags (e.g., Water Interruption, Relief)")
+    tags = models.ManyToManyField(AnnouncementTag, blank=True, related_name='announcements')
     attachment = models.FileField(upload_to='announcement_media/', blank=True, null=True)
     
     # YES: This links directly to your existing Event model for the Calendar!
@@ -107,9 +122,7 @@ class Announcement(models.Model):
 
     created_at = models.DateTimeField(auto_now_add=True)
     author = models.ForeignKey(User, on_delete=models.CASCADE)
-    is_archived = models.BooleanField(default=False)
     archived_at = models.DateTimeField(null=True, blank=True)
-    is_cancelled = models.BooleanField(default=False)
     cancelled_at = models.DateTimeField(null=True, blank=True)
     cancelled_by = models.ForeignKey(
         User,
@@ -122,10 +135,26 @@ class Announcement(models.Model):
     auto_archive_at = models.DateTimeField(null=True, blank=True)
     cancelled_event_start = models.DateTimeField(null=True, blank=True)
     cancelled_event_end = models.DateTimeField(null=True, blank=True)
-    history = HistoricalRecords()
+    history = announcement_history
 
     class Meta:
         ordering = ['-created_at']
+
+    @property
+    def is_archived(self):
+        return self.archived_at is not None
+
+    @property
+    def is_cancelled(self):
+        return self.cancelled_at is not None
+
+    @property
+    def category_names(self):
+        return [category.name for category in self.categories.all()]
+
+    @property
+    def tag_names(self):
+        return [tag.name for tag in self.tags.all()]
 
     def __str__(self):
         urgent_flag = "[URGENT] " if self.is_urgent else ""
@@ -139,6 +168,36 @@ class ReadAnnouncement(models.Model):
 
     class Meta:
         unique_together = ('user', 'announcement')
+
+
+class Alley(models.Model):
+    name = models.CharField(max_length=50, unique=True)
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    history = HistoricalRecords()
+
+    class Meta:
+        verbose_name_plural = 'Alleys'
+        ordering = ['name', 'id']
+
+    def __str__(self):
+        return self.name
+
+    @classmethod
+    def resolve(cls, name, *, create=False):
+        """Finds an Alley by name, ignoring case and extra spaces. Blank or "Unassigned" means none.
+
+        With create, an unknown name is added as inactive until staff confirm it.
+        """
+        cleaned = ' '.join(str(name or '').split())
+        if not cleaned or cleaned.lower() == 'unassigned':
+            return None
+        alley = cls.objects.filter(name__iexact=cleaned).first()
+        if alley is None and create:
+            alley = cls.objects.create(name=cleaned, is_active=False)
+        if alley is None:
+            raise ValidationError({'purok': f'Alley "{cleaned}" does not exist.'})
+        return alley
 
 
 class Household(models.Model):
@@ -156,7 +215,7 @@ class Household(models.Model):
     ]
 
     address = models.TextField()
-    purok = models.CharField(max_length=50, blank=True, default='')
+    alley = models.ForeignKey(Alley, on_delete=models.PROTECT, null=True, blank=True, related_name='households')
     location = models.PointField(srid=4326, blank=True, null=True) 
     housing_status = models.CharField(max_length=50, choices=HOUSING_CHOICES, blank=True, null=True)
     dwelling_type = models.CharField(max_length=50, choices=DWELLING_CHOICES, blank=True, null=True)
@@ -165,23 +224,34 @@ class Household(models.Model):
     
     history = HistoricalRecords()
 
+    @property
+    def purok(self):
+        """Alley name, under the key the API has always used."""
+        return self.alley.name if self.alley else ''
+
+    @purok.setter
+    def purok(self, value):
+        self.alley = Alley.resolve(value)
+
+    def save(self, *args, **kwargs):
+        super().save(*args, **kwargs)
+        if self.alley_id:
+            # Members follow the household, so they must not keep a second copy.
+            self.residents.filter(alley__isnull=False).update(alley=None)
+
     def __str__(self):
         return f"Household: {self.address[:30]}..."
 
 
-class Alley(models.Model):
-    name = models.CharField(max_length=50, unique=True)
-    is_active = models.BooleanField(default=True)
-    created_at = models.DateTimeField(auto_now_add=True)
-    history = HistoricalRecords()
+@receiver(pre_delete, sender=Household)
+def keep_member_alley_on_household_delete(sender, instance, **kwargs):
+    if instance.alley_id:
+        instance.residents.update(alley=instance.alley_id)
 
-    class Meta:
-        verbose_name_plural = 'Alleys'
-        ordering = ['name', 'id']
 
-    def __str__(self):
-        return self.name
-    
+# SQL counterpart of Resident.purok, for filters, ordering and grouping.
+RESIDENT_ALLEY_NAME = Coalesce('household__alley__name', 'alley__name', Value('Unassigned'))
+
 
 class Resident(models.Model):
     RELATIONSHIP_CHOICES = [
@@ -216,7 +286,14 @@ class Resident(models.Model):
     is_registered_voter = models.BooleanField(default=False)
     sex = models.CharField(max_length=10, choices=SEX_CHOICES, default='Male')
     contact_number = models.CharField(max_length=20, blank=True, null=True)
-    purok = models.CharField(max_length=50)
+    alley = models.ForeignKey(
+        Alley,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name='residents',
+        help_text="Only used when the resident's household has no alley (or there is no household).",
+    )
     occupation = models.CharField(max_length=100, blank=True, null=True)
     EMPLOYMENT_STATUS_CHOICES = [
         ('Employed', 'Employed'),
@@ -290,7 +367,6 @@ class Resident(models.Model):
         blank=True,
         related_name='requested_resident_updates'
     )
-    pending_id_picture = models.ImageField(upload_to='residents/ids/', blank=True, null=True)
     request_status = models.CharField(max_length=25, choices=REQUEST_STATUS_CHOICES, default='NONE')
     approval_type = models.CharField(max_length=20, choices=APPROVAL_TYPE_CHOICES, default='NONE')
     pending_updates = models.JSONField(default=dict, blank=True)
@@ -307,7 +383,6 @@ class Resident(models.Model):
     relationship_to_head = models.CharField(max_length=20, choices=RELATIONSHIP_CHOICES, default='Head')
 
     # --- Official Records ---
-    id_picture = models.ImageField(upload_to='residents/ids/', blank=True, null=True)
     adult_account_notified_at = models.DateTimeField(null=True, blank=True)
 
     # --- Vulnerability & Welfare Flags ---
@@ -323,6 +398,44 @@ class Resident(models.Model):
     updated_at = models.DateTimeField(auto_now=True)
     
     history = HistoricalRecords()
+
+    @property
+    def effective_alley(self):
+        return (self.household.alley if self.household_id else None) or self.alley
+
+    @property
+    def purok(self):
+        """Alley name, under the key the API has always used."""
+        alley = self.effective_alley
+        return alley.name if alley else 'Unassigned'
+
+    @purok.setter
+    def purok(self, value):
+        self.alley = Alley.resolve(value)
+
+    def move_to_household(self, household):
+        """Changes household, keeping the current alley in case the new one has none."""
+        current_alley = self.effective_alley
+        self.household = household
+        self.alley = current_alley
+
+    def _first_image(self, scope):
+        return next((a.file for a in self.attachments.all() if a.scope == scope and a.is_image), None)
+
+    @property
+    def id_picture(self):
+        return self._first_image('APPROVED')
+
+    @property
+    def pending_id_picture(self):
+        return self._first_image('PENDING')
+
+    def save(self, *args, **kwargs):
+        if self.alley_id and self.household_id and self.household.alley_id:
+            self.alley = None
+            if kwargs.get('update_fields') is not None:
+                kwargs['update_fields'] = {*kwargs['update_fields'], 'alley'}
+        super().save(*args, **kwargs)
 
     @property
     def formatted_id(self):
@@ -366,17 +479,10 @@ class OfficialDocument(models.Model):
 class BarangaySettings(models.Model):
     # Barangay Identity & Metadata
     barangay_name = models.CharField(max_length=255, default="Barangay Magsaysay")
-    captain_name = models.CharField(max_length=255, default="Juan Dela Cruz")
-    secretary_name = models.CharField(max_length=255, default="Maica Ann M. Mendoza", blank=True)
     barangay_hall_address = models.CharField(max_length=255, default="Barangay Hall, Main St.")
     official_contact_email = models.EmailField(default="official@magsaysay.gov.ph")
     official_contact_number = models.CharField(max_length=50, default="09123456789")
     barangay_seal = models.ImageField(upload_to='settings/', blank=True, null=True)
-
-    # Emergency Hotlines
-    emergency_hotline = models.CharField(max_length=50, default="911")
-    police_hotline = models.CharField(max_length=50, default="117")
-    fire_hotline = models.CharField(max_length=50, default="112")
 
     # Operating Hours & Emergency Advisory
     operating_hours = models.CharField(max_length=255, default="Monday – Friday: 8:00 AM – 5:00 PM")
@@ -391,7 +497,6 @@ class BarangaySettings(models.Model):
     barangay_city = models.CharField(max_length=100, default="City of General Trias")
     barangay_province = models.CharField(max_length=100, default="Cavite")
     barangay_region = models.CharField(max_length=100, default="IV-A CALABARZON")
-    number_of_puroks = models.CharField(max_length=50, default="4 Puroks")
     registered_residents_override = models.PositiveIntegerField(null=True, blank=True, default=None, help_text="Custom population override for homepage display. If left blank or 0, live approved resident count is used.")
     
     history_text = models.TextField(default="Barangay San Gabriel is one of the barangays comprising the City...")
@@ -401,14 +506,10 @@ class BarangaySettings(models.Model):
 
     # Feature Toggles & Kill-Switches
     ai_chatbot_enabled = models.BooleanField(default=True)
-    accept_permit_requests = models.BooleanField(default=True)
-    accept_reservations = models.BooleanField(default=True)
     maintenance_mode = models.BooleanField(default=False)
     history = HistoricalRecords()
 
     # Workflow & Policy Limits
-    max_pending_requests_per_user = models.IntegerField(default=3)
-    reservation_lead_time_days = models.IntegerField(default=2)
     migrant_to_nonmigrant_years = models.PositiveSmallIntegerField(
         default=5,
         validators=[MinValueValidator(1), MaxValueValidator(99)],
@@ -487,17 +588,26 @@ class BarangayOfficial(models.Model):
     ]
 
     tab = models.ForeignKey(OfficialTab, on_delete=models.SET_NULL, null=True, blank=True, related_name='officials')
-    committee_tabs = models.ManyToManyField(OfficialTab, blank=True, related_name='committee_officials')
+    committee_tabs = models.ManyToManyField(
+        OfficialTab,
+        through='OfficialCommitteeMembership',
+        through_fields=('official', 'tab'),
+        related_name='committee_officials',
+    )
     reports_to = models.ForeignKey('self', on_delete=models.SET_NULL, null=True, blank=True, related_name='direct_reports')
     org_chart_role = models.CharField(max_length=16, choices=ORG_CHART_ROLE_CHOICES, default='LINE')
     name = models.CharField(max_length=255)
     position = models.CharField(max_length=100)
-    committee = models.CharField(max_length=255, blank=True, null=True)
     contact_number = models.CharField(max_length=100, blank=True, null=True)
     image = models.ImageField(upload_to='officials/', blank=True, null=True)
     order = models.IntegerField(default=0)
     is_active = models.BooleanField(default=True)
     history = HistoricalRecords()
+
+    @property
+    def committee(self):
+        """Comma-separated committee names, derived from the memberships."""
+        return ', '.join(tab.name for tab in self.committee_tabs.all())
 
     def __str__(self):
         return f'{self.name} - {self.position}'
@@ -523,8 +633,7 @@ class OfficialCommitteeMembership(models.Model):
 
 class DemographicSnapshot(models.Model):
     snapshot_date = models.DateField(unique=True)
-    total_residents = models.IntegerField(default=0)
-    
+
     # Age Brackets
     children = models.IntegerField(default=0)
     youth = models.IntegerField(default=0)
@@ -544,15 +653,38 @@ class DemographicSnapshot(models.Model):
     male = models.IntegerField(default=0)
     female = models.IntegerField(default=0)
 
-    purok_data = models.JSONField(default=dict)
     created_at = models.DateTimeField(auto_now_add=True)
     history = HistoricalRecords()
 
     class Meta:
         ordering = ['-snapshot_date']
 
+    @property
+    def total_residents(self):
+        return self.children + self.youth + self.adults + self.seniors
+
     def __str__(self):
         return f"Snapshot - {self.snapshot_date.strftime('%B %Y')}"
+
+
+class DemographicSnapshotAlley(models.Model):
+    """Resident count of one alley in one snapshot. A null alley counts the unassigned residents."""
+    snapshot = models.ForeignKey(DemographicSnapshot, on_delete=models.CASCADE, related_name='alley_counts')
+    alley = models.ForeignKey(Alley, on_delete=models.PROTECT, null=True, blank=True, related_name='snapshot_counts')
+    residents = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=['snapshot', 'alley'], name='uniq_snapshot_alley'),
+            models.UniqueConstraint(
+                fields=['snapshot'],
+                condition=models.Q(alley__isnull=True),
+                name='uniq_snapshot_unassigned',
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.snapshot_id} / {self.alley or 'Unassigned'}: {self.residents}"
 
 
 class SessionLog(models.Model):
@@ -602,6 +734,13 @@ class ResidentAttachment(models.Model):
     class Meta:
         ordering = ['id']
 
+    @property
+    def is_image(self):
+        ext = os.path.splitext(self.file.name or '')[1].lower()
+        return ext in IMAGE_EXTENSIONS or (
+            self.mime_type.lower().startswith('image/') and ext != '.pdf'
+        )
+
     def __str__(self):
         return f"ResidentAttachment #{self.id} ({self.scope}) for Resident {self.resident_id}"
 
@@ -641,14 +780,17 @@ class Notification(models.Model):
     link_url = models.CharField(max_length=255, blank=True, default='')
     dedup_key = models.CharField(max_length=120, blank=True, null=True)
     metadata = models.JSONField(default=dict, blank=True)
-    is_read = models.BooleanField(default=False)
     read_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
         ordering = ['-created_at', '-id']
         indexes = [
-            models.Index(fields=['recipient', 'is_read', '-created_at'], name='notif_recip_read_idx'),
+            models.Index(
+                fields=['recipient', '-created_at'],
+                condition=models.Q(read_at__isnull=True),
+                name='notif_recip_unread_idx',
+            ),
             models.Index(fields=['recipient', 'id'], name='notif_recip_id_idx'),
         ]
         constraints = [
@@ -658,6 +800,10 @@ class Notification(models.Model):
                 name='uniq_notification_recipient_dedup_key',
             ),
         ]
+
+    @property
+    def is_read(self):
+        return self.read_at is not None
 
     def __str__(self):
         return f"Notification #{self.id} -> {self.recipient_id} [{self.category}]"

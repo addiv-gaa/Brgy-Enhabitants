@@ -1,6 +1,6 @@
 from collections import defaultdict
 from django.core.cache import cache
-from django.db.models import Count, Q
+from django.db.models import Count, F, Q
 from django.db.models.signals import post_delete, post_save
 from django.utils import timezone
 
@@ -98,7 +98,7 @@ def _aggregate_households(resolve_purok):
                     residents__user__isnull=False,
                 ),
             ),
-        ).values('purok', 'housing_status', 'dwelling_type', 'approved_members', 'linked_heads')
+        ).values('housing_status', 'dwelling_type', 'approved_members', 'linked_heads', purok=F('alley__name'))
     )
 
     housing_counts = defaultdict(int)
@@ -253,7 +253,7 @@ def _compute_snapshot_context():
 
 def build_demographics_ai_analytics():
     """Computes strictly non-PII live census, Form C, Alley cross-tabs, hotspots & snapshot trends."""
-    from .models import Resident
+    from .models import RESIDENT_ALLEY_NAME, Resident
 
     today = timezone.localdate()
     resolve_purok = _build_purok_resolver()
@@ -263,7 +263,6 @@ def build_demographics_ai_analytics():
         Resident.objects.filter(is_approved=True).values(
             'birth_date',
             'sex',
-            'purok',
             'inhabitant_type',
             'highest_education',
             'civil_status',
@@ -279,6 +278,7 @@ def build_demographics_ai_analytics():
             'is_ofw',
             'is_out_of_school',
             'is_registered_voter',
+            purok=RESIDENT_ALLEY_NAME,
         )
     )
     form_c = get_rbi_form_c_data(res_data=res_rows)

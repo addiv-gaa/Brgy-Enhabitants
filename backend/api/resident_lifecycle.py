@@ -1,14 +1,13 @@
 import datetime
 import json
 import os
-from django.core.files.storage import default_storage
 from django.db import transaction
 from django.db.models import Prefetch
 from django.utils import timezone
 from rest_framework import serializers
 from rest_framework.exceptions import NotFound, PermissionDenied
 
-from .models import Alley, Household, Resident, ResidentAttachment
+from .models import IMAGE_EXTENSIONS, Alley, Household, Resident, ResidentAttachment
 from .notification_service import (
     notify_admins_submission_received,
     notify_approval_result,
@@ -35,6 +34,8 @@ from .validators import (
     parse_residency_start_date,
     resolve_user_display_name,
     validate_age_constrained_resident_fields,
+    validate_alley_follows_household,
+    validate_alley_name,
     validate_contact_number,
     validate_portal_adult_birth_date,
     validate_single_household_head,
@@ -42,8 +43,7 @@ from .validators import (
 
 MAX_ID_ATTACHMENTS = 5
 MAX_ID_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB
-ALLOWED_IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.webp'}
-ALLOWED_ATTACHMENT_EXTENSIONS = ALLOWED_IMAGE_EXTENSIONS | {'.pdf'}
+ALLOWED_ATTACHMENT_EXTENSIONS = IMAGE_EXTENSIONS | {'.pdf'}
 
 IDENTITY_UPDATE_FIELDS = (
     'first_name',
@@ -225,13 +225,6 @@ def validate_uploaded_id_files(files_list, existing_count=0):
                 })
 
 
-def _is_image_filename(name: str, mime_type: str = '') -> bool:
-    ext = os.path.splitext(name or '')[1].lower()
-    if ext in ALLOWED_IMAGE_EXTENSIONS:
-        return True
-    return (mime_type or '').lower().startswith('image/') and ext != '.pdf'
-
-
 def _create_resident_attachments(resident, files_list, *, scope: str, uploaded_by=None):
     created = []
     for f in normalize_uploaded_files(files_list):
@@ -246,34 +239,6 @@ def _create_resident_attachments(resident, files_list, *, scope: str, uploaded_b
         )
         created.append(att)
     return created
-
-
-def _materialize_legacy_attachment_if_needed(resident, *, scope: str):
-    legacy_field = resident.id_picture if scope == 'APPROVED' else resident.pending_id_picture
-    if not legacy_field or not getattr(legacy_field, 'name', ''):
-        return None
-    existing = resident.attachments.filter(scope=scope).first()
-    if existing:
-        return existing
-    name = legacy_field.name
-    is_pdf = name.lower().endswith('.pdf')
-    return ResidentAttachment.objects.create(
-        resident=resident,
-        file=name,
-        original_name=os.path.basename(name)[:255],
-        mime_type='application/pdf' if is_pdf else 'image/png',
-        file_size=0,
-        scope=scope,
-    )
-
-
-def _sync_primary_legacy_id_field(resident, *, scope: str):
-    scoped_rows = list(resident.attachments.filter(scope=scope).order_by('id'))
-    first_img = next((r for r in scoped_rows if _is_image_filename(r.file.name, r.mime_type)), None)
-    if scope == 'APPROVED':
-        resident.id_picture = first_img.file.name if first_img else None
-    else:
-        resident.pending_id_picture = first_img.file.name if first_img else None
 
 
 def validate_uploaded_id_image(uploaded_file):
@@ -302,12 +267,12 @@ def _available_alleys_list():
 
 
 def _available_households_list(*, include_member_count=True):
-    households_qs = Household.objects.prefetch_related(
+    households_qs = Household.objects.select_related('alley').prefetch_related(
         Prefetch(
             'residents',
             queryset=Resident.objects.filter(
                 is_approved=True,
-            ).only('id', 'household_id', 'purok'),
+            ).select_related('alley').only('id', 'household_id', 'alley'),
             to_attr='approved_residents_list',
         )
     ).all()
@@ -315,17 +280,11 @@ def _available_households_list(*, include_member_count=True):
     results = []
     for hh in households_qs:
         residents = getattr(hh, 'approved_residents_list', [])
-        explicit_purok = normalize_whitespace(getattr(hh, 'purok', ''))
-        resident_alleys = [
-            normalize_whitespace(r.purok)
-            for r in residents
-            if normalize_whitespace(r.purok) and normalize_whitespace(r.purok).lower() != 'unassigned'
-        ]
-        alley_set = set(resident_alleys)
-        if explicit_purok and explicit_purok.lower() != 'unassigned':
-            alley_set.add(explicit_purok)
-        unique_alleys = sorted(alley_set, key=natural_sort_key)
-        primary_alley = explicit_purok or (unique_alleys[0] if len(unique_alleys) == 1 else '')
+        explicit_purok = hh.purok
+        # Members keep an alley of their own only while the household has none.
+        alley_names = {explicit_purok} if explicit_purok else {r.alley.name for r in residents if r.alley}
+        unique_alleys = sorted(alley_names, key=natural_sort_key)
+        primary_alley = unique_alleys[0] if len(unique_alleys) == 1 else ''
         item = {
             'id': hh.id,
             'formatted_id': format_household_id(hh.id),
@@ -356,11 +315,12 @@ def build_user_profile_payload(user):
     never the unlinked census resident's stored PII or household members until approved.
     """
     linked_res = Resident.objects.select_related(
-        'household',
+        'alley', 'household__alley',
         'validated_by__otp_profile', 'validated_by__resident_profile',
         'approved_by__otp_profile', 'approved_by__resident_profile',
     ).prefetch_related(
         'attachments',
+        'household__residents__alley',
         'household__residents__attachments',
         'household__residents__update_requested_by__otp_profile',
         'household__residents__update_requested_by__resident_profile',
@@ -418,11 +378,8 @@ def build_user_profile_payload(user):
     if pending_claim:
         updates = pending_claim.pending_updates or {}
         pending_atts = serialize_resident_attachments(pending_claim, scope='PENDING')
-        pending_img_url = (
-            pending_claim.pending_id_picture.url
-            if pending_claim.pending_id_picture
-            else (pending_atts[0]['url'] if pending_atts else None)
-        )
+        pending_img = pending_claim.pending_id_picture
+        pending_img_url = pending_img.url if pending_img else (pending_atts[0]['url'] if pending_atts else None)
         status_val = (
             pending_claim.request_status
             if pending_claim.request_status in ('PENDING_VALIDATION', 'PENDING_APPROVAL', 'REJECTED')
@@ -523,21 +480,6 @@ HOUSEHOLD_MEMBER_RELATIONSHIP_MAP = {
     'sibling': 'Sibling',
     'other': 'Other',
 }
-
-
-def _schedule_file_delete(file_field_name):
-    if file_field_name:
-        transaction.on_commit(lambda name=file_field_name: default_storage.delete(name))
-
-
-def _resolve_household_alley(head_res):
-    hh_purok = normalize_whitespace(getattr(head_res.household, 'purok', ''))
-    if hh_purok.lower() == 'unassigned':
-        hh_purok = ''
-    head_purok = normalize_whitespace(head_res.purok)
-    if head_purok.lower() == 'unassigned':
-        head_purok = ''
-    return hh_purok or head_purok or 'Unassigned'
 
 
 def _require_verified_household_head(user):
@@ -649,7 +591,7 @@ def _collect_submission_fields(
         if forced_sex is not None
         else (normalize_whitespace(data.get('sex') or 'Male').capitalize() or 'Male')
     )
-    purok_val = forced_purok if forced_purok is not None else normalize_whitespace(data.get('purok'))
+    purok_val = forced_purok if forced_purok is not None else validate_alley_name(data.get('purok'))
     is_senior = compute_is_senior(birth_date_obj, parse_bool(data.get('is_senior_citizen')))
     emp_status, nilf_reason, occ_val = normalize_employment_and_reason(
         data.get('employment_status') or 'Not in Labor Force',
@@ -716,7 +658,6 @@ def _clear_claim_state(resident):
     resident.attachments.filter(scope='PENDING').delete()
     resident.pending_user = None
     resident.pending_updates = {}
-    resident.pending_id_picture = None
     resident.request_status = 'NONE'
     resident.approval_type = 'NONE'
     resident.rejection_reason = None
@@ -832,7 +773,6 @@ def submit_resident_profile(user, data, uploaded_file=None, uploaded_files=None)
 
         retained_count = 0
         if retained_source and not clear_legacy:
-            _materialize_legacy_attachment_if_needed(retained_source, scope=retained_scope)
             retained_qs = retained_source.attachments.filter(scope=retained_scope)
             if remove_ids:
                 retained_qs = retained_qs.exclude(id__in=remove_ids)
@@ -852,6 +792,7 @@ def submit_resident_profile(user, data, uploaded_file=None, uploaded_files=None)
         match.request_status = 'PENDING_VALIDATION'
         match.rejection_reason = None
         match.pending_updates = fields
+        match._change_reason = f"Account claim submitted by {user.username}"
         match.save()
 
         if existing_linked and not existing_linked.is_approved:
@@ -860,35 +801,27 @@ def submit_resident_profile(user, data, uploaded_file=None, uploaded_files=None)
             elif remove_ids:
                 existing_linked.attachments.filter(id__in=remove_ids).delete()
             existing_linked.attachments.filter(scope='APPROVED').update(resident=match, scope='PENDING')
-            existing_linked.id_picture = None
-            existing_linked.save(update_fields=['id_picture'])
             existing_linked.delete()
         elif existing_claim and existing_claim.pk == match.pk:
             if clear_legacy:
                 match.attachments.filter(scope='PENDING').delete()
-                match.pending_id_picture = None
             elif remove_ids:
                 match.attachments.filter(scope='PENDING', id__in=remove_ids).delete()
 
         if files:
             _create_resident_attachments(match, files, scope='PENDING', uploaded_by=user)
 
-        _sync_primary_legacy_id_field(match, scope='PENDING')
-        match._change_reason = f"Account claim submitted by {user.username}"
-        match.save()
         notify_admins_submission_received(match, 'CLAIM', actor_user=user)
         return build_user_profile_payload(user)
 
     # No existing census match -> NEW registration (or resubmit user's rejected NEW draft)
     retained_new_count = 0
     if existing_linked and not existing_linked.is_approved and not clear_legacy:
-        _materialize_legacy_attachment_if_needed(existing_linked, scope='APPROVED')
         qs = existing_linked.attachments.filter(scope='APPROVED')
         if remove_ids:
             qs = qs.exclude(id__in=remove_ids)
         retained_new_count = qs.count()
     elif existing_claim and not clear_legacy:
-        _materialize_legacy_attachment_if_needed(existing_claim, scope='PENDING')
         qs = existing_claim.attachments.filter(scope='PENDING')
         if remove_ids:
             qs = qs.exclude(id__in=remove_ids)
@@ -911,7 +844,6 @@ def submit_resident_profile(user, data, uploaded_file=None, uploaded_files=None)
             setattr(res, k, v)
         if clear_legacy:
             res.attachments.filter(scope='APPROVED').delete()
-            res.id_picture = None
         elif remove_ids:
             res.attachments.filter(scope='APPROVED', id__in=remove_ids).delete()
         res.is_approved = False
@@ -923,6 +855,7 @@ def submit_resident_profile(user, data, uploaded_file=None, uploaded_files=None)
         res.request_status = 'PENDING_VALIDATION'
         res.approval_type = 'NEW'
         res.rejection_reason = None
+        res._change_reason = f"Resident self-registration submitted ({user.username})"
         res.save()
     else:
         res = Resident(
@@ -934,6 +867,7 @@ def submit_resident_profile(user, data, uploaded_file=None, uploaded_files=None)
             approval_type='NEW',
             **create_kwargs,
         )
+        res._change_reason = f"Resident self-registration submitted ({user.username})"
         res.save()
         if existing_claim:
             if clear_legacy:
@@ -941,16 +875,11 @@ def submit_resident_profile(user, data, uploaded_file=None, uploaded_files=None)
             elif remove_ids:
                 existing_claim.attachments.filter(scope='PENDING', id__in=remove_ids).delete()
             existing_claim.attachments.filter(scope='PENDING').update(resident=res, scope='APPROVED')
-            existing_claim.pending_id_picture = None
-            existing_claim.save(update_fields=['pending_id_picture'])
             _clear_claim_state(existing_claim)
 
     if files:
         _create_resident_attachments(res, files, scope='APPROVED', uploaded_by=user)
 
-    _sync_primary_legacy_id_field(res, scope='APPROVED')
-    res._change_reason = f"Resident self-registration submitted ({user.username})"
-    res.save()
     notify_admins_submission_received(res, 'NEW', actor_user=user)
     return build_user_profile_payload(user)
 
@@ -1000,29 +929,21 @@ def _stage_resident_update_request(
         )
     )
 
-    clear_legacy_pending = parse_bool(data.get('clear_legacy_pending_id_picture')) or (
+    clear_pending = parse_bool(data.get('clear_legacy_pending_id_picture')) or (
         parse_bool(data.get('clear_id_picture')) and not allow_remove_approved_attachments
     )
-    if is_same_requester and not clear_legacy_pending:
-        _materialize_legacy_attachment_if_needed(resident, scope='PENDING')
 
     pending_qs = resident.attachments.filter(scope='PENDING')
     pending_ids = set(pending_qs.values_list('id', flat=True)) if is_same_requester else set()
     remove_pending_ids = [aid for aid in raw_remove_ids if aid in pending_ids]
     retained_pending = (
-        0 if (clear_legacy_pending or not is_same_requester) else max(len(pending_ids) - len(remove_pending_ids), 0)
+        0 if (clear_pending or not is_same_requester) else max(len(pending_ids) - len(remove_pending_ids), 0)
     )
 
     approved_qs = resident.attachments.filter(scope='APPROVED')
     approved_ids = set(approved_qs.values_list('id', flat=True))
     remove_approved_ids = [aid for aid in raw_remove_ids if aid in approved_ids] if allow_remove_approved_attachments else []
-    remove_legacy_approved = parse_bool(data.get('clear_legacy_id_picture')) if allow_remove_approved_attachments else False
-    legacy_approved_unbacked = bool(not approved_ids and resident.id_picture)
-    retained_approved = (
-        max(len(approved_ids) - len(remove_approved_ids), 0)
-        if approved_ids
-        else (0 if remove_legacy_approved else (1 if legacy_approved_unbacked else 0))
-    )
+    retained_approved = len(approved_ids) - len(remove_approved_ids)
 
     if files:
         existing_quota = (retained_approved + retained_pending) if allow_remove_approved_attachments else retained_pending
@@ -1100,6 +1021,8 @@ def _stage_resident_update_request(
             candidate[field] = parsed_start.strftime('%Y-%m-%d') if parsed_start else None
         elif field == 'inhabitant_type':
             candidate[field] = maybe_promote_migrant_type(raw_val, None)[0]
+        elif field == 'purok':
+            candidate[field] = validate_alley_name(raw_val)
         else:
             candidate[field] = normalize_whitespace(raw_val)
 
@@ -1148,6 +1071,9 @@ def _stage_resident_update_request(
 
     if not lock_household_and_alley and 'household' in data:
         candidate['household'] = proposed_household.id if proposed_household else None
+    if not lock_household_and_alley and 'purok' in candidate and proposed_household and proposed_household.alley:
+        # The household decides the alley, so there is nothing separate to request.
+        validate_alley_follows_household(candidate.pop('purok'), proposed_household, resident.household_id)
     elif lock_household_and_alley and forced_purok and forced_purok != 'Unassigned':
         # Keep household & alley synced cleanly when member alley differs from household alley
         if (normalize_whitespace(resident.purok) or '') != forced_purok:
@@ -1161,8 +1087,6 @@ def _stage_resident_update_request(
 
     if remove_approved_ids:
         updates['remove_attachment_ids'] = remove_approved_ids
-    if remove_legacy_approved and legacy_approved_unbacked:
-        updates['remove_legacy_id_picture'] = True
 
     identity_changed = any(f in updates for f in IDENTITY_UPDATE_FIELDS)
     if any(f in updates for f in ('first_name', 'middle_name', 'last_name', 'suffix', 'birth_date')):
@@ -1190,20 +1114,18 @@ def _stage_resident_update_request(
             )
         })
 
-    if not updates and not files and not remove_pending_ids and not clear_legacy_pending:
+    if not updates and not files and not remove_pending_ids and not clear_pending:
         raise serializers.ValidationError({'error': 'Please make at least one change before submitting.'})
     if not updates and not files:
         raise serializers.ValidationError({'error': 'Please provide at least one field or new document change to update.'})
 
-    if not is_same_requester or clear_legacy_pending:
+    if not is_same_requester or clear_pending:
         resident.attachments.filter(scope='PENDING').delete()
-        resident.pending_id_picture = None
     elif remove_pending_ids:
         resident.attachments.filter(scope='PENDING', id__in=remove_pending_ids).delete()
 
     if files:
         _create_resident_attachments(resident, files, scope='PENDING', uploaded_by=actor_user)
-    _sync_primary_legacy_id_field(resident, scope='PENDING')
 
     resident.pending_updates = updates
     resident.approval_type = 'UPDATE'
@@ -1287,7 +1209,6 @@ def reset_or_cancel_profile_request(user):
     if linked_res.is_approved and linked_res.request_status == 'REJECTED' and linked_res.approval_type == 'UPDATE':
         linked_res.attachments.filter(scope='PENDING').delete()
         linked_res.pending_updates = {}
-        linked_res.pending_id_picture = None
         linked_res.request_status = 'NONE'
         linked_res.approval_type = 'NONE'
         linked_res.rejection_reason = None
@@ -1312,7 +1233,7 @@ def create_household_member_submission(user, data, uploaded_file=None, uploaded_
     if files:
         validate_uploaded_id_files(files, existing_count=0)
 
-    forced_purok = _resolve_household_alley(head_res)
+    forced_purok = head_res.purok
     fields = _collect_submission_fields(
         data,
         birth_date_obj,
@@ -1353,8 +1274,6 @@ def create_household_member_submission(user, data, uploaded_file=None, uploaded_
 
     if files:
         _create_resident_attachments(member, files, scope='APPROVED', uploaded_by=user)
-        _sync_primary_legacy_id_field(member, scope='APPROVED')
-        member.save(update_fields=['id_picture'])
 
     notify_admins_submission_received(member, 'NEW', actor_user=user)
     return build_user_profile_payload(user)
@@ -1391,7 +1310,6 @@ def resubmit_household_member_submission(user, member_id, data, uploaded_file=No
     clear_legacy = parse_bool(data.get('clear_id_picture'))
 
     if not clear_legacy:
-        _materialize_legacy_attachment_if_needed(member, scope='APPROVED')
         kept_qs = member.attachments.filter(scope='APPROVED')
         if remove_ids:
             kept_qs = kept_qs.exclude(id__in=remove_ids)
@@ -1402,7 +1320,7 @@ def resubmit_household_member_submission(user, member_id, data, uploaded_file=No
     if files:
         validate_uploaded_id_files(files, existing_count=retained_count)
 
-    forced_purok = _resolve_household_alley(head_res)
+    forced_purok = head_res.purok
     fields = _collect_submission_fields(
         data,
         birth_date_obj,
@@ -1432,19 +1350,14 @@ def resubmit_household_member_submission(user, member_id, data, uploaded_file=No
     for k, v in update_kwargs.items():
         setattr(member, k, v)
 
-    old_file_to_delete = ''
-    existing_img_name = member.id_picture.name if member.id_picture else ''
     if clear_legacy:
         member.attachments.filter(scope='APPROVED').delete()
-        member.id_picture = None
-        old_file_to_delete = existing_img_name
     elif remove_ids:
         member.attachments.filter(scope='APPROVED', id__in=remove_ids).delete()
 
     if files:
         _create_resident_attachments(member, files, scope='APPROVED', uploaded_by=user)
 
-    _sync_primary_legacy_id_field(member, scope='APPROVED')
     member.is_approved = False
     member.is_validated = False
     member.validated_by = None
@@ -1456,9 +1369,6 @@ def resubmit_household_member_submission(user, member_id, data, uploaded_file=No
     member.rejection_reason = None
     member._change_reason = f"Household member resubmitted by Head {user.username}"
     member.save()
-
-    if old_file_to_delete and old_file_to_delete != (member.id_picture.name if member.id_picture else ''):
-        _schedule_file_delete(old_file_to_delete)
 
     notify_admins_submission_received(member, 'NEW', actor_user=user)
     return build_user_profile_payload(user)
@@ -1491,10 +1401,8 @@ def cancel_household_member_submission(user, member_id):
             'error': 'Cannot withdraw a submission that has already been validated by Admin.'
         })
 
-    old_img_name = member.id_picture.name if member.id_picture else ''
     member._change_reason = f"Household member submission withdrawn by {user.username}"
     member.delete()
-    _schedule_file_delete(old_img_name)
     return build_user_profile_payload(user)
 
 
@@ -1518,7 +1426,7 @@ def update_approved_household_member(user, member_id, data, uploaded_file=None, 
         })
 
     files = normalize_uploaded_files(uploaded_files if uploaded_files is not None else uploaded_file)
-    forced_purok = _resolve_household_alley(head_res)
+    forced_purok = head_res.purok
     _stage_resident_update_request(
         member,
         user,
@@ -1573,7 +1481,6 @@ def cancel_or_dismiss_household_member_update(user, member_id):
 
     member.attachments.filter(scope='PENDING').delete()
     member.pending_updates = {}
-    member.pending_id_picture = None
     member.request_status = 'NONE'
     member.approval_type = 'NONE'
     member.rejection_reason = None
@@ -1584,10 +1491,10 @@ def cancel_or_dismiss_household_member_update(user, member_id):
 
 
 def apply_pending_updates_to_resident(resident):
-    """Applies staged pending_updates, pending_id_picture, and ResidentAttachment promotions."""
+    """Applies staged pending_updates and ResidentAttachment promotions."""
     updates = resident.pending_updates or {}
     has_pending_atts = resident.attachments.filter(scope='PENDING').exists()
-    if not updates and not resident.pending_id_picture and not has_pending_atts:
+    if not updates and not has_pending_atts:
         return
 
     proposed_hh_raw = updates.get('household', resident.household_id)
@@ -1627,6 +1534,10 @@ def apply_pending_updates_to_resident(resident):
             raise serializers.ValidationError({'birth_date': 'Birth date cannot be in the future.'})
         resident.birth_date = parsed_bdate
 
+    # Move house before setting the alley: the new household may decide it.
+    if 'household' in updates and not (is_claim and updates['household'] is None):
+        resident.move_to_household(proposed_hh)
+
     for field in target_fields:
         if field not in updates or field == 'birth_date':
             continue
@@ -1636,12 +1547,10 @@ def apply_pending_updates_to_resident(resident):
             continue
         if field == 'residency_start_date':
             setattr(resident, 'residency_start_date', parse_residency_start_date(val, birth_date=resident.birth_date))
+        elif field == 'purok':
+            resident.purok = validate_alley_name(val)
         else:
             setattr(resident, field, val)
-
-    if 'household' in updates:
-        if not (is_claim and updates['household'] is None):
-            resident.household = proposed_hh
 
     norm_emp, norm_reason, norm_occ = normalize_employment_and_reason(
         resident.employment_status,
@@ -1655,42 +1564,13 @@ def apply_pending_updates_to_resident(resident):
 
     resident.is_senior_citizen = compute_is_senior(resident.birth_date, resident.is_senior_citizen)
 
+    approved_atts = resident.attachments.filter(scope='APPROVED')
     if is_claim:
         if has_pending_atts:
-            old_legacy_id = resident.id_picture.name if resident.id_picture else ''
-            resident.attachments.filter(scope='APPROVED').delete()
-            resident.attachments.filter(scope='PENDING').update(scope='APPROVED')
-            _sync_primary_legacy_id_field(resident, scope='APPROVED')
-            resident.pending_id_picture = None
-            if old_legacy_id and old_legacy_id != (resident.id_picture.name if resident.id_picture else ''):
-                _schedule_file_delete(old_legacy_id)
-        elif resident.pending_id_picture:
-            resident.id_picture = resident.pending_id_picture
-            resident.pending_id_picture = None
+            approved_atts.delete()
     else:
-        remove_ids = updates.get('remove_attachment_ids') or []
-        remove_legacy = bool(updates.get('remove_legacy_id_picture'))
-        old_legacy_id = resident.id_picture.name if resident.id_picture else ''
-
-        if old_legacy_id and not resident.attachments.filter(scope='APPROVED').exists():
-            if remove_legacy:
-                resident.id_picture = None
-                _schedule_file_delete(old_legacy_id)
-            elif has_pending_atts:
-                _materialize_legacy_attachment_if_needed(resident, scope='APPROVED')
-
-        if remove_ids:
-            resident.attachments.filter(scope='APPROVED', id__in=remove_ids).delete()
-
-        if has_pending_atts:
-            resident.attachments.filter(scope='PENDING').update(scope='APPROVED')
-
-        if resident.attachments.filter(scope='APPROVED').exists() or remove_ids or remove_legacy:
-            _sync_primary_legacy_id_field(resident, scope='APPROVED')
-            resident.pending_id_picture = None
-        elif resident.pending_id_picture:
-            resident.id_picture = resident.pending_id_picture
-            resident.pending_id_picture = None
+        approved_atts.filter(id__in=updates.get('remove_attachment_ids') or []).delete()
+    resident.attachments.filter(scope='PENDING').update(scope='APPROVED')
 
 
 def _sync_and_verify_head_draft(resident):
@@ -1719,7 +1599,7 @@ def _sync_and_verify_head_draft(resident):
                 )
             })
         resident.household = head_res.household
-        resident.purok = _resolve_household_alley(head_res)
+        resident.purok = head_res.purok
 
 
 @transaction.atomic
