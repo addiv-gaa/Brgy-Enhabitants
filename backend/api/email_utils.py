@@ -29,6 +29,14 @@ OTP_PURPOSE_META = {
             'Use the 6-digit verification code below to proceed:'
         ),
     },
+    'email_change': {
+        'subject_prefix': 'Login Email Change Code',
+        'heading': 'Confirm Your New Login Email',
+        'intro': (
+            'We received a request to update the login email address on your account. '
+            'Enter the 6-digit verification code below to confirm this new email address:'
+        ),
+    },
 }
 
 

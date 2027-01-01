@@ -99,6 +99,19 @@ REST_FRAMEWORK = {
         'ai_chat': '5/min', # Limits a user to 5 messages per minute. Adjust as needed.
         'staff_ai': '15/min',
         'incident_report': '3/day', # 3 reports per user per day maximum
+        'auth_register': '20/min',
+        'auth_otp_verify': '20/min',
+        'auth_otp_resend': '15/min',
+        'auth_forgot_password': '15/min',
+        'auth_reset_password': '15/min',
+        'auth_account_security': '15/min',
+    }
+}
+
+CACHES = {
+    'default': {
+        'BACKEND': 'django.core.cache.backends.locmem.LocMemCache',
+        'LOCATION': 'barangay-default-cache',
     }
 }
 

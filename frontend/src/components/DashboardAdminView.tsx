@@ -89,6 +89,7 @@ export default function DashboardAdminView() {
     
     const [activeFilter, setActiveFilter] = useState<string | null>(null);
     const [welfareFilters, setWelfareFilters] = useState({
+        minor: true,
         pwd: true, 
         senior: true, 
         solo: true, 
@@ -159,8 +160,9 @@ export default function DashboardAdminView() {
             if (civilStatusFilter) query += '&civil_status=' + encodeURIComponent(civilStatusFilter);
             
             if (activeFilter === 'vulnerable') {
-                const noWelfareChecked = !welfareFilters.pwd && 
-                    !welfareFilters.senior && 
+                const noWelfareChecked = !welfareFilters.minor &&
+                    !welfareFilters.pwd &&
+                    !welfareFilters.senior &&
                     !welfareFilters.solo && 
                     !welfareFilters.fourps &&
                     !welfareFilters.indigenous &&
@@ -174,6 +176,7 @@ export default function DashboardAdminView() {
                     return;
                 }
                 
+                if (welfareFilters.minor) query += '&is_minor=True';
                 if (welfareFilters.pwd) query += '&is_pwd=True';
                 if (welfareFilters.senior) query += '&is_senior_citizen=True';
                 if (welfareFilters.solo) query += '&is_solo_parent=True';
@@ -221,6 +224,7 @@ export default function DashboardAdminView() {
     const BINARY_COLORS = ['#14532d', '#16a34a'];
     const SPECTRUM_COLORS = ['#16a34a', '#022c22', '#065f46', '#4ade80'];
     const WELFARE_COLORS: Record<string, string> = {
+        'Minors (<18)': '#10b981', // emerald-500
         '4Ps': '#9333ea',        // purple-600
         'PWD': '#2563eb',        // blue-600
         'Solo Parent': '#db2777',// pink-600
@@ -241,6 +245,7 @@ export default function DashboardAdminView() {
     const currentYear = new Date().getFullYear();
 
     const getCount = (arr: any[], name: string) => arr?.find((item: any) => item.name === name)?.value || 0;
+    const countMinors = getCount(stats.charts.welfare, 'Minors (<18)');
     const count4ps = getCount(stats.charts.welfare, '4Ps');
     const countPwd = getCount(stats.charts.welfare, 'PWD');
     const countSolo = getCount(stats.charts.welfare, 'Solo Parent');
@@ -321,6 +326,10 @@ export default function DashboardAdminView() {
             {activeFilter === 'vulnerable' && (
                 <div className="flex flex-wrap items-center gap-4 p-4 bg-gray-50 border border-gray-200 rounded-lg shadow-sm">
                     <span className="font-bold text-gray-800 mr-2 text-sm">Filter by Sector:</span>
+                    <label className="flex items-center gap-2 cursor-pointer text-sm">
+                        <input type="checkbox" checked={welfareFilters.minor} onChange={() => toggleWelfare('minor')} className="w-4 h-4 text-emerald-600 rounded" />
+                        <span>Minors (&lt;18)</span>
+                    </label>
                     <label className="flex items-center gap-2 cursor-pointer text-sm">
                         <input type="checkbox" checked={welfareFilters.pwd} onChange={() => toggleWelfare('pwd')} className="w-4 h-4 text-blue-600 rounded" />
                         <span>PWD</span>
@@ -425,7 +434,7 @@ export default function DashboardAdminView() {
                                     residents.map(r => (
                                         <tr key={r.id} className="border-b border-gray-100 hover:bg-gray-50">
                                             <td className="px-6 py-3 whitespace-nowrap">
-                                                <span className="inline-block px-2 py-0.5 rounded bg-gray-900 text-white text-xs font-bold font-mono">
+                                                <span className="inline-block px-2 py-0.5 rounded bg-gray-900 text-white text-xs font-bold tabular-nums">
                                                     {r.formatted_id || `RES-${String(r.id).padStart(5, '0')}`}
                                                 </span>
                                             </td>
@@ -524,9 +533,15 @@ export default function DashboardAdminView() {
 
                     {/* 3. Welfare Coverage (Vulnerable Sectors) */}
                     <div className="bg-white p-4 sm:p-6 rounded-xl shadow-sm border border-gray-200">
-                        <div className="flex flex-wrap gap-2 justify-between items-center mb-4">
-                            <h2 className="text-sm font-bold text-gray-800">Vulnerable Sectors</h2>
+                        <div className="flex flex-wrap gap-2 justify-between items-start mb-4">
+                            <div>
+                                <h2 className="text-sm font-bold text-gray-800">Vulnerable Sectors</h2>
+                                <p className="text-[11px] text-gray-500 mt-0.5">
+                                    Total {(stats.welfare_beneficiaries ?? 0).toLocaleString()} unique residents; individuals may appear in multiple categories
+                                </p>
+                            </div>
                             <div className="flex gap-1.5 flex-wrap justify-end">
+                                <span className="bg-emerald-100 text-emerald-800 px-2 py-1 rounded text-[10px] font-bold">Minors (&lt;18): {countMinors.toLocaleString()}</span>
                                 <span className="bg-purple-100 text-purple-700 px-2 py-1 rounded text-[10px] font-bold">4Ps: {count4ps.toLocaleString()}</span>
                                 <span className="bg-blue-100 text-blue-700 px-2 py-1 rounded text-[10px] font-bold">PWD: {countPwd.toLocaleString()}</span>
                                 <span className="bg-pink-100 text-pink-700 px-2 py-1 rounded text-[10px] font-bold">Solo: {countSolo.toLocaleString()}</span>

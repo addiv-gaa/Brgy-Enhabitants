@@ -6,6 +6,7 @@ interface User {
     role?: string;
     first_name?: string;
     username?: string;
+    email?: string;
     display_name?: string;
     custom_display_name?: string;
     must_change_password?: boolean;
@@ -32,6 +33,7 @@ interface SystemSettings {
 
 interface UserData {
     username: string;
+    email?: string;
     first_name: string;
     display_name?: string;
     custom_display_name?: string;
@@ -42,6 +44,7 @@ interface UserData {
 interface AuthContextType {
     user: User | null;
     settings: SystemSettings | null;
+    isAuthLoading: boolean;
     login: (userData: UserData) => void;
     logout: () => void;
     refreshSettings: () => void;
@@ -77,6 +80,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
                     role: res.data.role,
                     first_name: res.data.first_name,
                     username: res.data.username,
+                    email: res.data.email || '',
                     display_name: res.data.display_name,
                     custom_display_name: res.data.custom_display_name,
                     must_change_password: res.data.must_change_password,
@@ -90,12 +94,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
 
     useEffect(() => {
         const initializeAuthAndSettings = async () => {
-            // 1. Fetch System Settings
-            await fetchSettings();
-
-            // 2. Check if user is logged in via cookie
-            await refreshUser();
-            
+            await Promise.all([fetchSettings(), refreshUser()]);
             setIsAppLoading(false);
         };
 
@@ -110,6 +109,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
             role: userData.role,
             first_name: userData.first_name,
             username: userData.username,
+            email: userData.email || '',
             display_name: userData.display_name,
             custom_display_name: userData.custom_display_name,
             must_change_password: userData.must_change_password,
@@ -135,7 +135,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
     };
 
     return (
-        <AuthContext.Provider value={{ user, settings, login, logout, refreshSettings: fetchSettings, refreshUser, setMustChangePassword }}>
+        <AuthContext.Provider value={{ user, settings, isAuthLoading: isAppLoading, login, logout, refreshSettings: fetchSettings, refreshUser, setMustChangePassword }}>
             {!isAppLoading ? children : <div className="flex flex-col h-screen items-center justify-center bg-[#f4f7fa]">
                 <div className="animate-spin rounded-full h-14 w-14 border-4 border-gray-200 border-t-green-600 mb-4 shadow-sm"></div>
                 <div className="text-gray-600 font-bold tracking-wide">Loading Barangay Portal...</div>

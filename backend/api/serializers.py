@@ -24,9 +24,12 @@ from .validators import (
     normalize_whitespace,
     parse_residency_start_date,
     resolve_user_display_name,
+    validate_age_constrained_resident_fields,
+    validate_announcement_attachment,
     validate_contact_number,
     validate_official_tab_name_uniqueness,
     validate_password_not_username,
+    validate_password_strength,
     validate_single_household_head,
     validate_username,
 )
@@ -88,9 +91,7 @@ class UserSerializer(serializers.ModelSerializer):
             check_unique=True,
         )
         password = attrs.get('password') or ''
-        if len(str(password)) < 6:
-            raise serializers.ValidationError({"password": "Password must be at least 6 characters long."})
-        validate_password_not_username(username, password)
+        validate_password_strength(password, username=username)
         attrs['username'] = username
         return attrs
 
@@ -155,6 +156,9 @@ class AnnouncementSerializer(serializers.ModelSerializer):
 
     def get_cancelled_by_display_name(self, obj):
         return resolve_user_display_name(obj.cancelled_by) if obj.cancelled_by else None
+
+    def validate_attachment(self, value):
+        return validate_announcement_attachment(value, field_name='attachment')
 
     def validate(self, attrs):
         linked_event = attrs.get('linked_event')
@@ -595,6 +599,16 @@ class ResidentSerializer(serializers.ModelSerializer):
             if not self.instance or raw_phone != existing_phone:
                 data['contact_number'] = validate_contact_number(raw_phone, required=False, field_name='contact_number')
 
+        validate_age_constrained_resident_fields(
+            birth_date=birth_date,
+            is_registered_voter=data.get('is_registered_voter', getattr(self.instance, 'is_registered_voter', False)),
+            employment_status=norm_emp,
+            occupation=norm_occ,
+            civil_status=data.get('civil_status', getattr(self.instance, 'civil_status', '')),
+            contact_number=None,
+            enforce_phone_if_present=False,
+        )
+
         return data
 
 
@@ -841,6 +855,13 @@ class BarangaySettingsSerializer(serializers.ModelSerializer):
         if obj.registered_residents_override and obj.registered_residents_override > 0:
             return obj.registered_residents_override
         return self.get_live_residents_count(obj)
+
+    def validate_official_contact_number(self, value):
+        raw_phone = normalize_whitespace(value)
+        existing_phone = normalize_whitespace(getattr(self.instance, 'official_contact_number', '') or '') if self.instance else ''
+        if self.instance and raw_phone == existing_phone:
+            return value or ''
+        return validate_contact_number(value, required=False, field_name='official_contact_number')
 
 class EmergencyContactSerializer(serializers.ModelSerializer):
     class Meta:

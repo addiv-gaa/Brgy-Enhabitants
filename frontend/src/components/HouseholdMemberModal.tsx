@@ -13,11 +13,13 @@ import {
     RELATIONSHIP_OPTIONS,
     SEX_OPTIONS,
     WELFARE_SECTOR_OPTIONS,
+    computeAgeYears,
     computeIsSeniorCitizen,
     computeYearsOfResidency,
     getLocalTodayIso,
     hasIdentityFieldsChanged,
     mergePendingUpdatesIntoFields,
+    validateAgeConstrainedFields,
     type ResidentAttachmentItem,
 } from '../utils/residentOptions';
 
@@ -265,10 +267,29 @@ export default function HouseholdMemberModal({
             }
             if (name === 'birth_date') {
                 next.is_senior_citizen = computeIsSeniorCitizen(value);
+                const age = computeAgeYears(value);
+                if (age !== null && age >= 0 && age < 18) {
+                    next.is_registered_voter = false;
+                    next.civil_status = 'Single';
+                }
+                if (age !== null && age >= 0 && age < 15) {
+                    if (next.employment_status === 'Employed' || next.employment_status === 'Unemployed') {
+                        next.employment_status = 'Not in Labor Force';
+                    }
+                    const occ = (next.occupation || '').trim().toLowerCase();
+                    if (occ && !['n/a', 'none', 'student', 'pupil', 'minor', 'dependent'].includes(occ)) {
+                        next.occupation = '';
+                    }
+                }
             }
             return next;
         });
     };
+
+    const memberAge = computeAgeYears(formData.birth_date);
+    const isUnder18 = memberAge !== null && memberAge >= 0 && memberAge < 18;
+    const isUnder15 = memberAge !== null && memberAge >= 0 && memberAge < 15;
+    const isAdultPhoneRequired = memberAge === null ? !isUnder18 : memberAge >= 18;
 
     const handleToggleRemoveExisting = (att: ResidentAttachmentItem) => {
         setErrorMsg(null);
@@ -294,16 +315,27 @@ export default function HouseholdMemberModal({
             setErrorMsg('Birth Date cannot be in the future.');
             return;
         }
+        const ageGuardErr = validateAgeConstrainedFields({
+            birthDate: formData.birth_date,
+            isRegisteredVoter: formData.is_registered_voter,
+            employmentStatus: formData.employment_status,
+            occupation: formData.occupation,
+            civilStatus: formData.civil_status,
+        });
+        if (ageGuardErr) {
+            setErrorMsg(ageGuardErr);
+            return;
+        }
         if (!formData.relationship_to_head) {
             setErrorMsg('Please select a Relationship to Head of Household.');
             return;
         }
-        if (formData.contact_number) {
-            const phoneErr = validateContactNumber(formData.contact_number, false);
-            if (phoneErr) {
-                setErrorMsg(phoneErr);
-                return;
-            }
+        const phoneErr = validateContactNumber(formData.contact_number, isAdultPhoneRequired, {
+            originalValue: sourceRecord?.contact_number,
+        });
+        if (phoneErr) {
+            setErrorMsg(phoneErr);
+            return;
         }
         if (isMemberUpdate && identityChanged) {
             const retainedPendingCount = existingAttachments.filter((att) =>
@@ -378,7 +410,7 @@ export default function HouseholdMemberModal({
                                     : 'Add Household / Family Member'}
                             </h2>
                             {sourceRecord?.formatted_id && (
-                                <span className="px-2 py-0.5 rounded bg-gray-900 text-white text-xs font-bold font-mono">
+                                <span className="px-2 py-0.5 rounded bg-gray-900 text-white text-xs font-bold tabular-nums">
                                     {sourceRecord.formatted_id}
                                 </span>
                             )}
@@ -403,7 +435,7 @@ export default function HouseholdMemberModal({
                 <div className="flex-1 overflow-y-auto p-5 space-y-5 bg-white">
                     <div className="bg-emerald-50 border border-emerald-200 rounded-lg p-3.5 text-xs text-emerald-950 flex flex-wrap items-center justify-between gap-2">
                         <div>
-                            <span className="font-mono font-bold bg-emerald-700 text-white px-2 py-0.5 rounded mr-2">
+                            <span className="tabular-nums font-bold bg-emerald-700 text-white px-2 py-0.5 rounded mr-2">
                                 {householdFormattedId}
                             </span>
                             <strong>{householdAddress}</strong>
@@ -483,9 +515,14 @@ export default function HouseholdMemberModal({
                                     <label className={labelClass}>Civil Status *</label>
                                     <select name="civil_status" value={formData.civil_status} onChange={handleChange} required className={inputClass}>
                                         {CIVIL_STATUS_OPTIONS.map(opt => (
-                                            <option key={opt} value={opt}>{opt}</option>
+                                            <option key={opt} value={opt} disabled={isUnder18 && opt !== 'Single'}>
+                                                {opt}
+                                            </option>
                                         ))}
                                     </select>
+                                    {isUnder18 && (
+                                        <p className="text-[11px] text-amber-700 mt-0.5">Minors under 18 remain Single.</p>
+                                    )}
                                 </div>
                                 <div>
                                     <label className={labelClass}>Sex *</label>
@@ -526,15 +563,19 @@ export default function HouseholdMemberModal({
                                     <input type="text" name="citizenship" value={formData.citizenship} onChange={handleChange} required className={inputClass} />
                                 </div>
                                 <div className="md:col-span-3 flex items-end pb-2">
-                                    <label className="flex items-center gap-2 cursor-pointer">
+                                    <label className={`flex items-center gap-2 ${isUnder18 ? 'cursor-not-allowed opacity-70' : 'cursor-pointer'}`}>
                                         <input
                                             type="checkbox"
                                             name="is_registered_voter"
                                             checked={formData.is_registered_voter}
                                             onChange={handleChange}
-                                            className="w-4 h-4 text-green-600 rounded"
+                                            disabled={isUnder18}
+                                            className="w-4 h-4 text-green-600 rounded disabled:opacity-50"
                                         />
-                                        <span className="text-sm font-medium text-gray-700">Registered Voter of Barangay San Gabriel</span>
+                                        <span className="text-sm font-medium text-gray-700">
+                                            Registered Voter of Barangay San Gabriel
+                                            {isUnder18 && <span className="text-xs text-gray-500 ml-1.5">(Must be 18+)</span>}
+                                        </span>
                                     </label>
                                 </div>
                             </div>
@@ -546,14 +587,16 @@ export default function HouseholdMemberModal({
                             </h3>
                             <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
                                 <div>
-                                    <label className={labelClass}>Contact Number (Optional)</label>
+                                    <label className={labelClass}>
+                                        Contact Number {isAdultPhoneRequired ? '*' : '(Optional for Minors <18)'}
+                                    </label>
                                     <PhoneCountryInput
                                         value={formData.contact_number}
                                         onChange={(nextVal) => {
                                             setErrorMsg(null);
                                             setFormData(prev => ({ ...prev, contact_number: nextVal }));
                                         }}
-                                        required={false}
+                                        required={isAdultPhoneRequired}
                                         inputClassName={inputClass}
                                         onClearError={() => setErrorMsg(null)}
                                     />
@@ -566,9 +609,18 @@ export default function HouseholdMemberModal({
                                     <label className={labelClass}>Employment Status</label>
                                     <select name="employment_status" value={formData.employment_status} onChange={handleChange} className={inputClass}>
                                         {EMPLOYMENT_STATUS_OPTIONS.map(opt => (
-                                            <option key={opt} value={opt}>{opt}</option>
+                                            <option
+                                                key={opt}
+                                                value={opt}
+                                                disabled={isUnder15 && (opt === 'Employed' || opt === 'Unemployed')}
+                                            >
+                                                {opt}
+                                            </option>
                                         ))}
                                     </select>
+                                    {isUnder15 && (
+                                        <p className="text-[11px] text-amber-700 mt-0.5">Under 15 must remain Not in Labor Force.</p>
+                                    )}
                                 </div>
                                 {formData.employment_status === 'Not in Labor Force' && (
                                     <div>

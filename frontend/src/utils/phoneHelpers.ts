@@ -1,5 +1,15 @@
 export const MAX_COUNTRY_CODE_LENGTH = 4;
 export const MAX_SUBSCRIBER_LENGTH = 15;
+export const LOCAL_MOBILE_LENGTH = 11;
+
+export interface ContactNumberValidationOptions {
+    originalValue?: string | null;
+}
+
+/** Keeps digits only for the 11-digit domestic mobile field. */
+export function sanitizeLocalMobileInput(value: string): string {
+    return (value || '').replace(/\D/g, '').slice(0, LOCAL_MOBILE_LENGTH);
+}
 
 // ITU-T E.164 prefix-free country calling code tables for deterministic round-trip splitting.
 const ONE_DIGIT_CALLING_CODES = new Set(['1', '7']);
@@ -80,20 +90,34 @@ export function combinePhoneParts(countryCode: string, localNumber: string): str
 }
 
 /**
- * Validates international E.164 phone numbers with an explicit country code
- * (e.g., +639171234567 for Philippines or +14155552671 internationally).
- * Returns a human-readable error message, or null when valid.
+ * Validates either an 11-digit numeric mobile number (e.g., 09171234567) OR
+ * an international E.164 phone number starting with '+' (e.g., +639171234567 or +14155552671).
+ * Unchanged legacy DB values can optionally pass via options.originalValue on edit.
  */
-export function validateContactNumber(value: string | null | undefined, required = false): string | null {
+export function validateContactNumber(
+    value: string | null | undefined,
+    required = false,
+    options?: ContactNumberValidationOptions
+): string | null {
     const cleaned = (value ?? '').replace(/[\s\-()]+/g, '').trim();
     if (!cleaned) {
         return required
-            ? 'Country code and contact number are required (e.g., +63 9171234567).'
+            ? 'Please enter an 11-digit contact number or enable International format starting with "+".'
             : null;
     }
 
+    if (options?.originalValue !== undefined && options?.originalValue !== null) {
+        const cleanedOrig = options.originalValue.replace(/[\s\-()]+/g, '').trim();
+        if (cleanedOrig && cleaned === cleanedOrig) {
+            return null;
+        }
+    }
+
     if (!cleaned.startsWith('+')) {
-        return 'Country code is required (e.g., enter 63 and 9171234567 for +639171234567).';
+        if (!/^\d{11}$/.test(cleaned)) {
+            return 'Mobile number must contain numbers only and be exactly 11 digits (or enable International format starting with "+").';
+        }
+        return null;
     }
 
     const digits = cleaned.slice(1);
@@ -116,7 +140,7 @@ export function validateContactNumber(value: string | null | undefined, required
     }
 
     if (digits.length < 7 || digits.length > 15) {
-        return 'Enter a valid country code and contact number (7 to 15 total digits, e.g., +63 9171234567).';
+        return 'International contact numbers must start with + followed by 7 to 15 digits (e.g., +14155552671).';
     }
 
     return null;

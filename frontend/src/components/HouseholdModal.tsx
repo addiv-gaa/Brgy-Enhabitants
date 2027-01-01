@@ -100,7 +100,7 @@ export default function HouseholdModal({ mode, household, coords, onClose, onSav
                         <span className="text-xl">📍</span>
                         <div className="text-sm">
                             <span className="block font-semibold text-green-900">Location Locked</span>
-                            <span className="text-green-700 font-mono">
+                            <span className="text-green-700 tabular-nums">
                                 {mode === 'add' && coords ? `${coords.lat.toFixed(6)}, ${coords.lng.toFixed(6)}` : ''}
                                 {mode === 'edit' && household ? `${household.geometry.coordinates[1].toFixed(6)}, ${household.geometry.coordinates[0].toFixed(6)}` : ''}
                             </span>

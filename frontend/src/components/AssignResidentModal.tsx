@@ -131,7 +131,7 @@ export default function AssignResidentModal({ householdId, householdPurok, onClo
                             <div key={resident.id} className="flex flex-col sm:flex-row justify-between items-start sm:items-center p-3 rounded-lg border border-gray-200 hover:bg-gray-50 transition-colors gap-2">
                                 <div className="flex-1">
                                     <div className="flex items-center gap-2">
-                                        <span className="px-2 py-0.5 rounded bg-gray-900 text-white text-[10px] font-bold font-mono">
+                                        <span className="px-2 py-0.5 rounded bg-gray-900 text-white text-[10px] font-bold tabular-nums">
                                             {pkLabel}
                                         </span>
                                         <h3 className="font-semibold text-gray-900">{resident.first_name} {resident.last_name}</h3>

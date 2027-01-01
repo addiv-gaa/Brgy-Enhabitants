@@ -2,8 +2,9 @@ from django.utils import timezone
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
-from .models import Resident, Household
+from .models import Resident, Household, SessionLog
 from .permissions import IsInternalUser
+from .validators import is_resident_vulnerable_dict
 
 class RBIFormCReportView(APIView):
     permission_classes = [IsAuthenticated, IsInternalUser]
@@ -57,8 +58,8 @@ def get_rbi_form_c_data(res_data=None):
         residents = Resident.objects.filter(is_approved=True)
         res_data = list(residents.values(
             'birth_date', 'sex', 'is_indigenous', 'is_out_of_school', 'is_pwd', 'is_ofw',
-            'is_solo_parent', 'is_senior_citizen', 'employment_status', 'not_in_labor_force_reason',
-            'civil_status', 'citizenship', 'occupation'
+            'is_4ps_beneficiary', 'is_solo_parent', 'is_senior_citizen', 'employment_status',
+            'not_in_labor_force_reason', 'civil_status', 'citizenship', 'occupation'
         ))
 
     today = timezone.localdate()
@@ -172,8 +173,8 @@ def get_rbi_form_c_data(res_data=None):
             sectors['indigenous'][sex] += 1
             sectors['indigenous']['total'] += 1
             
-        # Vulnerable: Children (<18), Senior (60+ or is_senior_citizen), PWD
-        if years < 18 or years >= 60 or r['is_senior_citizen'] or r['is_pwd']:
+        # Vulnerable: unified definition shared with Dashboard & Analytics (<18, 60+/Senior, or any welfare flag)
+        if is_resident_vulnerable_dict(r, ref_date=today):
             sectors['vulnerable'][sex] += 1
             sectors['vulnerable']['total'] += 1
             
@@ -355,6 +356,9 @@ class RBIFormCDownloadView(APIView):
         except Exception as e:
             import logging
             logging.getLogger(__name__).error(f"Error auto-archiving Form C report: {e}")
+
+        if request.user and request.user.is_authenticated:
+            SessionLog.objects.create(user=request.user, action="Exported RBI Form C Excel")
 
         # HTTP Response
         response = HttpResponse(excel_bytes, content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')

@@ -373,14 +373,55 @@ export default function Announcements() {
         setTagsList(tagsList.filter(tag => tag !== tagToRemove));
     };
 
+    const ALLOWED_MEDIA_IMAGE_EXTS = ['.jpg', '.jpeg', '.png', '.webp', '.gif'];
+    const ALLOWED_MEDIA_VIDEO_EXTS = ['.mp4', '.webm'];
+    const MAX_MEDIA_IMAGE_BYTES = 10 * 1024 * 1024;
+    const MAX_MEDIA_VIDEO_BYTES = 25 * 1024 * 1024;
+
+    const validateMediaAttachment = (file: File): string | null => {
+        const lower = (file.name || '').toLowerCase();
+        const dotIdx = lower.lastIndexOf('.');
+        const ext = dotIdx >= 0 ? lower.slice(dotIdx) : '';
+        const isImg = ALLOWED_MEDIA_IMAGE_EXTS.includes(ext);
+        const isVid = ALLOWED_MEDIA_VIDEO_EXTS.includes(ext);
+        if (!isImg && !isVid) {
+            return 'Unsupported media format. Only JPG, JPEG, PNG, WEBP, GIF images (max 10 MB) and MP4 or WEBM videos (max 25 MB) are allowed.';
+        }
+        if (file.size <= 0) {
+            return 'Selected file is empty.';
+        }
+        if (isImg && file.size > MAX_MEDIA_IMAGE_BYTES) {
+            return 'Image attachment exceeds the 10 MB maximum file size limit.';
+        }
+        if (isVid && file.size > MAX_MEDIA_VIDEO_BYTES) {
+            return 'Video attachment exceeds the 25 MB maximum file size limit.';
+        }
+        return null;
+    };
+
     const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
         if (e.target.files && e.target.files.length > 0) {
-            setFormData(prev => ({ ...prev, attachment: e.target.files![0] }));
+            const file = e.target.files[0];
+            const mediaErr = validateMediaAttachment(file);
+            if (mediaErr) {
+                alert(mediaErr);
+                e.target.value = '';
+                setFormData(prev => ({ ...prev, attachment: null }));
+                return;
+            }
+            setFormData(prev => ({ ...prev, attachment: file }));
         }
     };
 
     const handleSubmit = (e: React.FormEvent) => {
         e.preventDefault();
+        if (formData.attachment) {
+            const mediaErr = validateMediaAttachment(formData.attachment);
+            if (mediaErr) {
+                alert(mediaErr);
+                return;
+            }
+        }
         if (hasEvent) {
             if (!eventData.startDate || !eventData.startTime || !eventData.endDate || !eventData.endTime) {
                 alert("Please fill in all event date and time fields.");
@@ -1047,17 +1088,17 @@ export default function Announcements() {
 
                                 {/* Attach Media Upload Box */}
                                 <div>
-                                    <label className="block text-sm font-bold text-gray-800 mb-2">Attach Media <span className="text-gray-400 font-normal text-xs">(image, GIF, or video)</span></label>
+                                    <label className="block text-sm font-bold text-gray-800 mb-2">Attach Media <span className="text-gray-400 font-normal text-xs">(JPG/PNG/WEBP/GIF max 10 MB · MP4/WEBM max 25 MB)</span></label>
 
                                     <div className="relative border-2 border-dashed border-gray-300 rounded-xl bg-white hover:bg-gray-50 transition-colors p-8 text-center cursor-pointer group">
-                                        <input type="file" onChange={handleFileChange} className="absolute inset-0 w-full h-full opacity-0 cursor-pointer" accept="image/*,video/*" />
+                                        <input type="file" onChange={handleFileChange} className="absolute inset-0 w-full h-full opacity-0 cursor-pointer" accept=".jpg,.jpeg,.png,.webp,.gif,.mp4,.webm,image/jpeg,image/png,image/webp,image/gif,video/mp4,video/webm" />
                                         <div className="flex flex-col items-center">
                                             <svg className="w-8 h-8 text-gray-400 mb-2 group-hover:text-green-600 transition-colors" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z" /></svg>
                                             <p className="text-sm font-semibold text-gray-700">
                                                 Click to upload image, GIF, or video
                                             </p>
                                             <p className="text-xs text-gray-400 mt-1 uppercase tracking-wider">
-                                                {formData.attachment ? formData.attachment.name : 'JPG, PNG, GIF, MP4, WEBM'}
+                                                {formData.attachment ? formData.attachment.name : 'JPG, PNG, WEBP, GIF (10 MB) · MP4, WEBM (25 MB)'}
                                             </p>
                                         </div>
                                     </div>

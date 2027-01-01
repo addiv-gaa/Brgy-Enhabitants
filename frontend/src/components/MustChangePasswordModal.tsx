@@ -3,6 +3,7 @@ import { AuthContext } from './AuthContext';
 import api from '../api';
 import PasswordInput from './PasswordInput';
 import { KeyRound, ShieldAlert, CheckCircle2, LogOut } from 'lucide-react';
+import { PASSWORD_MIN_LENGTH, validatePasswordStrength } from '../utils/identityValidation';
 
 export default function MustChangePasswordModal() {
     const auth = useContext(AuthContext);
@@ -20,8 +21,9 @@ export default function MustChangePasswordModal() {
         e.preventDefault();
         setErrorMsg('');
 
-        if (newPassword.length < 6) {
-            setErrorMsg('Password must be at least 6 characters long.');
+        const pwdErr = validatePasswordStrength(newPassword, auth?.user?.username);
+        if (pwdErr) {
+            setErrorMsg(pwdErr);
             return;
         }
 
@@ -98,10 +100,10 @@ export default function MustChangePasswordModal() {
                                 </label>
                                 <PasswordInput
                                     required
-                                    minLength={6}
+                                    minLength={PASSWORD_MIN_LENGTH}
                                     value={newPassword}
                                     onChange={(e) => setNewPassword(e.target.value)}
-                                    placeholder="At least 6 characters"
+                                    placeholder="Min. 8 chars (upper, lower, number, symbol)"
                                     className="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 text-gray-900 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 transition-all text-sm"
                                     buttonClassName="right-3 focus-visible:ring-blue-500"
                                 />
@@ -113,7 +115,7 @@ export default function MustChangePasswordModal() {
                                 </label>
                                 <PasswordInput
                                     required
-                                    minLength={6}
+                                    minLength={PASSWORD_MIN_LENGTH}
                                     value={confirmPassword}
                                     onChange={(e) => setConfirmPassword(e.target.value)}
                                     placeholder="Re-enter your password"

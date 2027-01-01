@@ -34,7 +34,9 @@ from .validators import (
     normalize_whitespace,
     parse_residency_start_date,
     resolve_user_display_name,
+    validate_age_constrained_resident_fields,
     validate_contact_number,
+    validate_portal_adult_birth_date,
     validate_single_household_head,
 )
 
@@ -299,7 +301,7 @@ def _available_alleys_list():
     return [a.name for a in alleys]
 
 
-def _available_households_list():
+def _available_households_list(*, include_member_count=True):
     households_qs = Household.objects.prefetch_related(
         Prefetch(
             'residents',
@@ -324,7 +326,7 @@ def _available_households_list():
             alley_set.add(explicit_purok)
         unique_alleys = sorted(alley_set, key=natural_sort_key)
         primary_alley = explicit_purok or (unique_alleys[0] if len(unique_alleys) == 1 else '')
-        results.append({
+        item = {
             'id': hh.id,
             'formatted_id': format_household_id(hh.id),
             'address': hh.address,
@@ -332,8 +334,10 @@ def _available_households_list():
             'primary_alley': primary_alley,
             'alleys': unique_alleys,
             'alley_summary': ', '.join(unique_alleys),
-            'member_count': len(residents),
-        })
+        }
+        if include_member_count:
+            item['member_count'] = len(residents)
+        results.append(item)
 
     results.sort(
         key=lambda item: (
@@ -366,7 +370,8 @@ def build_user_profile_payload(user):
         'approved_by__otp_profile', 'approved_by__resident_profile',
     ).prefetch_related('attachments').filter(pending_user=user).first()
 
-    households = _available_households_list()
+    is_verified_viewer = bool(linked_res and linked_res.is_approved)
+    households = _available_households_list(include_member_count=is_verified_viewer)
     alleys = _available_alleys_list()
 
     if linked_res:
@@ -656,6 +661,20 @@ def _collect_submission_fields(
         birth_date=birth_date_obj,
     )
     inhabitant_type_val, _ = maybe_promote_migrant_type(data.get('inhabitant_type') or 'NON-MIGRANT', None)
+    civil_status_val = normalize_whitespace(data.get('civil_status') or 'Single') or 'Single'
+    is_voter_val = parse_bool(data.get('is_registered_voter'))
+    validated_phone = validate_age_constrained_resident_fields(
+        birth_date=birth_date_obj,
+        is_registered_voter=is_voter_val,
+        employment_status=emp_status,
+        occupation=occ_val,
+        civil_status=civil_status_val,
+        contact_number=data.get('contact_number'),
+        require_adult_phone=True,
+        enforce_phone_if_present=True,
+    )
+    if require_phone and not validated_phone:
+        validated_phone = validate_contact_number(data.get('contact_number'), required=True, field_name='contact_number')
 
     return {
         'inhabitant_type': inhabitant_type_val,
@@ -666,11 +685,11 @@ def _collect_submission_fields(
         'suffix': normalize_whitespace(data.get('suffix')),
         'birth_date': birth_date_obj.strftime('%Y-%m-%d') if birth_date_obj else None,
         'birth_place': normalize_whitespace(data.get('birth_place')),
-        'civil_status': normalize_whitespace(data.get('civil_status') or 'Single') or 'Single',
+        'civil_status': civil_status_val,
         'citizenship': normalize_whitespace(data.get('citizenship') or 'Filipino') or 'Filipino',
         'sex': sex_val,
-        'is_registered_voter': parse_bool(data.get('is_registered_voter')),
-        'contact_number': validate_contact_number(data.get('contact_number'), required=require_phone, field_name='contact_number'),
+        'is_registered_voter': is_voter_val,
+        'contact_number': validated_phone,
         'email_address': normalize_whitespace(data.get('email_address') or fallback_email),
         'purok': purok_val,
         'employment_status': emp_status,
@@ -742,6 +761,8 @@ def submit_resident_profile(user, data, uploaded_file=None, uploaded_files=None)
         raise serializers.ValidationError({
             'error': 'First Name, Last Name, Birth Date, and Alley are required.'
         })
+
+    validate_portal_adult_birth_date(birth_date_obj, field_name='birth_date')
 
     fields = _collect_submission_fields(
         data,
@@ -1068,7 +1089,12 @@ def _stage_resident_update_request(
         elif field in BOOLEAN_FIELDS:
             candidate[field] = parse_bool(raw_val)
         elif field == 'contact_number':
-            candidate[field] = validate_contact_number(raw_val, required=require_phone, field_name='contact_number')
+            cleaned_raw = normalize_whitespace(raw_val)
+            existing_cleaned = normalize_whitespace(resident.contact_number or '')
+            if cleaned_raw and existing_cleaned and cleaned_raw == existing_cleaned:
+                candidate[field] = existing_cleaned
+            else:
+                candidate[field] = validate_contact_number(raw_val, required=require_phone, field_name='contact_number')
         elif field == 'residency_start_date':
             parsed_start = parse_residency_start_date(raw_val, birth_date=effective_bdate)
             candidate[field] = parsed_start.strftime('%Y-%m-%d') if parsed_start else None
@@ -1098,6 +1124,27 @@ def _stage_resident_update_request(
             effective_bdate,
             candidate.get('is_senior_citizen', resident.is_senior_citizen),
         )
+
+    if not lock_household_and_alley and 'birth_date' in candidate:
+        validate_portal_adult_birth_date(effective_bdate, field_name='birth_date')
+
+    phone_changed = bool(
+        'contact_number' in candidate
+        and not (
+            normalize_whitespace(candidate.get('contact_number') or '')
+            and normalize_whitespace(candidate.get('contact_number') or '') == normalize_whitespace(resident.contact_number or '')
+        )
+    )
+    validate_age_constrained_resident_fields(
+        birth_date=effective_bdate,
+        is_registered_voter=candidate.get('is_registered_voter', resident.is_registered_voter),
+        employment_status=candidate.get('employment_status', resident.employment_status),
+        occupation=candidate.get('occupation', resident.occupation),
+        civil_status=candidate.get('civil_status', resident.civil_status),
+        contact_number=candidate.get('contact_number', resident.contact_number),
+        require_adult_phone=True,
+        enforce_phone_if_present=phone_changed,
+    )
 
     if not lock_household_and_alley and 'household' in data:
         candidate['household'] = proposed_household.id if proposed_household else None

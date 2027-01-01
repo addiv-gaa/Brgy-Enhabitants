@@ -1,10 +1,12 @@
 from django.conf import settings
+import hashlib
 import json
 import logging
-import random
 import math
 import re
+import secrets
 import time
+import uuid
 from itertools import chain
 from operator import attrgetter
 from django.http import HttpResponse, StreamingHttpResponse
@@ -24,14 +26,18 @@ from rest_framework.generics import RetrieveUpdateAPIView
 from rest_framework.exceptions import NotFound
 from datetime import datetime, timedelta
 
+from django.contrib.auth.hashers import check_password, make_password
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.core.validators import validate_email as django_validate_email
 from rest_framework.permissions import IsAuthenticated, AllowAny, IsAuthenticatedOrReadOnly
-from rest_framework.throttling import UserRateThrottle
+from rest_framework.throttling import AnonRateThrottle, UserRateThrottle
 from .permissions import IsAdminUser, IsInternalUser
 from .validators import (
     apply_residency_promotion_if_eligible,
     archive_announcement_as_system,
     archive_due_announcements,
     build_announcements_ai_context,
+    build_vulnerable_resident_q,
     compute_years_of_residency,
     extract_validation_error_message,
     find_duplicate_resident,
@@ -47,8 +53,12 @@ from .validators import (
     parse_resident_id_query,
     promote_elapsed_migrants,
     resolve_user_display_name,
+    sub_years,
+    validate_age_constrained_resident_fields,
+    validate_contact_number,
     validate_display_name,
     validate_password_not_username,
+    validate_password_strength,
     validate_username,
 )
 from .resident_lifecycle import (
@@ -75,12 +85,16 @@ from rest_framework import permissions
 from django.shortcuts import render
 from django.contrib.auth.models import User
 from django.db import close_old_connections, transaction
-from django.db.models import Sum, Q, Count
+from django.db.models import Count, F, Q, Sum
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework import generics
 
 from .minor_adult_notifications import check_and_notify_unlinked_adult_members
-from .demographics_analytics import get_cached_demographics_analytics
+from .demographics_analytics import (
+    DASHBOARD_STATS_CACHE_KEY,
+    get_cached_demographics_analytics,
+    invalidate_demographics_ai_cache,
+)
 from .notification_service import (
     notify_announcement_cancelled,
     notify_announcement_created,
@@ -89,18 +103,24 @@ from .notification_service import (
     register_user_waiter,
     unregister_user_waiter,
 )
+from . import email_utils
 from .models import (
     Alley,
-    AiQueryStatistic,  
-    Announcement, 
-    ReadAnnouncement, 
+    AiQueryStatistic,
+    Announcement,
+    ReadAnnouncement,
+    DemographicSnapshot,
     Household,
     Notification,
     Resident,
     ResidentAttachment,
     Event,
+    OfficialCommitteeMembership,
     OfficialDocument,
     UserProfile,
+    PendingRegistration,
+    EmailOTPChallenge,
+    SessionLog,
     BarangaySettings,
     EmergencyContact,
     BarangayOfficial,
@@ -141,6 +161,193 @@ class StaffAiThrottle(UserRateThrottle):
 class IncidentReportThrottle(UserRateThrottle):
     scope = 'incident_report'
 
+class AuthRegisterThrottle(AnonRateThrottle):
+    scope = 'auth_register'
+
+class AuthOtpVerifyThrottle(AnonRateThrottle):
+    scope = 'auth_otp_verify'
+
+class AuthOtpResendThrottle(AnonRateThrottle):
+    scope = 'auth_otp_resend'
+
+class AuthForgotPasswordThrottle(AnonRateThrottle):
+    scope = 'auth_forgot_password'
+
+class AuthResetPasswordThrottle(AnonRateThrottle):
+    scope = 'auth_reset_password'
+
+class AccountSecurityThrottle(UserRateThrottle):
+    scope = 'auth_account_security'
+
+
+OTP_EXPIRY_MINUTES = 10
+OTP_MAX_ATTEMPTS = 5
+OTP_RESEND_COOLDOWN_SECONDS = 60
+OTP_MAX_OVERLAPPING_CHALLENGES = 2
+
+
+def _mask_email_address(email):
+    """Returns a UI-safe masked representation of an email address."""
+    clean = str(email or '').strip()
+    if '@' not in clean:
+        return clean
+    local, domain = clean.split('@', 1)
+    if len(local) <= 1:
+        masked_local = '*'
+    elif len(local) == 2:
+        masked_local = f"{local[0]}*"
+    else:
+        masked_local = f"{local[0]}***{local[-1]}"
+    return f"{masked_local}@{domain}"
+
+
+def _generate_otp_code():
+    """Generates a cryptographically random 6-digit OTP string."""
+    return f"{100000 + secrets.randbelow(900000):06d}"
+
+
+def _parse_challenge_uuid(raw_token):
+    """Parses a challenge UUID string safely, returning None on invalid input."""
+    if not raw_token:
+        return None
+    try:
+        return uuid.UUID(str(raw_token).strip())
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
+def _issue_and_send_otp_challenge(
+    *,
+    purpose,
+    target_email,
+    email_purpose=None,
+    user=None,
+    pending_registration=None,
+    invalidate_existing=False,
+    enforce_cooldown=False,
+    cleanup_pending_on_failure=False,
+):
+    """
+    Stages a hashed OTP challenge in DB using a short transaction, then sends the email
+    outside transaction.atomic() so slow SMTP handshakes never hold database locks.
+    Keeps up to OTP_MAX_OVERLAPPING_CHALLENGES active codes for late-arriving emails.
+    Returns (challenge, retry_after_seconds).
+    """
+    now = timezone.now()
+    clean_email = str(target_email or '').strip().lower()
+
+    if enforce_cooldown:
+        latest_sent = (
+            EmailOTPChallenge.objects.filter(purpose=purpose, target_email=clean_email)
+            .order_by('-created_at', '-id')
+            .first()
+        )
+        if latest_sent is not None:
+            elapsed = (now - latest_sent.created_at).total_seconds()
+            if elapsed < OTP_RESEND_COOLDOWN_SECONDS:
+                retry_after = max(1, math.ceil(OTP_RESEND_COOLDOWN_SECONDS - elapsed))
+                return None, retry_after
+
+    raw_otp = _generate_otp_code()
+    expires_at = now + timedelta(minutes=OTP_EXPIRY_MINUTES)
+
+    with transaction.atomic():
+        active_qs = EmailOTPChallenge.objects.filter(
+            purpose=purpose,
+            target_email=clean_email,
+            is_consumed=False,
+            is_invalidated=False,
+            expires_at__gt=now,
+        ).order_by('-created_at', '-id')
+
+        if invalidate_existing:
+            active_qs.update(is_invalidated=True)
+        else:
+            keep_ids = list(active_qs.values_list('id', flat=True)[: max(0, OTP_MAX_OVERLAPPING_CHALLENGES - 1)])
+            if keep_ids:
+                active_qs.exclude(id__in=keep_ids).update(is_invalidated=True)
+            else:
+                active_qs.update(is_invalidated=True)
+
+        challenge = EmailOTPChallenge.objects.create(
+            purpose=purpose,
+            target_email=clean_email,
+            user=user,
+            pending_registration=pending_registration,
+            code_hash=make_password(raw_otp),
+            attempts=0,
+            expires_at=expires_at,
+        )
+
+    try:
+        email_utils.send_otp_email(clean_email, raw_otp, purpose=email_purpose or purpose)
+    except Exception:
+        EmailOTPChallenge.objects.filter(pk=challenge.pk).delete()
+        if cleanup_pending_on_failure and pending_registration is not None:
+            if not EmailOTPChallenge.objects.filter(pending_registration=pending_registration).exists():
+                PendingRegistration.objects.filter(pk=pending_registration.pk).delete()
+        raise
+
+    return challenge, 0
+
+
+def _validate_otp_for_target(*, purpose, target_email, entered_otp):
+    """
+    Validates entered_otp against up to OTP_MAX_OVERLAPPING_CHALLENGES recent active challenges
+    for (purpose, target_email). Tracks attempts on the newest active challenge and invalidates
+    the active batch after OTP_MAX_ATTEMPTS failures. Does not consume on match so callers can
+    validate dependent inputs before committing atomically.
+    """
+    now = timezone.now()
+    clean_email = str(target_email or '').strip().lower()
+    code = str(entered_otp or '').strip()
+
+    with transaction.atomic():
+        active_list = list(
+            EmailOTPChallenge.objects.select_for_update()
+            .filter(
+                purpose=purpose,
+                target_email=clean_email,
+                is_consumed=False,
+                is_invalidated=False,
+                expires_at__gt=now,
+            )
+            .order_by('-created_at', '-id')[:OTP_MAX_OVERLAPPING_CHALLENGES]
+        )
+        if not active_list:
+            return None, Response(
+                {"error": "OTP has expired or is invalid. Please request a new one."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        latest = active_list[0]
+        if latest.attempts >= OTP_MAX_ATTEMPTS:
+            EmailOTPChallenge.objects.filter(id__in=[c.id for c in active_list]).update(is_invalidated=True)
+            return None, Response(
+                {"error": "Too many invalid attempts. Please request a new OTP."},
+                status=status.HTTP_429_TOO_MANY_REQUESTS,
+            )
+
+        matched = next((c for c in active_list if code and check_password(code, c.code_hash)), None)
+        if matched is None:
+            latest.attempts += 1
+            if latest.attempts >= OTP_MAX_ATTEMPTS:
+                latest.is_invalidated = True
+                latest.save(update_fields=['attempts', 'is_invalidated'])
+                EmailOTPChallenge.objects.filter(id__in=[c.id for c in active_list]).update(is_invalidated=True)
+                return None, Response(
+                    {"error": "Too many failed attempts. This OTP has been invalidated. Please request a new OTP."},
+                    status=status.HTTP_429_TOO_MANY_REQUESTS,
+                )
+            latest.save(update_fields=['attempts'])
+            remaining = OTP_MAX_ATTEMPTS - latest.attempts
+            return None, Response(
+                {"error": f"Invalid OTP code. {remaining} attempt(s) remaining."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        return matched, None
+
 
 # ==========================================
 # 2. AUTHENTICATION & REGISTRATION
@@ -151,10 +358,18 @@ class CustomTokenObtainPairView(TokenObtainPairView):
     def post(self, request, *args, **kwargs):
         from django.core.cache import cache
         username = str(request.data.get('username') or '').strip()
-        lock_key = f"login_lock_{username.lower()}"
-        attempt_key = f"login_attempts_{username.lower()}"
+        username_norm = username.lower()
+        username_digest = hashlib.sha256(username_norm.encode('utf-8')).hexdigest()
+        lock_key = f"login_lock_{username_digest}"
+        attempt_key = f"login_attempts_{username_digest}"
+        label = username or 'unknown'
 
         if cache.get(lock_key):
+            failed_user = User.objects.filter(username__iexact=username).first() if username else None
+            SessionLog.objects.create(
+                user=failed_user,
+                action=f"Login blocked (locked): {label}"[:50],
+            )
             return Response(
                 {"detail": "Account locked: 5 consecutive failed login attempts. Please try again after 15 minutes."},
                 status=status.HTTP_429_TOO_MANY_REQUESTS
@@ -164,15 +379,24 @@ class CustomTokenObtainPairView(TokenObtainPairView):
         try:
             serializer.is_valid(raise_exception=True)
         except Exception:
+            failed_user = User.objects.filter(username__iexact=username).first() if username else None
             attempts = cache.get(attempt_key, 0) + 1
             if attempts >= 5:
                 cache.set(lock_key, True, timeout=15 * 60)
                 cache.delete(attempt_key)
+                SessionLog.objects.create(
+                    user=failed_user,
+                    action=f"Account locked (5 failed logins): {label}"[:50],
+                )
                 return Response(
                     {"detail": "Account locked: 5 consecutive failed login attempts. Locked for 15 minutes."},
                     status=status.HTTP_429_TOO_MANY_REQUESTS
                 )
             cache.set(attempt_key, attempts, timeout=15 * 60)
+            SessionLog.objects.create(
+                user=failed_user,
+                action=f"Failed login ({attempts}/5): {label}"[:50],
+            )
             return Response(
                 {"detail": "No active account found with the given credentials."},
                 status=status.HTTP_401_UNAUTHORIZED
@@ -227,6 +451,7 @@ class CustomTokenObtainPairView(TokenObtainPairView):
             'refresh': str(refresh_token),
             'user': {
                 'username': user.username,
+                'email': user.email or '',
                 'first_name': user.first_name,
                 'display_name': resolve_user_display_name(user),
                 'custom_display_name': get_custom_display_name(user),
@@ -236,7 +461,6 @@ class CustomTokenObtainPairView(TokenObtainPairView):
         }
         response.status_code = 200
 
-        from .models import SessionLog
         SessionLog.objects.create(user=user, action="Logged In")
 
         return response
@@ -281,119 +505,144 @@ class CustomTokenRefreshView(APIView):
 class ForgotPasswordView(APIView):
     """Sends hashed password-reset OTP without leaking user existence (F-014, F-026)."""
     permission_classes = [AllowAny]
-    
+    throttle_classes = [AuthForgotPasswordThrottle]
+
     def post(self, request):
+        from django.core.cache import cache
+
         email = str(request.data.get('email') or '').strip().lower()
         if not email:
-            return Response({"error": "Email is required."}, status=400)
-            
-        from django.contrib.auth.models import User
-        user = User.objects.filter(email__iexact=email).first()
-        if not user:
-            import time
-            time.sleep(0.4) # Simulate uniform processing delay
-            return Response({
-                "message": "If an account exists with this email, an OTP has been sent."
-            }, status=200)
-            
-        import random
-        from django.utils import timezone
-        from django.contrib.auth.hashers import make_password
-        from .models import UserProfile
-        from .email_utils import send_otp_email
-        import logging
-        logger = logging.getLogger(__name__)
-
-        raw_otp = f"{random.randint(100000, 999999):06d}"
-        profile, _ = UserProfile.objects.get_or_create(user=user)
-        profile.email_otp = make_password(raw_otp)
-        profile.otp_created_at = timezone.now()
-        profile.otp_attempts = 0
-        profile.save()
+            return Response({"error": "Email is required."}, status=status.HTTP_400_BAD_REQUEST)
 
         try:
-            send_otp_email(user.email, raw_otp, purpose='password_reset')
+            django_validate_email(email)
+        except DjangoValidationError:
+            return Response({"error": "Please enter a valid email address."}, status=status.HTTP_400_BAD_REQUEST)
+
+        email_digest = hashlib.sha256(email.encode('utf-8')).hexdigest()
+        cd_key = f"forgot_otp_cd_{email_digest}"
+        now_ts = timezone.now().timestamp()
+        last_ts = cache.get(cd_key)
+        if last_ts is not None:
+            elapsed = now_ts - float(last_ts)
+            if elapsed < OTP_RESEND_COOLDOWN_SECONDS:
+                retry_after = max(1, math.ceil(OTP_RESEND_COOLDOWN_SECONDS - elapsed))
+                return Response(
+                    {
+                        "error": f"Please wait {retry_after} seconds before requesting another reset code.",
+                        "retry_after": retry_after,
+                    },
+                    status=status.HTTP_429_TOO_MANY_REQUESTS,
+                )
+
+        user = User.objects.filter(email__iexact=email, is_active=True).first()
+        if not user:
+            time.sleep(0.4)  # Normalize timing to prevent account enumeration
+            cache.set(cd_key, now_ts, timeout=OTP_RESEND_COOLDOWN_SECONDS)
+            return Response({
+                "message": "If an account exists with this email, an OTP has been sent.",
+                "resend_after": OTP_RESEND_COOLDOWN_SECONDS,
+            }, status=status.HTTP_200_OK)
+
+        try:
+            _issue_and_send_otp_challenge(
+                purpose='password_reset',
+                target_email=user.email,
+                email_purpose='password_reset',
+                user=user,
+                enforce_cooldown=False,
+            )
+            cache.set(cd_key, now_ts, timeout=OTP_RESEND_COOLDOWN_SECONDS)
         except Exception:
             logger.exception("Failed to send password reset OTP email to %s", user.email)
 
-        return Response({"message": "If an account exists with this email, an OTP has been sent."})
+        return Response({
+            "message": "If an account exists with this email, an OTP has been sent.",
+            "resend_after": OTP_RESEND_COOLDOWN_SECONDS,
+        }, status=status.HTTP_200_OK)
+
 
 class ResetPasswordView(APIView):
-    """Verifies hashed OTP and resets password without user_id enumeration (F-014)."""
+    """Verifies scoped OTP challenge and resets password without enumeration (F-014)."""
     permission_classes = [AllowAny]
-    
+    throttle_classes = [AuthResetPasswordThrottle]
+
     def post(self, request):
         email = str(request.data.get('email') or '').strip().lower()
-        user_id = request.data.get('user_id')
         otp = str(request.data.get('otp') or '').strip()
         new_password = request.data.get('new_password')
-        
-        if not (email or user_id) or not otp or not new_password:
-            return Response({"error": "Missing required fields."}, status=400)
-            
-        from django.contrib.auth.models import User
-        if email:
-            user = User.objects.filter(email__iexact=email).first()
-        else:
-            user = User.objects.filter(id=user_id).first()
 
+        if not email or not otp or not new_password:
+            return Response({"error": "Missing required fields."}, status=status.HTTP_400_BAD_REQUEST)
+
+        try:
+            django_validate_email(email)
+        except DjangoValidationError:
+            return Response({"error": "Please enter a valid email address."}, status=status.HTTP_400_BAD_REQUEST)
+
+        user = User.objects.filter(email__iexact=email, is_active=True).first()
         if not user:
-            return Response({"error": "Invalid or expired OTP."}, status=400)
-            
-        from .models import UserProfile
-        profile = getattr(user, 'otp_profile', None)
-        if not profile or not profile.email_otp:
-            return Response({"error": "Invalid or expired OTP."}, status=400)
+            return Response(
+                {"error": "OTP has expired or is invalid. Please request a new one."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
-        # Enforce maximum 5 wrong attempts (F-006 Brute Force protection)
-        if profile.otp_attempts >= 5:
-            profile.email_otp = ''
-            profile.save()
-            return Response({"error": "Too many failed attempts. This OTP has been invalidated. Please request a new OTP."}, status=400)
+        matched, err_resp = _validate_otp_for_target(
+            purpose='password_reset',
+            target_email=user.email.lower(),
+            entered_otp=otp,
+        )
+        if err_resp is not None:
+            return err_resp
 
-        from django.contrib.auth.hashers import check_password
-        if not check_password(otp, profile.email_otp):
-            profile.otp_attempts += 1
-            if profile.otp_attempts >= 5:
-                profile.email_otp = ''
-                profile.save()
-                return Response({"error": "Too many failed attempts. This OTP has been invalidated. Please request a new OTP."}, status=400)
-            profile.save()
-            return Response({"error": f"Invalid OTP. {5 - profile.otp_attempts} attempt(s) remaining."}, status=400)
-            
-        # Verify age of OTP (10 mins)
-        from django.utils import timezone
-        import datetime
-        if not profile.otp_created_at or timezone.now() - profile.otp_created_at > datetime.timedelta(minutes=10):
-            profile.email_otp = ''
-            profile.save()
-            return Response({"error": "OTP has expired."}, status=400)
-            
         from rest_framework import serializers as drf_serializers
         try:
-            validate_password_not_username(user.username, new_password)
+            validate_password_strength(new_password, username=user.username)
         except drf_serializers.ValidationError as exc:
-            return Response({"error": extract_validation_error_message(exc)}, status=400)
+            return Response({"error": extract_validation_error_message(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
-        user.set_password(new_password)
-        user.save()
-        
-        # Clear OTP, reset attempts, and clear must_change_password
-        profile.email_otp = ''
-        profile.otp_attempts = 0
-        profile.must_change_password = False
-        profile.save()
-        
-        # Log the password reset
-        from .models import SessionLog
-        SessionLog.objects.create(user=user, action="Password Reset")
-        
-        return Response({"message": "Password reset successfully.", "username": user.username})
+        with transaction.atomic():
+            locked_challenge = (
+                EmailOTPChallenge.objects.select_for_update()
+                .filter(
+                    pk=matched.pk,
+                    is_consumed=False,
+                    is_invalidated=False,
+                    expires_at__gt=timezone.now(),
+                )
+                .first()
+            )
+            if locked_challenge is None:
+                return Response(
+                    {"error": "This verification code has already been used or expired. Please request a new one."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            EmailOTPChallenge.objects.filter(
+                purpose='password_reset',
+                target_email=user.email.lower(),
+                is_consumed=False,
+            ).update(is_consumed=True)
+
+            user.set_password(new_password)
+            user.save()
+
+            profile = getattr(user, 'otp_profile', None)
+            if profile is not None:
+                profile.email_otp = ''
+                profile.otp_attempts = 0
+                profile.must_change_password = False
+                profile.save()
+
+            SessionLog.objects.create(user=user, action="Password Reset")
+
+        return Response({"message": "Password reset successfully.", "username": user.username}, status=status.HTTP_200_OK)
 
 
 class ChangeTemporaryPasswordView(APIView):
     """Enforces first-login mandatory password change for staff accounts."""
     permission_classes = [IsAuthenticated]
+    throttle_classes = [AccountSecurityThrottle]
 
     def post(self, request):
         new_password = request.data.get('new_password')
@@ -401,19 +650,16 @@ class ChangeTemporaryPasswordView(APIView):
 
         if not new_password:
             return Response({"error": "New password is required."}, status=status.HTTP_400_BAD_REQUEST)
-        
+
         if confirm_password is not None and new_password != confirm_password:
             return Response({"error": "Passwords do not match."}, status=status.HTTP_400_BAD_REQUEST)
-
-        if len(new_password) < 6:
-            return Response({"error": "Password must be at least 6 characters long."}, status=status.HTTP_400_BAD_REQUEST)
 
         user = request.user
         from rest_framework import serializers as drf_serializers
         try:
-            validate_password_not_username(user.username, new_password)
+            validate_password_strength(new_password, username=user.username)
         except drf_serializers.ValidationError as exc:
-            return Response({"error": extract_validation_error_message(exc)}, status=400)
+            return Response({"error": extract_validation_error_message(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
         user.set_password(new_password)
         user.save()
@@ -423,10 +669,207 @@ class ChangeTemporaryPasswordView(APIView):
             profile.must_change_password = False
             profile.save()
 
-        from .models import SessionLog
         SessionLog.objects.create(user=user, action="Changed Temporary Password")
 
         return Response({"message": "Password changed successfully.", "must_change_password": False}, status=status.HTTP_200_OK)
+
+
+class ChangePasswordView(APIView):
+    """Allows an authenticated user to change their own password after verifying the current one."""
+    permission_classes = [IsAuthenticated]
+    throttle_classes = [AccountSecurityThrottle]
+
+    def post(self, request):
+        current_password = request.data.get('current_password') or ''
+        new_password = request.data.get('new_password') or ''
+        confirm_password = request.data.get('confirm_password')
+
+        if not current_password or not new_password:
+            return Response(
+                {"error": "Current password and new password are required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if not request.user.check_password(current_password):
+            return Response({"error": "Current password is incorrect."}, status=status.HTTP_400_BAD_REQUEST)
+
+        if confirm_password is not None and new_password != confirm_password:
+            return Response({"error": "New passwords do not match."}, status=status.HTTP_400_BAD_REQUEST)
+
+        if current_password == new_password:
+            return Response(
+                {"error": "New password must be different from your current password."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        from rest_framework import serializers as drf_serializers
+        try:
+            validate_password_strength(new_password, username=request.user.username)
+        except drf_serializers.ValidationError as exc:
+            return Response({"error": extract_validation_error_message(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+        request.user.set_password(new_password)
+        request.user.save()
+
+        profile = getattr(request.user, 'otp_profile', None)
+        if profile is not None and profile.must_change_password:
+            profile.must_change_password = False
+            profile.save(update_fields=['must_change_password'])
+
+        SessionLog.objects.create(user=request.user, action="Changed Account Password")
+
+        return Response({"message": "Password updated successfully."}, status=status.HTTP_200_OK)
+
+
+class ChangeEmailRequestView(APIView):
+    """Starts an OTP challenge sent to the user's proposed new login email address."""
+    permission_classes = [IsAuthenticated]
+    throttle_classes = [AccountSecurityThrottle]
+
+    def post(self, request):
+        current_password = request.data.get('current_password') or ''
+        new_email = str(request.data.get('new_email') or '').strip().lower()
+
+        if not current_password or not new_email:
+            return Response(
+                {"error": "Current password and new email address are required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if not request.user.check_password(current_password):
+            return Response({"error": "Current password is incorrect."}, status=status.HTTP_400_BAD_REQUEST)
+
+        try:
+            django_validate_email(new_email)
+        except DjangoValidationError:
+            return Response({"error": "Please enter a valid email address."}, status=status.HTTP_400_BAD_REQUEST)
+
+        current_email = (request.user.email or '').strip().lower()
+        if new_email == current_email:
+            return Response(
+                {"error": "Please enter a different email address from your current login email."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        now = timezone.now()
+        if (
+            User.objects.filter(email__iexact=new_email).exclude(pk=request.user.pk).exists()
+            or PendingRegistration.objects.filter(email__iexact=new_email, expires_at__gt=now).exists()
+        ):
+            return Response(
+                {"error": "This email address is already associated with another account."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            challenge, retry_after = _issue_and_send_otp_challenge(
+                purpose='email_change',
+                target_email=new_email,
+                email_purpose='email_change',
+                user=request.user,
+                enforce_cooldown=True,
+            )
+        except Exception:
+            logger.exception("Failed to send login email change OTP to %s", new_email)
+            return Response(
+                {"error": "Unable to send the verification email right now. Please try again shortly."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        if retry_after:
+            return Response(
+                {
+                    "error": f"Please wait {retry_after} seconds before requesting another verification code.",
+                    "retry_after": retry_after,
+                },
+                status=status.HTTP_429_TOO_MANY_REQUESTS,
+            )
+
+        return Response(
+            {
+                "message": "Verification code sent to your new email address.",
+                "challenge_token": str(challenge.challenge_id),
+                "masked_email": _mask_email_address(new_email),
+                "resend_after": OTP_RESEND_COOLDOWN_SECONDS,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class ChangeEmailConfirmView(APIView):
+    """Confirms the new login email OTP challenge and updates User.email atomically."""
+    permission_classes = [IsAuthenticated]
+    throttle_classes = [AccountSecurityThrottle]
+
+    def post(self, request):
+        challenge_uuid = _parse_challenge_uuid(request.data.get('challenge_token'))
+        entered_otp = str(request.data.get('otp') or '').strip()
+
+        if not challenge_uuid or not entered_otp:
+            return Response(
+                {"error": "Verification token and 6-digit OTP code are required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        challenge = EmailOTPChallenge.objects.filter(
+            challenge_id=challenge_uuid,
+            purpose='email_change',
+            user=request.user,
+        ).first()
+        if challenge is None:
+            return Response(
+                {"error": "Email verification session not found or expired. Please request a new code."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        matched, err_resp = _validate_otp_for_target(
+            purpose='email_change',
+            target_email=challenge.target_email.lower(),
+            entered_otp=entered_otp,
+        )
+        if err_resp is not None:
+            return err_resp
+
+        with transaction.atomic():
+            locked = (
+                EmailOTPChallenge.objects.select_for_update()
+                .filter(
+                    pk=matched.pk,
+                    user=request.user,
+                    is_consumed=False,
+                    is_invalidated=False,
+                    expires_at__gt=timezone.now(),
+                )
+                .first()
+            )
+            if locked is None:
+                return Response(
+                    {"error": "This verification code has already been used or expired."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            target_email = locked.target_email.lower()
+            if User.objects.filter(email__iexact=target_email).exclude(pk=request.user.pk).exists():
+                return Response(
+                    {"error": "This email address was claimed by another account."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            request.user.email = target_email
+            request.user.save(update_fields=['email'])
+
+            EmailOTPChallenge.objects.filter(
+                purpose='email_change',
+                user=request.user,
+                is_consumed=False,
+            ).update(is_consumed=True)
+
+            SessionLog.objects.create(user=request.user, action="Updated Login Email")
+
+        return Response(
+            {"message": "Login email updated successfully.", "email": request.user.email},
+            status=status.HTTP_200_OK,
+        )
 
 
 class LogoutView(APIView):
@@ -482,6 +925,7 @@ class CurrentUserView(APIView):
 
         return {
             'username': user.username,
+            'email': user.email or '',
             'first_name': user.first_name,
             'display_name': resolve_user_display_name(user),
             'custom_display_name': get_custom_display_name(user),
@@ -521,14 +965,21 @@ class CurrentUserView(APIView):
 
         return Response(self._build_me_payload(request.user), status=status.HTTP_200_OK)
 
-class CreateUserView(generics.CreateAPIView):
-    queryset = User.objects.all()
-    serializer_class = UserSerializer
+class CreateUserView(APIView):
+    """Legacy unverified signup endpoint disabled; all signups require email OTP."""
     permission_classes = [AllowAny]
 
+    def post(self, request, *args, **kwargs):
+        return Response(
+            {"error": "Direct unverified registration is disabled. Please register via /api/auth/register/ and verify your email."},
+            status=status.HTTP_410_GONE,
+        )
+
+
 class RegisterWithEmailView(APIView):
-    """Registers new residents with hashed OTP; prevents account enumeration (F-014, F-026)."""
+    """Stages unverified resident signups outside auth_user and sends scoped OTP (F-014, F-026)."""
     permission_classes = [AllowAny]
+    throttle_classes = [AuthRegisterThrottle]
 
     def post(self, request):
         raw_username = request.data.get('username')
@@ -539,72 +990,78 @@ class RegisterWithEmailView(APIView):
         if not str(raw_username or '').strip() or not email or not password:
             return Response({"error": "All fields are required."}, status=status.HTTP_400_BAD_REQUEST)
 
+        try:
+            django_validate_email(email)
+        except DjangoValidationError:
+            return Response({"error": "Please enter a valid email address."}, status=status.HTTP_400_BAD_REQUEST)
+
         from rest_framework import serializers as drf_serializers
         try:
             username = validate_username(raw_username, allow_reserved=False, check_unique=False)
             display_name = validate_display_name(raw_display_name, role='RESIDENT')
-            if len(str(password)) < 6:
-                return Response({"error": "Password must be at least 6 characters long."}, status=status.HTTP_400_BAD_REQUEST)
-            validate_password_not_username(username, password)
+            validate_password_strength(password, username=username)
         except drf_serializers.ValidationError as exc:
             return Response({"error": extract_validation_error_message(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
-        from django.contrib.auth.hashers import make_password
-        from django.db import transaction
-        from .email_utils import send_otp_email
-        import logging
-        logger = logging.getLogger(__name__)
+        now = timezone.now()
+        PendingRegistration.objects.filter(expires_at__lte=now).delete()
 
-        user_qs = User.objects.filter(email__iexact=email)
-
-        if user_qs.exists():
-            user = user_qs.first()
-            if user.is_active:
-                import time
-                time.sleep(0.4) # Normalize timing to mitigate enumeration
-                return Response({
-                    "message": "If this email is not yet registered, a verification code has been sent. Please check your email."
-                }, status=status.HTTP_200_OK)
+        # Never modify or overwrite existing auth_user rows (neither active nor deactivated accounts).
+        if User.objects.filter(email__iexact=email).exists():
+            time.sleep(0.4)  # Normalize timing to mitigate account enumeration
+            return Response({
+                "message": "If this email is not yet registered, a verification code has been sent. Please check your email."
+            }, status=status.HTTP_200_OK)
 
         try:
-            with transaction.atomic():
-                if user_qs.exists():
-                    user = user_qs.first()
-                    username = validate_username(
-                        username,
-                        allow_reserved=False,
-                        check_unique=True,
-                        exclude_user_pk=user.pk,
-                    )
-                    user.set_password(password)
-                    user.username = username
-                    user.save()
-
-                    profile, _ = UserProfile.objects.get_or_create(user=user)
-                    raw_otp = f"{random.randint(100000, 999999):06d}"
-                    profile.display_name = display_name
-                    profile.email_otp = make_password(raw_otp)
-                    profile.otp_created_at = timezone.now()
-                    profile.otp_attempts = 0
-                    profile.save()
-                else:
-                    username = validate_username(username, allow_reserved=False, check_unique=True)
-                    user = User.objects.create_user(username=username, email=email, password=password)
-                    user.is_active = False
-                    user.save()
-
-                    raw_otp = f"{random.randint(100000, 999999):06d}"
-                    UserProfile.objects.create(
-                        user=user,
-                        display_name=display_name,
-                        email_otp=make_password(raw_otp),
-                        otp_created_at=timezone.now(),
-                        otp_attempts=0
-                    )
-
-                send_otp_email(email, raw_otp, purpose='registration')
+            username = validate_username(username, allow_reserved=False, check_unique=True)
         except drf_serializers.ValidationError as exc:
             return Response({"error": extract_validation_error_message(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+        if PendingRegistration.objects.filter(username__iexact=username, expires_at__gt=now).exclude(email__iexact=email).exists():
+            return Response(
+                {"error": "This username is already taken. Please choose another."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        credentials_changed = False
+        pending_expires = now + timedelta(minutes=60)
+        with transaction.atomic():
+            existing_pending = PendingRegistration.objects.select_for_update().filter(email__iexact=email).first()
+            is_new_pending = existing_pending is None
+            if existing_pending is not None:
+                credentials_changed = (
+                    existing_pending.username != username
+                    or existing_pending.display_name != display_name
+                    or not check_password(str(password), existing_pending.password_hash)
+                )
+                existing_pending.username = username
+                existing_pending.display_name = display_name
+                existing_pending.password_hash = make_password(str(password))
+                existing_pending.expires_at = pending_expires
+                if credentials_changed:
+                    existing_pending.token = uuid.uuid4()
+                existing_pending.save()
+                pending_reg = existing_pending
+            else:
+                pending_reg = PendingRegistration.objects.create(
+                    email=email,
+                    username=username,
+                    display_name=display_name,
+                    password_hash=make_password(str(password)),
+                    expires_at=pending_expires,
+                )
+
+        try:
+            challenge, retry_after = _issue_and_send_otp_challenge(
+                purpose='registration',
+                target_email=email,
+                email_purpose='registration',
+                pending_registration=pending_reg,
+                invalidate_existing=credentials_changed,
+                enforce_cooldown=(not is_new_pending and not credentials_changed),
+                cleanup_pending_on_failure=is_new_pending,
+            )
         except Exception:
             logger.exception("Failed to send verification OTP email to %s", email)
             return Response(
@@ -612,93 +1069,205 @@ class RegisterWithEmailView(APIView):
                 status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
 
+        if retry_after:
+            return Response(
+                {
+                    "error": f"Please wait {retry_after} seconds before requesting another verification code.",
+                    "retry_after": retry_after,
+                },
+                status=status.HTTP_429_TOO_MANY_REQUESTS,
+            )
+
         return Response({
-            "message": "Verification code sent. Please check your email.", 
-            "user_id": user.id
+            "message": "Verification code sent. Please check your email.",
+            "challenge_token": str(challenge.challenge_id),
+            "masked_email": _mask_email_address(email),
+            "resend_after": OTP_RESEND_COOLDOWN_SECONDS,
         }, status=status.HTTP_200_OK)
 
+
 class VerifyEmailOTPView(APIView):
-    """Verifies hashed registration OTP (F-014)."""
+    """Verifies opaque OTP challenge token and promotes PendingRegistration into User."""
     permission_classes = [AllowAny]
+    throttle_classes = [AuthOtpVerifyThrottle]
 
     def post(self, request):
-        user_id = request.data.get('user_id')
+        challenge_uuid = _parse_challenge_uuid(request.data.get('challenge_token'))
         entered_otp = str(request.data.get('otp') or '').strip()
 
-        try:
-            profile = UserProfile.objects.get(user__id=user_id)
-        except UserProfile.DoesNotExist:
-            return Response({"error": "User profile not found."}, status=status.HTTP_404_NOT_FOUND)
-
-        if profile.otp_attempts >= 5:
+        if not challenge_uuid or not entered_otp:
             return Response(
-                {"error": "Too many invalid attempts. Please click 'Resend OTP' to get a new code."}, 
-                status=status.HTTP_429_TOO_MANY_REQUESTS
+                {"error": "Verification token and 6-digit OTP code are required."},
+                status=status.HTTP_400_BAD_REQUEST,
             )
 
-        from django.contrib.auth.hashers import check_password
-        if not profile.email_otp or not check_password(entered_otp, profile.email_otp):
-            profile.otp_attempts += 1
-            profile.save()
+        challenge = (
+            EmailOTPChallenge.objects.select_related('pending_registration')
+            .filter(challenge_id=challenge_uuid, purpose='registration')
+            .first()
+        )
+        if challenge is None or challenge.pending_registration is None:
             return Response(
-                {"error": f"Invalid OTP code. {5 - profile.otp_attempts} attempts remaining."}, 
-                status=status.HTTP_400_BAD_REQUEST
+                {"error": "Verification session not found or expired. Please register again."},
+                status=status.HTTP_404_NOT_FOUND,
             )
 
-        if timezone.now() - profile.otp_created_at > timedelta(minutes=10):
-            return Response({"error": "OTP has expired. Please request a new one."}, status=status.HTTP_400_BAD_REQUEST)
+        pending_reg = challenge.pending_registration
+        now = timezone.now()
+        if pending_reg.expires_at <= now:
+            pending_reg.delete()
+            return Response(
+                {"error": "This registration session has expired. Please register again."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
-        user = profile.user
-        user.is_active = True
-        user.save()
+        matched, err_resp = _validate_otp_for_target(
+            purpose='registration',
+            target_email=pending_reg.email.lower(),
+            entered_otp=entered_otp,
+        )
+        if err_resp is not None:
+            return err_resp
 
-        profile.email_otp = ''
-        profile.otp_attempts = 0
-        profile.save()
+        with transaction.atomic():
+            locked_pending = PendingRegistration.objects.select_for_update().filter(pk=pending_reg.pk).first()
+            if locked_pending is None:
+                return Response(
+                    {"error": "Account has already been verified. You can log in now."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            locked_challenge = (
+                EmailOTPChallenge.objects.select_for_update()
+                .filter(
+                    pk=matched.pk,
+                    pending_registration=locked_pending,
+                    is_consumed=False,
+                    is_invalidated=False,
+                    expires_at__gt=timezone.now(),
+                )
+                .first()
+            )
+            if locked_challenge is None:
+                return Response(
+                    {"error": "This verification code has expired or been replaced. Please use your newest email code."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            if User.objects.filter(Q(email__iexact=locked_pending.email) | Q(username__iexact=locked_pending.username)).exists():
+                locked_pending.delete()
+                return Response(
+                    {"error": "This username or email address has already been registered."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            user = User(
+                username=locked_pending.username,
+                email=locked_pending.email,
+                password=locked_pending.password_hash,
+                is_active=True,
+            )
+            user.save()
+            UserProfile.objects.create(
+                user=user,
+                display_name=locked_pending.display_name,
+            )
+
+            EmailOTPChallenge.objects.filter(
+                purpose='registration',
+                target_email=locked_pending.email.lower(),
+                is_consumed=False,
+            ).update(is_consumed=True)
+            locked_pending.delete()
+
+            SessionLog.objects.create(user=user, action="Registered & Verified Account")
 
         return Response({"message": "Email successfully verified! You can now log in."}, status=status.HTTP_200_OK)
 
+
 class ResendOTPView(APIView):
-    """Resends a new hashed OTP (F-014)."""
+    """Resends a scoped OTP challenge with backend 60s cooldown and overlapping challenge support."""
     permission_classes = [AllowAny]
+    throttle_classes = [AuthOtpResendThrottle]
 
     def post(self, request):
-        user_id = request.data.get('user_id')
-        
-        if not user_id:
-            return Response({"error": "User ID is required."}, status=status.HTTP_400_BAD_REQUEST)
-        
-        try:
-            user = User.objects.get(id=user_id)
-            profile = UserProfile.objects.get(user=user)
-        except (User.DoesNotExist, UserProfile.DoesNotExist):
-            return Response({"error": "User not found."}, status=status.HTTP_404_NOT_FOUND)
-        
-        if user.is_active:
-            return Response({"error": "Account is already verified."}, status=status.HTTP_400_BAD_REQUEST)
+        challenge_uuid = _parse_challenge_uuid(request.data.get('challenge_token'))
+        if not challenge_uuid:
+            return Response({"error": "Verification token is required."}, status=status.HTTP_400_BAD_REQUEST)
 
-        from django.contrib.auth.hashers import make_password
-        from django.db import transaction
-        from .email_utils import send_otp_email
-        import logging
-        logger = logging.getLogger(__name__)
+        challenge = (
+            EmailOTPChallenge.objects.select_related('pending_registration', 'user')
+            .filter(challenge_id=challenge_uuid)
+            .first()
+        )
+        if challenge is None:
+            return Response({"error": "Verification session not found or expired."}, status=status.HTTP_404_NOT_FOUND)
 
-        raw_otp = f"{random.randint(100000, 999999):06d}"
+        if challenge.purpose == 'registration':
+            pending_reg = challenge.pending_registration
+            if pending_reg is None or pending_reg.expires_at <= timezone.now():
+                return Response(
+                    {"error": "This registration session has expired. Please register again."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if User.objects.filter(email__iexact=pending_reg.email).exists():
+                return Response({"error": "Account is already verified."}, status=status.HTTP_400_BAD_REQUEST)
+            send_kwargs = {
+                'purpose': 'registration',
+                'target_email': pending_reg.email,
+                'email_purpose': 'resend',
+                'pending_registration': pending_reg,
+            }
+        elif challenge.purpose == 'email_change':
+            if not request.user or not request.user.is_authenticated or challenge.user_id != request.user.id:
+                return Response(
+                    {"error": "Authentication is required to resend a login email verification code."},
+                    status=status.HTTP_401_UNAUTHORIZED,
+                )
+            if User.objects.filter(email__iexact=challenge.target_email).exclude(pk=request.user.pk).exists():
+                return Response(
+                    {"error": "This email address is already associated with another account."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            send_kwargs = {
+                'purpose': 'email_change',
+                'target_email': challenge.target_email,
+                'email_purpose': 'email_change',
+                'user': request.user,
+            }
+        else:
+            return Response({"error": "Unsupported verification session."}, status=status.HTTP_400_BAD_REQUEST)
+
         try:
-            with transaction.atomic():
-                profile.email_otp = make_password(raw_otp)
-                profile.otp_created_at = timezone.now()
-                profile.otp_attempts = 0
-                profile.save()
-                send_otp_email(user.email, raw_otp, purpose='resend')
+            new_challenge, retry_after = _issue_and_send_otp_challenge(
+                enforce_cooldown=True,
+                **send_kwargs,
+            )
         except Exception:
-            logger.exception("Failed to resend verification OTP email to %s", user.email)
+            logger.exception("Failed to resend verification OTP email to %s", challenge.target_email)
             return Response(
                 {"error": "Unable to resend verification email right now. Please try again shortly."},
                 status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
 
-        return Response({"message": "A new OTP has been sent."}, status=status.HTTP_200_OK)
+        if retry_after:
+            return Response(
+                {
+                    "error": f"Please wait {retry_after} seconds before requesting a new code.",
+                    "retry_after": retry_after,
+                },
+                status=status.HTTP_429_TOO_MANY_REQUESTS,
+            )
+
+        return Response(
+            {
+                "message": "A new OTP has been sent.",
+                "challenge_token": str(new_challenge.challenge_id),
+                "masked_email": _mask_email_address(new_challenge.target_email),
+                "resend_after": OTP_RESEND_COOLDOWN_SECONDS,
+            },
+            status=status.HTTP_200_OK,
+        )
 
 
 # ==========================================
@@ -1108,11 +1677,9 @@ class ResidentViewSet(viewsets.ModelViewSet):
         return [IsInternalUser()]
 
     def list(self, request, *args, **kwargs):
-        promote_elapsed_migrants()
         return super().list(request, *args, **kwargs)
 
     def retrieve(self, request, *args, **kwargs):
-        promote_elapsed_migrants()
         return super().retrieve(request, *args, **kwargs)
 
     def create(self, request, *args, **kwargs):
@@ -1152,27 +1719,34 @@ class ResidentViewSet(viewsets.ModelViewSet):
             qs = qs.filter(is_approved=True)
 
         # 1. Youth Filter (gated for non-Admin since it filters directly on birth_date)
+        today = timezone.localdate()
         is_youth = self.request.query_params.get('is_youth')
         if is_youth == 'true' and _can_query_sensitive_resident_fields(self.request):
-            today = timezone.localdate()
-            def sub_years(d, years):
-                try: return d.replace(year=d.year - years)
-                except ValueError: return d.replace(year=d.year - years, day=d.day - 1)
             age_15 = sub_years(today, 15)
             age_31 = sub_years(today, 31)
             qs = qs.filter(birth_date__lte=age_15, birth_date__gt=age_31)
 
-        # 2. Welfare 'OR' Filter
-        from django.db.models import Q
+        # 2. Unified Vulnerable Sector Shortcut
+        if self.request.query_params.get('is_vulnerable') in ['True', 'true', '1']:
+            qs = qs.filter(build_vulnerable_resident_q(today))
+
+        # 3. Welfare & Sector 'OR' Filter (including Minors <18 and Senior 60+)
         welfare_q = Q()
         has_welfare = False
+
+        if self.request.query_params.get('is_minor') in ['True', 'true', '1']:
+            welfare_q |= Q(birth_date__gt=sub_years(today, 18))
+            has_welfare = True
 
         for param in [
             'is_pwd', 'is_senior_citizen', 'is_solo_parent', 'is_4ps_beneficiary',
             'is_indigenous', 'is_ofw', 'is_out_of_school',
         ]:
             if self.request.query_params.get(param) in ['True', 'true', '1']:
-                welfare_q |= Q(**{param: True})
+                if param == 'is_senior_citizen':
+                    welfare_q |= (Q(is_senior_citizen=True) | Q(birth_date__lte=sub_years(today, 60)))
+                else:
+                    welfare_q |= Q(**{param: True})
                 has_welfare = True
 
         if has_welfare:
@@ -1379,12 +1953,16 @@ class ResidentViewSet(viewsets.ModelViewSet):
 
                 if birth_date:
                     b_date = datetime.strptime(birth_date, '%Y-%m-%d').date()
-                    today = datetime.today().date()
+                    today = timezone.localdate()
+                    if b_date > today:
+                        errors.append(f"Row {i} Failed: Birth date cannot be in the future.")
+                        continue
                     age = today.year - b_date.year - ((today.month, today.day) < (b_date.month, b_date.day))
                     if age >= 60:
                         is_auto_senior = True
 
                 try:
+                    from rest_framework import serializers as drf_serializers
                     raw_residing_since = row_data.get('RESIDING SINCE (YYYY-MM-DD)') or row_data.get('RESIDING SINCE')
                     residency_start_obj = None
                     if isinstance(raw_residing_since, datetime):
@@ -1394,6 +1972,17 @@ class ResidentViewSet(viewsets.ModelViewSet):
 
                     raw_emp = row_data.get('EMPLOYMENT STATUS')
                     raw_nilf_reason = row_data.get('NOT IN LABOR FORCE REASON') or row_data.get('LABOR FORCE REASON')
+                    raw_voter_cell = row_data.get('REGISTERED VOTER')
+                    parsed_voter = None
+                    if raw_voter_cell is not None and str(raw_voter_cell).strip() != '':
+                        parsed_voter = str(raw_voter_cell).strip().lower() in ('yes', 'true', '1', 'y')
+
+                    raw_contact = normalize_whitespace(row_data.get('CONTACT NUMBER') or '')
+                    validated_contact = (
+                        validate_contact_number(raw_contact, required=False, field_name='contact_number')
+                        if raw_contact
+                        else ''
+                    )
 
                     existing_resident = find_duplicate_resident(
                         first_name=clean_first,
@@ -1415,7 +2004,7 @@ class ResidentViewSet(viewsets.ModelViewSet):
                             'occupation': row_data.get('PROFESSION/ OCCUPATION'),
                             'employment_status': raw_emp,
                             'not_in_labor_force_reason': raw_nilf_reason,
-                            'contact_number': row_data.get('CONTACT NUMBER'),
+                            'contact_number': validated_contact if raw_contact else None,
                             'email_address': row_data.get('EMAIL ADDRESS'),
                             'highest_education': row_data.get('HIGHEST EDUCATIONAL ATTAINMENT'),
                             'mothers_first_name': row_data.get("MOTHER'S FIRST NAME"),
@@ -1433,6 +2022,9 @@ class ResidentViewSet(viewsets.ModelViewSet):
                                         val_str = val_str.capitalize()
                                     setattr(existing_resident, field, val_str)
 
+                        if parsed_voter is not None:
+                            existing_resident.is_registered_voter = parsed_voter
+
                         if residency_start_obj is not None:
                             existing_resident.residency_start_date = residency_start_obj
 
@@ -1444,6 +2036,16 @@ class ResidentViewSet(viewsets.ModelViewSet):
                         existing_resident.employment_status = norm_emp
                         existing_resident.not_in_labor_force_reason = norm_reason
                         existing_resident.occupation = norm_occ
+
+                        validate_age_constrained_resident_fields(
+                            birth_date=existing_resident.birth_date or birth_date,
+                            is_registered_voter=existing_resident.is_registered_voter,
+                            employment_status=norm_emp,
+                            occupation=norm_occ,
+                            civil_status=existing_resident.civil_status,
+                            contact_number=None,
+                            enforce_phone_if_present=False,
+                        )
 
                         if existing_resident.is_approved:
                             apply_residency_promotion_if_eligible(existing_resident)
@@ -1467,6 +2069,17 @@ class ResidentViewSet(viewsets.ModelViewSet):
                             raw_nilf_reason,
                             row_data.get('PROFESSION/ OCCUPATION') or '',
                         )
+                        civil_val = normalize_whitespace(row_data.get('CIVIL STATUS') or 'Single').capitalize()
+                        voter_val = bool(parsed_voter) if parsed_voter is not None else False
+                        validate_age_constrained_resident_fields(
+                            birth_date=birth_date,
+                            is_registered_voter=voter_val,
+                            employment_status=norm_emp,
+                            occupation=norm_occ,
+                            civil_status=civil_val,
+                            contact_number=None,
+                            enforce_phone_if_present=False,
+                        )
                         new_data = {
                             'first_name': clean_first,
                             'last_name': clean_last,
@@ -1477,17 +2090,18 @@ class ResidentViewSet(viewsets.ModelViewSet):
                             'suffix': clean_suffix,
                             'birth_place': normalize_whitespace(row_data.get('BIRTH PLACE') or ''),
                             'sex': normalize_whitespace(row_data.get('SEX') or 'Male').capitalize(),
-                            'civil_status': normalize_whitespace(row_data.get('CIVIL STATUS') or 'Single').capitalize(),
+                            'civil_status': civil_val,
                             'citizenship': normalize_whitespace(row_data.get('CITIZENSHIP') or 'Filipino'),
                             'employment_status': norm_emp,
                             'not_in_labor_force_reason': norm_reason,
                             'occupation': norm_occ,
-                            'contact_number': normalize_whitespace(row_data.get('CONTACT NUMBER') or ''),
+                            'contact_number': validated_contact,
                             'email_address': normalize_whitespace(row_data.get('EMAIL ADDRESS') or ''),
                             'highest_education': normalize_whitespace(row_data.get('HIGHEST EDUCATIONAL ATTAINMENT') or ''),
                             'mothers_first_name': normalize_whitespace(row_data.get("MOTHER'S FIRST NAME") or ''),
                             'mothers_middle_name': normalize_whitespace(row_data.get("MOTHER'S MIDDLE NAME") or ''),
                             'mothers_last_name': normalize_whitespace(row_data.get("MOTHER'S LAST NAME") or ''),
+                            'is_registered_voter': voter_val,
                             'is_senior_citizen': is_auto_senior,
                             'is_approved': False,
                             'is_validated': False,
@@ -1502,8 +2116,16 @@ class ResidentViewSet(viewsets.ModelViewSet):
                         Resident.objects.create(**new_data)
                         created_count += 1
 
+                except drf_serializers.ValidationError as exc:
+                    errors.append(f"Row {i} Failed: {extract_validation_error_message(exc)}")
                 except Exception as e:
                     errors.append(f"Row {i} Failed: {str(e)}")
+
+            if created_count or updated_count:
+                SessionLog.objects.create(
+                    user=request.user if request.user.is_authenticated else None,
+                    action=f"Imported RBI Excel (+{created_count}/~{updated_count})"[:50],
+                )
 
             return Response({
                 "message": f"Successfully queued {created_count} new resident(s) for Admin Validation and updated {updated_count} existing record(s).",
@@ -1692,15 +2314,25 @@ class ResidentViewSet(viewsets.ModelViewSet):
                 if val:
                     residents = residents.filter(**{exact_field: val})
 
+            today = timezone.localdate()
+            if _param('is_vulnerable') in (True, 'True', 'true', '1', 1):
+                residents = residents.filter(build_vulnerable_resident_q(today))
+
             welfare_q = Q()
             has_welfare = False
+            if _param('is_minor') in (True, 'True', 'true', '1', 1):
+                welfare_q |= Q(birth_date__gt=sub_years(today, 18))
+                has_welfare = True
             for flag_param in (
                 'is_pwd', 'is_senior_citizen', 'is_solo_parent', 'is_4ps_beneficiary',
                 'is_indigenous', 'is_ofw', 'is_out_of_school',
             ):
                 flag_val = _param(flag_param)
                 if flag_val in (True, 'True', 'true', '1', 1):
-                    welfare_q |= Q(**{flag_param: True})
+                    if flag_param == 'is_senior_citizen':
+                        welfare_q |= (Q(is_senior_citizen=True) | Q(birth_date__lte=sub_years(today, 60)))
+                    else:
+                        welfare_q |= Q(**{flag_param: True})
                     has_welfare = True
             if has_welfare:
                 residents = residents.filter(welfare_q)
@@ -1710,10 +2342,6 @@ class ResidentViewSet(viewsets.ModelViewSet):
                 residents = residents.filter(is_registered_voter=True)
 
             if _param('is_youth') in (True, 'True', 'true', '1', 1) and is_admin_caller:
-                today = timezone.localdate()
-                def sub_years(d, years):
-                    try: return d.replace(year=d.year - years)
-                    except ValueError: return d.replace(year=d.year - years, day=d.day - 1)
                 residents = residents.filter(birth_date__lte=sub_years(today, 15), birth_date__gt=sub_years(today, 31))
 
         ordering_param = normalize_whitespace(
@@ -1761,6 +2389,11 @@ class ResidentViewSet(viewsets.ModelViewSet):
         except Exception as e:
             import logging
             logging.getLogger(__name__).error(f"Error auto-archiving registry export: {e}")
+
+        SessionLog.objects.create(
+            user=request.user if request.user.is_authenticated else None,
+            action=f"Exported Registry Excel ({residents.count()} rows)"[:50],
+        )
 
         response = HttpResponse(
             excel_bytes,
@@ -1815,8 +2448,30 @@ class ResidentViewSet(viewsets.ModelViewSet):
                     status=status.HTTP_400_BAD_REQUEST
                 )
 
-            # Perform the mass update (this executes as a single SQL query)
-            updated_count = Resident.objects.filter(id__in=ids_to_update).update(**update_data)
+            if update_data.get('is_registered_voter') is True:
+                cutoff_18 = sub_years(timezone.localdate(), 18)
+                has_minor = Resident.objects.filter(
+                    id__in=ids_to_update,
+                    birth_date__gt=cutoff_18,
+                ).exists()
+                if has_minor:
+                    return Response(
+                        {"error": "Residents under 18 years old cannot be marked as registered voters."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+
+            updated_count = 0
+            with transaction.atomic():
+                targets = list(Resident.objects.select_for_update().filter(id__in=ids_to_update))
+                reason = f"Bulk welfare update by {request.user.username}"[:100]
+                for res_obj in targets:
+                    for field_key, field_val in update_data.items():
+                        setattr(res_obj, field_key, field_val)
+                    res_obj._change_reason = reason
+                    res_obj.save()
+                    updated_count += 1
+
+            invalidate_demographics_ai_cache()
 
             return Response(
                 {"message": f"Successfully updated welfare statuses for {updated_count} residents."}, 
@@ -2111,71 +2766,64 @@ class AnnouncementViewSet(viewsets.ModelViewSet):
         notify_announcement_created(announcement, actor_user=user)
 
 class DashboardStatsView(APIView):
-    permission_classes = [IsAuthenticated] 
+    permission_classes = [IsAuthenticated]
 
     def get(self, request):
+        from django.core.cache import cache
+
+        cached_stats = cache.get(DASHBOARD_STATS_CACHE_KEY)
+        if cached_stats is not None:
+            return Response(cached_stats)
+
         today = timezone.localdate()
-        
-        def sub_years(d, years):
-            try:
-                return d.replace(year=d.year - years)
-            except ValueError:
-                return d.replace(year=d.year - years, day=d.day - 1)
-
         age_15_date = sub_years(today, 15)
-        age_30_date = sub_years(today, 30)
+        age_18_date = sub_years(today, 18)
+        age_31_date = sub_years(today, 31)
         age_60_date = sub_years(today, 60)
+        age_80_date = sub_years(today, 80)
 
-        # 1. Base Querysets
         residents = Resident.objects.filter(is_approved=True)
         households = Household.objects.all()
 
-        total_residents = residents.count()
+        agg = residents.aggregate(
+            total_residents=Count('id'),
+            welfare_count=Count('id', filter=build_vulnerable_resident_q(today)),
+            registered_voters=Count(
+                'id',
+                filter=Q(is_registered_voter=True) & (Q(birth_date__lte=age_18_date) | Q(birth_date__isnull=True)),
+            ),
+            youth_residents=Count('id', filter=Q(birth_date__lte=age_15_date, birth_date__gt=age_31_date)),
+            minors_count=Count('id', filter=Q(birth_date__gt=age_18_date)),
+            fourps_count=Count('id', filter=Q(is_4ps_beneficiary=True)),
+            pwd_count=Count('id', filter=Q(is_pwd=True)),
+            solo_count=Count('id', filter=Q(is_solo_parent=True)),
+            senior_count=Count('id', filter=Q(birth_date__lte=age_60_date) | Q(is_senior_citizen=True)),
+            indigenous_count=Count('id', filter=Q(is_indigenous=True)),
+            ofw_count=Count('id', filter=Q(is_ofw=True)),
+            oos_count=Count('id', filter=Q(is_out_of_school=True)),
+        )
 
-        # 2. Card Metrics
-        welfare_count = residents.filter(
-            Q(is_4ps_beneficiary=True) | 
-            Q(is_senior_citizen=True) | 
-            Q(is_pwd=True) | 
-            Q(is_solo_parent=True) |
-            Q(is_indigenous=True) |
-            Q(is_ofw=True) |
-            Q(is_out_of_school=True)
-        ).count()
+        total_residents = agg.get('total_residents') or 0
+        welfare_count = agg.get('welfare_count') or 0
+        registered_voters = agg.get('registered_voters') or 0
+        youth_residents = agg.get('youth_residents') or 0
 
-        registered_voters = residents.filter(is_registered_voter=True).count()
-        
-        # Youth: age between 15 (inclusive) and 30 (inclusive)
-        # That means birth_date <= date 15 years ago AND birth_date >= date 31 years ago
-        age_31_date = sub_years(today, 31)
-        youth_residents = residents.filter(birth_date__lte=age_15_date, birth_date__gt=age_31_date).count()
-
-        # 3. Chart Data (Aggregated Server-Side)
-        
-        # Gender
-        gender_data = list(residents.values('sex').annotate(value=Count('id')))
-        # rename 'sex' to 'name'
-        for g in gender_data:
-            g['name'] = g.pop('sex')
-
-        # Welfare
         welfare_data = [
-            {"name": "4Ps", "value": residents.filter(is_4ps_beneficiary=True).count()},
-            {"name": "PWD", "value": residents.filter(is_pwd=True).count()},
-            {"name": "Solo Parent", "value": residents.filter(is_solo_parent=True).count()},
-            {"name": "Senior", "value": residents.filter(is_senior_citizen=True).count()},
-            {"name": "Indigenous", "value": residents.filter(is_indigenous=True).count()},
-            {"name": "OFW", "value": residents.filter(is_ofw=True).count()},
-            {"name": "Out of School", "value": residents.filter(is_out_of_school=True).count()},
+            {"name": "Minors (<18)", "value": agg.get('minors_count') or 0},
+            {"name": "4Ps", "value": agg.get('fourps_count') or 0},
+            {"name": "PWD", "value": agg.get('pwd_count') or 0},
+            {"name": "Solo Parent", "value": agg.get('solo_count') or 0},
+            {"name": "Senior", "value": agg.get('senior_count') or 0},
+            {"name": "Indigenous", "value": agg.get('indigenous_count') or 0},
+            {"name": "OFW", "value": agg.get('ofw_count') or 0},
+            {"name": "Out of School", "value": agg.get('oos_count') or 0},
         ]
 
-        # Voter
         voter_data = [
             {"name": "Registered", "value": registered_voters},
-            {"name": "Not Registered", "value": total_residents - registered_voters},
+            {"name": "Not Registered", "value": max(0, total_residents - registered_voters)},
         ]
 
-        # Age Brackets
         age_brackets = [
             ("Under 5 years old", 0, 4),
             ("5-9 years old", 5, 9),
@@ -2195,58 +2843,66 @@ class DashboardStatsView(APIView):
             ("75-79 years old", 75, 79),
         ]
 
-        age_data = []
-        for name, min_age, max_age in age_brackets:
+        bracket_annotations = {'total': Count('id')}
+        for idx, (_, min_age, max_age) in enumerate(age_brackets):
             min_date = sub_years(today, min_age)
             max_date = sub_years(today, max_age + 1)
-            base_qs = residents.filter(birth_date__lte=min_date, birth_date__gt=max_date)
-            male_count = base_qs.filter(sex='Male').count()
-            female_count = base_qs.filter(sex='Female').count()
-            age_data.append({"name": name, "Male": male_count, "Female": female_count})
+            bracket_annotations[f'b_{idx}'] = Count('id', filter=Q(birth_date__lte=min_date, birth_date__gt=max_date))
+        bracket_annotations['b_80'] = Count('id', filter=Q(birth_date__lte=age_80_date))
 
-        date_80 = sub_years(today, 80)
-        base_qs_80 = residents.filter(birth_date__lte=date_80)
-        m_80 = base_qs_80.filter(sex='Male').count()
-        f_80 = base_qs_80.filter(sex='Female').count()
-        age_data.append({"name": "80 years old and over", "Male": m_80, "Female": f_80})
+        sex_rows = list(residents.values('sex').annotate(**bracket_annotations))
+        gender_data = [{"name": row['sex'], "value": row['total']} for row in sex_rows]
+        by_sex = {row['sex']: row for row in sex_rows}
 
-        # Purok
+        age_data = [
+            {
+                "name": name,
+                "Male": by_sex.get('Male', {}).get(f'b_{idx}', 0),
+                "Female": by_sex.get('Female', {}).get(f'b_{idx}', 0),
+            }
+            for idx, (name, _, _) in enumerate(age_brackets)
+        ]
+        age_data.append({
+            "name": "80 years old and over",
+            "Male": by_sex.get('Male', {}).get('b_80', 0),
+            "Female": by_sex.get('Female', {}).get('b_80', 0),
+        })
+
         purok_data = list(residents.values('purok').annotate(value=Count('id')))
         for p in purok_data:
             p['name'] = p.pop('purok') or 'Unknown'
 
-        # Civil Status
         civil_data = list(residents.values('civil_status').annotate(value=Count('id')))
         for c in civil_data:
             c['name'] = c.pop('civil_status') or 'Unknown'
 
-        # Housing Status
         housing_data = list(households.values('housing_status').annotate(value=Count('id')))
         for h in housing_data:
             h['name'] = h.pop('housing_status') or 'Unknown'
 
         stats = {
-            # Cards
             "total_residents": total_residents,
-            "welfare_beneficiaries": welfare_count, 
+            "welfare_beneficiaries": welfare_count,
             "registered_voters": registered_voters,
             "youth_residents": youth_residents,
-            
-            # Additional Dashboard metrics
-                                                "chatbot_queries": AiQueryStatistic.objects.count(),
-
-            # Charts
+            "chatbot_queries": AiQueryStatistic.objects.count(),
             "charts": {
-                "monthly_ai": list(AiQueryStatistic.objects.filter(created_at__year=today.year).values('created_at__month').annotate(ai=Count('id')).order_by('created_at__month')),
+                "monthly_ai": list(
+                    AiQueryStatistic.objects.filter(created_at__year=today.year)
+                    .values('created_at__month')
+                    .annotate(ai=Count('id'))
+                    .order_by('created_at__month')
+                ),
                 "gender": gender_data,
                 "welfare": welfare_data,
                 "voter": voter_data,
                 "age": age_data,
                 "purok": purok_data,
                 "civil_status": civil_data,
-                "housing_status": housing_data
-            }
+                "housing_status": housing_data,
+            },
         }
+        cache.set(DASHBOARD_STATS_CACHE_KEY, stats, timeout=600)
         return Response(stats)
 
 def _is_staff_analytics_user(user) -> bool:
@@ -2636,7 +3292,7 @@ class AdminAuditLogAPIView(APIView):
         # Action mapping to simple-history types
         action_map_reverse = {'Created': '+', 'Updated': '~', 'Deleted': '-'}
 
-        def apply_filters(queryset, is_session_log=False):
+        def apply_filters(queryset, is_session_log=False, is_ai_query=False):
             if start_date:
                 queryset = queryset.filter(history_date__gte=start_date)
             if end_date:
@@ -2646,13 +3302,20 @@ class AdminAuditLogAPIView(APIView):
                     queryset = queryset.filter(history_date__lt=end_date_obj)
                 except ValueError:
                     pass
-            if action_filter and action_filter in action_map_reverse:
-                if is_session_log:
-                    return queryset.none()
-                else:
-                    queryset = queryset.filter(history_type=action_map_reverse[action_filter])
+            if action_filter:
+                if action_filter == 'Session Event':
+                    if not is_session_log:
+                        return queryset.none()
+                elif action_filter in action_map_reverse:
+                    if is_session_log:
+                        return queryset.none()
+                    if is_ai_query:
+                        if action_filter != 'Created':
+                            return queryset.none()
+                    else:
+                        queryset = queryset.filter(history_type=action_map_reverse[action_filter])
             if user_filter:
-                if is_session_log:
+                if is_session_log or is_ai_query:
                     queryset = queryset.filter(
                         Q(user__username__icontains=user_filter)
                         | Q(user__otp_profile__display_name__icontains=user_filter)
@@ -2676,6 +3339,8 @@ class AdminAuditLogAPIView(APIView):
             querysets.append(apply_filters(UserProfile.history.all()))
         if not model_filter or model_filter == 'BarangayOfficial':
             querysets.append(apply_filters(BarangayOfficial.history.all()))
+        if not model_filter or model_filter == 'OfficialCommitteeMembership':
+            querysets.append(apply_filters(OfficialCommitteeMembership.history.all()))
         if not model_filter or model_filter == 'OfficialTab':
             querysets.append(apply_filters(OfficialTab.history.all()))
         if not model_filter or model_filter == 'BarangayFAQ':
@@ -2690,12 +3355,22 @@ class AdminAuditLogAPIView(APIView):
             querysets.append(apply_filters(Event.history.all()))
         if not model_filter or model_filter == 'OfficialDocument':
             querysets.append(apply_filters(OfficialDocument.history.all()))
+        if not model_filter or model_filter == 'ResidentAttachment':
+            querysets.append(apply_filters(ResidentAttachment.history.all()))
         if not model_filter or model_filter == 'Household':
             querysets.append(apply_filters(Household.history.all()))
         if not model_filter or model_filter == 'Alley':
             querysets.append(apply_filters(Alley.history.all()))
+        if not model_filter or model_filter == 'DemographicSnapshot':
+            querysets.append(apply_filters(DemographicSnapshot.history.all()))
+        if not model_filter or model_filter == 'AiQueryStatistic':
+            querysets.append(
+                apply_filters(
+                    AiQueryStatistic.objects.annotate(history_date=F('created_at')).all(),
+                    is_ai_query=True,
+                )
+            )
         if not model_filter or model_filter == 'SessionLog':
-            from .models import SessionLog
             querysets.append(apply_filters(SessionLog.objects.all(), is_session_log=True))
 
         # 2. Combine and sort
@@ -2721,7 +3396,7 @@ class AdminAuditLogAPIView(APIView):
         needed_user_ids = set()
         for record in paginated_logs:
             model_name = record.__class__.__name__.replace('Historical', '')
-            if model_name == 'SessionLog' and getattr(record, 'user_id', None):
+            if model_name in ('SessionLog', 'AiQueryStatistic') and getattr(record, 'user_id', None):
                 needed_user_ids.add(record.user_id)
             else:
                 if getattr(record, 'history_user_id', None):
@@ -2734,14 +3409,28 @@ class AdminAuditLogAPIView(APIView):
             for u in User.objects.select_related('otp_profile', 'resident_profile').filter(id__in=needed_user_ids)
         } if needed_user_ids else {}
 
+        model_display_map = {
+            'OfficialTab': 'Council Tab',
+            'BarangayFAQ': 'Barangay FAQ',
+            'OfficialCommitteeMembership': 'Committee Membership',
+            'ResidentAttachment': 'Resident Attachment',
+            'DemographicSnapshot': 'Demographic Snapshot',
+        }
+
         log_data = []
         for record in paginated_logs:
             action_map = {'+': 'Created', '~': 'Updated', '-': 'Deleted', '*': 'Session Event'}
             model_name = record.__class__.__name__.replace('Historical', '')
-            
+
             if model_name == 'SessionLog':
-                session_user = user_map.get(getattr(record, 'user_id', None))
-                action_user = format_user_attribution(session_user) if session_user else "Deleted User"
+                session_user_id = getattr(record, 'user_id', None)
+                session_user = user_map.get(session_user_id) if session_user_id else None
+                if session_user:
+                    action_user = format_user_attribution(session_user)
+                elif session_user_id:
+                    action_user = "Deleted User"
+                else:
+                    action_user = "Anonymous / Unknown"
                 log_data.append({
                     "id": record.history_id,
                     "model": "Session",
@@ -2752,6 +3441,28 @@ class AdminAuditLogAPIView(APIView):
                     "target": "Authentication",
                     "date": record.history_date.isoformat(),
                     "details": record.action,
+                })
+                continue
+
+            if model_name == 'AiQueryStatistic':
+                ai_user_id = getattr(record, 'user_id', None)
+                ai_user = user_map.get(ai_user_id) if ai_user_id else None
+                if ai_user:
+                    action_user = format_user_attribution(ai_user)
+                elif ai_user_id:
+                    action_user = "Deleted User"
+                else:
+                    action_user = "Guest / Public"
+                log_data.append({
+                    "id": f"ai_{record.id}",
+                    "model": "AI Query",
+                    "action": "Created",
+                    "user": action_user,
+                    "user_username": ai_user.username if ai_user else None,
+                    "user_display_name": resolve_user_display_name(ai_user) if ai_user else None,
+                    "target": "AI Assistant Query",
+                    "date": record.created_at.isoformat(),
+                    "details": (record.prompt or '')[:160],
                 })
                 continue
 
@@ -2778,7 +3489,7 @@ class AdminAuditLogAPIView(APIView):
 
             # Dynamic Target Extraction
             target_info = f"ID: {getattr(record, 'id', record.history_id)}"
-            
+
             try:
                 if model_name == "UserProfile":
                     u = user_map.get(getattr(record, 'user_id', None))
@@ -2786,11 +3497,18 @@ class AdminAuditLogAPIView(APIView):
                 elif model_name == "Resident":
                     target_info = f"{getattr(record, 'first_name', '')} {getattr(record, 'last_name', '')}".strip()
                 elif model_name == "Household":
-                    target_info = f"Household at {getattr(record, 'address', '')[:30]}..." 
+                    target_info = f"Household at {getattr(record, 'address', '')[:30]}..."
                 elif model_name in ["Announcement", "Event", "OfficialDocument"]:
                     target_info = getattr(record, 'title', target_info)
                 elif model_name in ["BarangayOfficial", "EmergencyContact", "OfficialTab", "Alley"]:
                     target_info = getattr(record, 'name', target_info)
+                elif model_name == "OfficialCommitteeMembership":
+                    pos = getattr(record, 'position', '') or 'Committee Member'
+                    target_info = f"Official #{getattr(record, 'official_id', '?')} ({pos})"
+                elif model_name == "ResidentAttachment":
+                    target_info = f"Resident #{getattr(record, 'resident_id', '?')} ({getattr(record, 'scope', '')})"
+                elif model_name == "DemographicSnapshot":
+                    target_info = f"Snapshot {getattr(record, 'snapshot_date', '')}".strip()
                 elif model_name == "BarangayFAQ":
                     target_info = getattr(record, 'question', target_info)
                 elif model_name == "BarangaySettings":
@@ -2799,7 +3517,7 @@ class AdminAuditLogAPIView(APIView):
                     target_info = "Authentication"
             except Exception:
                 pass
-                
+
             if not target_info:
                 target_info = f"ID: {record.history_id}"
 
@@ -2818,7 +3536,7 @@ class AdminAuditLogAPIView(APIView):
                 user_username = None
                 user_display_name = "System"
 
-            display_model = "Council Tab" if model_name == "OfficialTab" else ("Barangay FAQ" if model_name == "BarangayFAQ" else model_name)
+            display_model = model_display_map.get(model_name, model_name)
 
             log_data.append({
                 "id": record.history_id,
@@ -2901,9 +3619,7 @@ class StaffManagementAPIView(APIView):
         try:
             username = validate_username(raw_username, allow_reserved=True, check_unique=True)
             display_name = validate_display_name(raw_display_name, role=staff_role_upper)
-            if len(str(password)) < 6:
-                return Response({"error": "Password must be at least 6 characters long."}, status=status.HTTP_400_BAD_REQUEST)
-            validate_password_not_username(username, password)
+            validate_password_strength(password, username=username)
         except drf_serializers.ValidationError as exc:
             return Response({"error": extract_validation_error_message(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
@@ -2981,18 +3697,16 @@ class StaffManagementAPIView(APIView):
                 target_user.is_active = not target_user.is_active
                 target_user.save()
                 status_text = "Activated" if target_user.is_active else "Deactivated"
-                SessionLog.objects.create(user=request.user, action=f"Account {status_text}: {target_user.username}")
+                SessionLog.objects.create(user=request.user, action=f"Account {status_text}: {target_user.username}"[:50])
                 return Response({"message": f"Account {status_text} successfully."}, status=status.HTTP_200_OK)
             
             elif action_type == 'reset_password':
                 new_password = request.data.get('new_password')
                 if not new_password:
                     return Response({"error": "New password is required."}, status=status.HTTP_400_BAD_REQUEST)
-                if len(str(new_password)) < 6:
-                    return Response({"error": "Password must be at least 6 characters long."}, status=status.HTTP_400_BAD_REQUEST)
                 from rest_framework import serializers as drf_serializers
                 try:
-                    validate_password_not_username(target_user.username, new_password)
+                    validate_password_strength(new_password, username=target_user.username)
                 except drf_serializers.ValidationError as exc:
                     return Response({"error": extract_validation_error_message(exc)}, status=status.HTTP_400_BAD_REQUEST)
                 target_user.set_password(new_password)
@@ -3000,7 +3714,7 @@ class StaffManagementAPIView(APIView):
                 if target_profile:
                     target_profile.must_change_password = True
                     target_profile.save()
-                SessionLog.objects.create(user=request.user, action=f"Reset Password for {target_user.username}")
+                SessionLog.objects.create(user=request.user, action=f"Reset Password for {target_user.username}"[:50])
                 return Response({"message": "Password reset successfully."}, status=status.HTTP_200_OK)
 
             elif action_type == 'delete_account':
@@ -3008,7 +3722,7 @@ class StaffManagementAPIView(APIView):
                     return Response({"error": "Critical system accounts cannot be deleted."}, status=status.HTTP_403_FORBIDDEN)
                 deleted_name = target_user.username
                 target_user.delete()
-                SessionLog.objects.create(user=request.user, action=f"Deleted Account: {deleted_name}")
+                SessionLog.objects.create(user=request.user, action=f"Deleted Account: {deleted_name}"[:50])
                 return Response({"message": "Account permanently deleted."}, status=status.HTTP_200_OK)
 
             elif action_type == 'change_role':
@@ -3322,6 +4036,11 @@ class ProtectedMediaView(APIView):
         content_type, _ = mimetypes.guess_type(full_path)
         filename = os.path.basename(full_path)
         as_attachment = request.GET.get('download') in ['1', 'true', 'yes']
+        if as_attachment:
+            SessionLog.objects.create(
+                user=request.user if request.user and request.user.is_authenticated else None,
+                action=f"Downloaded file: {filename}"[:50],
+            )
         return FileResponse(
             open(full_path, 'rb'), 
             content_type=content_type or 'application/octet-stream',
@@ -3364,8 +4083,15 @@ class AlleyViewSet(viewsets.ModelViewSet):
         with transaction.atomic():
             updated = serializer.save()
             if updated.name != old_name:
-                Resident.objects.filter(purok__iexact=old_name).update(purok=updated.name)
-                Household.objects.filter(purok__iexact=old_name).update(purok=updated.name)
+                reason = f"Alley renamed from {old_name} to {updated.name}"[:100]
+                for res_obj in Resident.objects.select_for_update().filter(purok__iexact=old_name):
+                    res_obj.purok = updated.name
+                    res_obj._change_reason = reason
+                    res_obj.save()
+                for hh_obj in Household.objects.select_for_update().filter(purok__iexact=old_name):
+                    hh_obj.purok = updated.name
+                    hh_obj._change_reason = reason
+                    hh_obj.save()
 
     def destroy(self, request, *args, **kwargs):
         instance = self.get_object()

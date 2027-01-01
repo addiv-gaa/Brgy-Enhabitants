@@ -257,7 +257,7 @@ export function ProtectedAttachmentGallery({
                         <span className="font-semibold text-gray-700 truncate" title={att.original_name}>
                             {att.original_name || `Attachment ${idx + 1}`}
                         </span>
-                        <span className="shrink-0 uppercase font-mono">
+                        <span className="shrink-0 uppercase tabular-nums">
                             {att.is_pdf ? 'PDF' : 'Image'}
                         </span>
                     </div>

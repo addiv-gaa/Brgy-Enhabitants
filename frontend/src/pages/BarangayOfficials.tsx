@@ -478,7 +478,9 @@ export default function BarangayOfficials() {
         }
         const phoneChanged = !editingOfficial || formData.contact_number !== (editingOfficial.contact_number || '');
         if (phoneChanged) {
-            const phoneErr = validateContactNumber(formData.contact_number, false);
+            const phoneErr = validateContactNumber(formData.contact_number, false, {
+                originalValue: editingOfficial?.contact_number,
+            });
             if (phoneErr) {
                 setFormError(phoneErr);
                 return;
@@ -590,100 +592,135 @@ export default function BarangayOfficials() {
                     )}
                 </div>
 
-                {/* Tabs Navigation Bar */}
-                <div className="bg-white p-2 rounded-xl border border-gray-200 shadow-sm mb-8 relative flex items-center">
-                    {/* Left Scroll Button */}
-                    {showLeftArrow && (
-                        <button
-                            type="button"
-                            onClick={() => scrollTabs('left')}
-                            aria-label="Scroll tabs left"
-                            className="absolute left-2 z-10 p-1.5 rounded-lg bg-white/95 hover:bg-gray-100 text-gray-700 shadow-md border border-gray-200 transition-all flex items-center justify-center backdrop-blur-sm"
-                        >
-                            <ChevronLeft className="w-4 h-4" />
-                        </button>
+                {/* Tabs Navigation Bar + Accessible Committee Filter Dropdown */}
+                <div className="bg-white p-2.5 sm:p-3 rounded-xl border border-gray-200 shadow-sm mb-8 flex flex-col sm:flex-row sm:items-center gap-3">
+                    {tabs.length > 0 && (
+                        <div className="flex items-center gap-2 shrink-0 px-1">
+                            <label htmlFor="committee-filter-select" className="text-xs font-bold text-gray-500 uppercase tracking-wider whitespace-nowrap">
+                                Filter View:
+                            </label>
+                            <select
+                                id="committee-filter-select"
+                                aria-label="Filter officials by committee"
+                                value={String(activeTabId)}
+                                onChange={(e) => {
+                                    const val = e.target.value;
+                                    const nextTab = val === 'all' ? 'all' : Number(val);
+                                    setActiveTabId(nextTab);
+                                }}
+                                className="px-3 py-1.5 bg-gray-50 border border-gray-300 rounded-lg text-sm font-semibold text-gray-800 focus:outline-none focus:ring-2 focus:ring-green-600 focus:border-green-600"
+                            >
+                                {tabs.length > 1 && (
+                                    <option value="all">All Officials ({officials.length})</option>
+                                )}
+                                {tabs.map((tab) => {
+                                    const count = officials.filter(o => isOfficialInTab(o, tab.id)).length;
+                                    return (
+                                        <option key={tab.id} value={String(tab.id)}>
+                                            {tab.name} ({count})
+                                        </option>
+                                    );
+                                })}
+                            </select>
+                        </div>
                     )}
 
-                    {/* Scrollable Tabs List */}
-                    <div
-                        ref={tabContainerRef}
-                        onWheel={handleTabWheel}
-                        onScroll={checkScrollButtons}
-                        className="flex items-center gap-2 overflow-x-auto w-full max-w-full pb-1 sm:pb-0 scrollbar-none scroll-smooth px-1"
-                    >
-                        {tabs.length > 1 && (
+                    <div className="relative flex items-center flex-1 min-w-0 border-t sm:border-t-0 sm:border-l border-gray-100 pt-2 sm:pt-0 sm:pl-2">
+                        {/* Left Scroll Button */}
+                        {showLeftArrow && (
                             <button
-                                onClick={(e) => handleSelectTab('all', e)}
-                                className={`px-4 py-2 rounded-lg text-sm font-semibold transition-all shrink-0 inline-flex items-center justify-center gap-2 ${
-                                    activeTabId === 'all'
-                                        ? 'bg-green-700 text-white shadow-sm'
-                                        : 'text-gray-700 hover:bg-gray-100'
-                                }`}
+                                type="button"
+                                onClick={() => scrollTabs('left')}
+                                aria-label="Scroll tabs left"
+                                className="absolute left-2 z-10 p-1.5 rounded-lg bg-white/95 hover:bg-gray-100 text-gray-700 shadow-md border border-gray-200 transition-all flex items-center justify-center backdrop-blur-sm"
                             >
-                                <span>All Officials</span>
-                                <span className={`inline-flex items-center justify-center text-center text-xs px-2 py-0.5 rounded-full font-bold ${
-                                    activeTabId === 'all' ? 'bg-green-800 text-green-100' : 'bg-gray-100 text-gray-600'
-                                }`}>
-                                    {officials.length}
-                                </span>
+                                <ChevronLeft className="w-4 h-4" />
                             </button>
                         )}
-                        {tabs.map((tab) => {
-                            const count = officials.filter(o => isOfficialInTab(o, tab.id)).length;
-                            const isActive = activeTabId === tab.id;
-                            return (
-                                <div key={tab.id} className="relative group flex items-center shrink-0">
-                                    <button
-                                        onClick={(e) => handleSelectTab(tab.id, e)}
-                                        className={`px-4 py-2 rounded-lg text-sm font-semibold transition-all flex items-center gap-2 ${
-                                            isActive
-                                                ? 'bg-green-700 text-white shadow-sm'
-                                                : 'text-gray-700 hover:bg-gray-100'
-                                        }`}
-                                    >
-                                        <span>{tab.name}</span>
-                                        <span className={`inline-flex items-center justify-center text-center text-xs px-2 py-0.5 rounded-full font-bold ${
-                                            isActive ? 'bg-green-800 text-green-100' : 'bg-gray-100 text-gray-600'
-                                        }`}>
-                                            {count}
-                                        </span>
-                                    </button>
-                                    {canEdit && (
-                                        <div className="hidden group-hover:flex items-center gap-0.5 ml-1 bg-white border border-gray-200 rounded-md p-0.5 shadow-sm">
-                                            <button
-                                                onClick={(e) => { e.stopPropagation(); openTabModal(tab); }}
-                                                className="p-1 text-gray-500 hover:text-blue-600 hover:bg-blue-50 rounded"
-                                                title="Edit Tab Name"
-                                            >
-                                                <Pencil className="w-3 h-3" />
-                                            </button>
-                                            {tabs.length > 1 && (
-                                                <button
-                                                    onClick={(e) => { e.stopPropagation(); setTabToDelete(tab); }}
-                                                    className="p-1 text-gray-500 hover:text-red-600 hover:bg-red-50 rounded"
-                                                    title="Delete Tab"
-                                                >
-                                                    <Trash2 className="w-3 h-3" />
-                                                </button>
-                                            )}
-                                        </div>
-                                    )}
-                                </div>
-                            );
-                        })}
-                    </div>
 
-                    {/* Right Scroll Button */}
-                    {showRightArrow && (
-                        <button
-                            type="button"
-                            onClick={() => scrollTabs('right')}
-                            aria-label="Scroll tabs right"
-                            className="absolute right-2 z-10 p-1.5 rounded-lg bg-white/95 hover:bg-gray-100 text-gray-700 shadow-md border border-gray-200 transition-all flex items-center justify-center backdrop-blur-sm"
+                        {/* Scrollable Tabs List */}
+                        <div
+                            ref={tabContainerRef}
+                            onWheel={handleTabWheel}
+                            onScroll={checkScrollButtons}
+                            className="flex items-center gap-2 overflow-x-auto w-full max-w-full pb-1 sm:pb-0 scrollbar-none scroll-smooth px-1"
                         >
-                            <ChevronRight className="w-4 h-4" />
-                        </button>
-                    )}
+                            {tabs.length > 1 && (
+                                <button
+                                    onClick={(e) => handleSelectTab('all', e)}
+                                    className={`px-4 py-2 rounded-lg text-sm font-semibold transition-all shrink-0 inline-flex items-center justify-center gap-2 ${
+                                        activeTabId === 'all'
+                                            ? 'bg-green-700 text-white shadow-sm'
+                                            : 'text-gray-700 hover:bg-gray-100'
+                                    }`}
+                                >
+                                    <span>All Officials</span>
+                                    <span className={`inline-flex items-center justify-center text-center text-xs px-2 py-0.5 rounded-full font-bold ${
+                                        activeTabId === 'all' ? 'bg-green-800 text-green-100' : 'bg-gray-100 text-gray-600'
+                                    }`}>
+                                        {officials.length}
+                                    </span>
+                                </button>
+                            )}
+                            {tabs.map((tab) => {
+                                const count = officials.filter(o => isOfficialInTab(o, tab.id)).length;
+                                const isActive = activeTabId === tab.id;
+                                return (
+                                    <div key={tab.id} className="relative group flex items-center shrink-0">
+                                        <button
+                                            onClick={(e) => handleSelectTab(tab.id, e)}
+                                            className={`px-4 py-2 rounded-lg text-sm font-semibold transition-all flex items-center gap-2 ${
+                                                isActive
+                                                    ? 'bg-green-700 text-white shadow-sm'
+                                                    : 'text-gray-700 hover:bg-gray-100'
+                                            }`}
+                                        >
+                                            <span>{tab.name}</span>
+                                            <span className={`inline-flex items-center justify-center text-center text-xs px-2 py-0.5 rounded-full font-bold ${
+                                                isActive ? 'bg-green-800 text-green-100' : 'bg-gray-100 text-gray-600'
+                                            }`}>
+                                                {count}
+                                            </span>
+                                        </button>
+                                        {canEdit && (
+                                            <div className="hidden group-hover:flex items-center gap-0.5 ml-1 bg-white border border-gray-200 rounded-md p-0.5 shadow-sm">
+                                                <button
+                                                    onClick={(e) => { e.stopPropagation(); openTabModal(tab); }}
+                                                    aria-label={`Edit tab ${tab.name}`}
+                                                    className="p-1 text-gray-500 hover:text-blue-600 hover:bg-blue-50 rounded"
+                                                    title="Edit Tab Name"
+                                                >
+                                                    <Pencil className="w-3 h-3" />
+                                                </button>
+                                                {tabs.length > 1 && (
+                                                    <button
+                                                        onClick={(e) => { e.stopPropagation(); setTabToDelete(tab); }}
+                                                        aria-label={`Delete tab ${tab.name}`}
+                                                        className="p-1 text-gray-500 hover:text-red-600 hover:bg-red-50 rounded"
+                                                        title="Delete Tab"
+                                                    >
+                                                        <Trash2 className="w-3 h-3" />
+                                                    </button>
+                                                )}
+                                            </div>
+                                        )}
+                                    </div>
+                                );
+                            })}
+                        </div>
+
+                        {/* Right Scroll Button */}
+                        {showRightArrow && (
+                            <button
+                                type="button"
+                                onClick={() => scrollTabs('right')}
+                                aria-label="Scroll tabs right"
+                                className="absolute right-2 z-10 p-1.5 rounded-lg bg-white/95 hover:bg-gray-100 text-gray-700 shadow-md border border-gray-200 transition-all flex items-center justify-center backdrop-blur-sm"
+                            >
+                                <ChevronRight className="w-4 h-4" />
+                            </button>
+                        )}
+                    </div>
                 </div>
 
                 {loading ? (

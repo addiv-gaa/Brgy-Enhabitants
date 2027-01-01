@@ -2,6 +2,7 @@ export const USERNAME_MIN_LENGTH = 3;
 export const USERNAME_MAX_LENGTH = 30;
 export const DISPLAY_NAME_MIN_LENGTH = USERNAME_MIN_LENGTH;
 export const DISPLAY_NAME_MAX_LENGTH = USERNAME_MAX_LENGTH;
+export const PASSWORD_MIN_LENGTH = 8;
 
 const USERNAME_REGEX = /^[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*$/;
 const PUBLIC_RESERVED_USERNAMES = new Set([
@@ -158,6 +159,30 @@ export function validatePasswordNotUsername(username: string, password: string):
     const pwd = (password || '').toLowerCase();
     if (uname.length >= USERNAME_MIN_LENGTH && pwd.includes(uname)) {
         return 'Password cannot contain your username.';
+    }
+    return null;
+}
+
+/** Enforces >= 8 characters, upper/lowercase, digit, special character, and optional username check. */
+export function validatePasswordStrength(password: string, username?: string): string | null {
+    const pwd = password ?? '';
+    if (pwd.length < PASSWORD_MIN_LENGTH) {
+        return `Password must be at least ${PASSWORD_MIN_LENGTH} characters long.`;
+    }
+    if (!/[A-Z]/.test(pwd)) {
+        return 'Password must include at least one uppercase letter.';
+    }
+    if (!/[a-z]/.test(pwd)) {
+        return 'Password must include at least one lowercase letter.';
+    }
+    if (!/[0-9]/.test(pwd)) {
+        return 'Password must include at least one number.';
+    }
+    if (!/[^A-Za-z0-9\s]/.test(pwd)) {
+        return 'Password must include at least one special character (e.g., !@#$%&*).';
+    }
+    if (username) {
+        return validatePasswordNotUsername(username, pwd);
     }
     return null;
 }

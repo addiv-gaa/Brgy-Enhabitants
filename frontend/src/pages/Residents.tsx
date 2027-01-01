@@ -112,6 +112,7 @@ export default function ResidentPage() {
     const [dragOverColKey, setDragOverColKey] = useState<string | null>(null);
 
     const [residents, setResidents] = useState<ResidentData[]>([]);
+    const [isLoading, setIsLoading] = useState(true);
     const { activeAlleyNames } = useSettings();
     const [householdOptions, setHouseholdOptions] = useState<ResidentHouseholdOption[]>([]);
 
@@ -207,6 +208,7 @@ export default function ResidentPage() {
     };
 
     const fetchResidents = useCallback(async () => {
+        setIsLoading(true);
         try {
             const queryParams = new URLSearchParams({
                 page: page.toString(),
@@ -247,6 +249,8 @@ export default function ResidentPage() {
             }
         } catch (error) {
             console.error('Network error fetching residents:', error);
+        } finally {
+            setIsLoading(false);
         }
     }, [page, filters, searchQuery, ordering, activeTab]);
 
@@ -734,8 +738,8 @@ export default function ResidentPage() {
     };
 
     const renderMaskedPill = () => (
-        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-gray-100 text-gray-500 border border-gray-200 text-[11px] font-mono">
-            ••••• <span className="font-sans text-[10px] text-gray-400">Hidden</span>
+        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-gray-100 text-gray-500 border border-gray-200 text-[11px] tabular-nums">
+            ••••• <span className="text-[10px] text-gray-400">Hidden</span>
         </span>
     );
 
@@ -747,7 +751,7 @@ export default function ResidentPage() {
         switch (colKey) {
             case 'formatted_id':
                 return (
-                    <span className="inline-block px-2 py-0.5 rounded bg-gray-900 text-white text-xs font-bold font-mono">
+                    <span className="inline-block px-2 py-0.5 rounded bg-gray-900 text-white text-xs font-bold tabular-nums">
                         {pkLabel}
                     </span>
                 );
@@ -1351,25 +1355,28 @@ export default function ResidentPage() {
                                                         <button
                                                             onClick={() => { setModalMode('view'); setSelectedResident(resident as unknown as ResidentProperties); setIsModalOpen(true); }}
                                                             className="text-blue-600 hover:text-blue-800 bg-blue-50 p-2 rounded-lg transition-colors"
+                                                            aria-label={`View details for ${resident.first_name} ${resident.last_name}`}
                                                             title="View Details"
                                                         >
-                                                            <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" /><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z" /></svg>
+                                                            <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" /><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z" /></svg>
                                                         </button>
                                                         {activeTab === 'directory' && isAdmin && (
                                                             <>
                                                                 <button
                                                                     onClick={() => { setModalMode('edit'); setSelectedResident(resident as unknown as ResidentProperties); setIsModalOpen(true); }}
                                                                     className="text-emerald-600 hover:text-emerald-800 bg-emerald-50 p-2 rounded-lg transition-colors"
+                                                                    aria-label={`Edit ${resident.first_name} ${resident.last_name}`}
                                                                     title="Edit Resident"
                                                                 >
-                                                                    <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M15.232 5.232l3.536 3.536m-2.036-5.036a2.5 2.5 0 113.536 3.536L6.5 21.036H3v-3.572L16.732 3.732z" /></svg>
+                                                                    <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M15.232 5.232l3.536 3.536m-2.036-5.036a2.5 2.5 0 113.536 3.536L6.5 21.036H3v-3.572L16.732 3.732z" /></svg>
                                                                 </button>
                                                                 <button
                                                                     onClick={() => setResidentToDelete(resident.id)}
                                                                     className="text-red-600 hover:text-red-800 bg-red-50 p-2 rounded-lg transition-colors"
+                                                                    aria-label={`Delete ${resident.first_name} ${resident.last_name}`}
                                                                     title="Delete Resident"
                                                                 >
-                                                                    <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" /></svg>
+                                                                    <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" /></svg>
                                                                 </button>
                                                             </>
                                                         )}
@@ -1409,7 +1416,16 @@ export default function ResidentPage() {
                                                 </td>
                                             </tr>
                                         );
-                                    }) : (
+                                    }) : isLoading ? (
+                                        <tr>
+                                            <td colSpan={emptyColSpan} className="px-6 py-12 text-center text-gray-500 font-medium">
+                                                <div className="flex flex-col items-center justify-center gap-2">
+                                                    <div className="w-6 h-6 border-2 border-gray-200 border-t-green-600 rounded-full animate-spin" />
+                                                    <span>Loading residents...</span>
+                                                </div>
+                                            </td>
+                                        </tr>
+                                    ) : (
                                         <tr>
                                             <td colSpan={emptyColSpan} className="px-6 py-12 text-center text-gray-500 font-medium">
                                                 <div className="flex flex-col items-center justify-center">
@@ -1549,7 +1565,7 @@ export default function ResidentPage() {
                                     <h4 className="font-bold text-red-600 mb-2">
                                         {importResults.errors.length} Notice(s) / Error(s)
                                     </h4>
-                                    <ul className="text-xs text-red-600 space-y-1 font-mono bg-red-50 p-3 rounded-lg border border-red-100">
+                                    <ul className="text-xs text-red-600 space-y-1 bg-red-50 p-3 rounded-lg border border-red-100">
                                         {importResults.errors.map((err, i) => (
                                             <li key={i}>{err}</li>
                                         ))}
@@ -1575,6 +1591,7 @@ export default function ResidentPage() {
                     piiHidden={isRowPiiHidden(selectedResident, isAdmin, showSensitivePii)}
                     canTogglePii={isAdmin && modalMode === 'view'}
                     onTogglePii={() => setShowSensitivePii((v) => !v)}
+                    onSwitchToEdit={() => setModalMode('edit')}
                     onClose={() => {
                         setIsModalOpen(false);
                         setIsConfirmingSave(false);

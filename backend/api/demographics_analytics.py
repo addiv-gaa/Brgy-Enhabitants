@@ -13,6 +13,7 @@ from .reports import (
 from .validators import natural_sort_key, normalize_compare, normalize_whitespace
 
 DEMOGRAPHICS_AI_CACHE_KEY = 'demographics_ai_analytics_v1'
+DASHBOARD_STATS_CACHE_KEY = 'dashboard_stats_v1'
 DEMOGRAPHICS_AI_CACHE_TTL_SECONDS = 180
 
 _signals_registered = False
@@ -23,8 +24,14 @@ def _pct(part, whole) -> float:
 
 
 def invalidate_demographics_ai_cache(*args, **kwargs):
-    """Clears cached Demographic Intelligence analytics when census or snapshot data changes."""
+    """Clears cached Demographic Intelligence analytics and dashboard stats when source data changes."""
     cache.delete(DEMOGRAPHICS_AI_CACHE_KEY)
+    cache.delete(DASHBOARD_STATS_CACHE_KEY)
+
+
+def invalidate_dashboard_stats_cache(*args, **kwargs):
+    """Clears cached dashboard stats when AI query statistics change."""
+    cache.delete(DASHBOARD_STATS_CACHE_KEY)
 
 
 def register_demographics_cache_signals():
@@ -32,7 +39,7 @@ def register_demographics_cache_signals():
     global _signals_registered
     if _signals_registered:
         return
-    from .models import Alley, DemographicSnapshot, Household, Resident
+    from .models import AiQueryStatistic, Alley, DemographicSnapshot, Household, Resident
 
     for model_cls in (Resident, Household, Alley, DemographicSnapshot):
         uid_base = f"demographics_ai_cache_{model_cls.__name__.lower()}"
@@ -46,6 +53,16 @@ def register_demographics_cache_signals():
             sender=model_cls,
             dispatch_uid=f"{uid_base}_delete",
         )
+    post_save.connect(
+        invalidate_dashboard_stats_cache,
+        sender=AiQueryStatistic,
+        dispatch_uid="dashboard_stats_cache_ai_save",
+    )
+    post_delete.connect(
+        invalidate_dashboard_stats_cache,
+        sender=AiQueryStatistic,
+        dispatch_uid="dashboard_stats_cache_ai_delete",
+    )
     _signals_registered = True
 
 
@@ -465,7 +482,7 @@ def build_demographics_ai_analytics():
         f"- Sectors (Form C): PWDs={sectors['pwd']['total']} (M:{sectors['pwd']['male']}, F:{sectors['pwd']['female']}), "
         f"4Ps={four_ps_total}, Solo Parents={sectors['solo_parent']['total']}, OFWs={sectors['ofw']['total']}, "
         f"IPs={sectors['indigenous']['total']}, OSC (6-14)={sectors['osc']['total']}, OSY (15-24)={sectors['osy']['total']}, "
-        f"Vulnerable (<18/60+/PWD)={vulnerable_total} ({vulnerable_share_pct}%)",
+        f"Vulnerable (<18/60+/Senior/PWD/4Ps/Solo/IP/OFW/OSY-OSC)={vulnerable_total} ({vulnerable_share_pct}%)",
         f"- Form C Civil Status (Single/Other vs Married): Single/Other={form_c['civil_status']['single']['total']}, Married={form_c['civil_status']['married']['total']}",
         f"- Form C Citizenship: Filipino={form_c['citizenship']['filipino']['total']}, Foreigner={form_c['citizenship']['foreigner']['total']}",
         f"- Form C Detailed Age Brackets (non-zero): {age_bracket_summary}",

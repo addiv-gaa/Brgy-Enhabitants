@@ -33,7 +33,7 @@ export default function PasswordInput({
                 title={isVisible ? 'Hide password' : 'Show password'}
                 className={`absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded text-gray-400 hover:text-gray-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-green-600 disabled:opacity-50 ${buttonClassName}`.trim()}
             >
-                {isVisible ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                {isVisible ? <Eye className="w-4 h-4" /> : <EyeOff className="w-4 h-4" />}
             </button>
         </div>
     );

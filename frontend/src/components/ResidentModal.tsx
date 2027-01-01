@@ -1,7 +1,9 @@
-import React, { useMemo, useState } from 'react';
+import React, { useContext, useEffect, useMemo, useState } from 'react';
+import { AuthContext } from './AuthContext';
 import PhoneCountryInput from './PhoneCountryInput';
 import { ProtectedAttachmentGallery } from './ProtectedImage';
 import { useSettings } from './SettingsContext';
+import { extractPrimaryRole } from '../utils/menuConfig';
 import {
     getHouseholdPrimaryAlley,
     householdMatchesAlley,
@@ -19,10 +21,12 @@ import {
     SENSITIVE_PII_FIELDS,
     SEX_OPTIONS,
     WELFARE_SECTOR_OPTIONS,
+    computeAgeYears,
     computeIsSeniorCitizen,
     computeYearsOfResidency,
     formatUserAttributionLabel,
     getLocalTodayIso,
+    validateAgeConstrainedFields,
     type ResidentAttachmentItem,
 } from '../utils/residentOptions';
 import { sortByLabelNaturally } from '../utils/sortHelpers';
@@ -101,6 +105,7 @@ interface ModalProps {
     piiHidden?: boolean;
     canTogglePii?: boolean;
     onTogglePii?: () => void;
+    onSwitchToEdit?: () => void;
     onClose: () => void;
     onSave: (data: Partial<ResidentProperties>) => void;
 }
@@ -184,8 +189,31 @@ const PENDING_FIELD_LABELS: Record<string, string> = {
 
 const MaskedPiiValue = () => (
     <div className="w-full border border-gray-200 bg-gray-100 text-gray-500 rounded-md px-3 py-2 text-xs font-medium flex items-center justify-between">
-        <span className="tracking-widest font-mono">••••••••</span>
+        <span className="tracking-widest tabular-nums">••••••••</span>
         <span className="text-[11px] bg-gray-200 text-gray-600 px-1.5 py-0.5 rounded font-semibold">Hidden</span>
+    </div>
+);
+
+const ReadOnlyField = ({
+    label,
+    value,
+    masked = false,
+    className = '',
+}: {
+    label: string;
+    value?: React.ReactNode;
+    masked?: boolean;
+    className?: string;
+}) => (
+    <div className={className}>
+        <span className="block text-xs font-bold text-gray-600 uppercase tracking-wider mb-1">{label}</span>
+        {masked ? (
+            <MaskedPiiValue />
+        ) : (
+            <div className="w-full border border-gray-200 bg-gray-50 text-gray-800 rounded-md px-3 py-2 text-sm min-h-[38px] flex items-center">
+                {value !== null && value !== undefined && String(value).trim() !== '' ? value : <span className="text-gray-400">—</span>}
+            </div>
+        )}
     </div>
 );
 
@@ -196,12 +224,19 @@ export default function ResidentModal({
     piiHidden = false,
     canTogglePii = false,
     onTogglePii,
+    onSwitchToEdit,
     onClose,
     onSave,
 }: ModalProps) {
+    const auth = useContext(AuthContext);
+    const isAdmin = extractPrimaryRole(auth?.user).toUpperCase() === 'ADMIN';
     const { activeAlleyNames, settings } = useSettings();
     const migrantThresholdYears = settings?.migrant_to_nonmigrant_years || 5;
-    const isViewOnly = mode === 'view';
+    const [activeMode, setActiveMode] = useState<'edit' | 'view'>(mode);
+    useEffect(() => {
+        setActiveMode(mode);
+    }, [mode]);
+    const isViewOnly = activeMode === 'view';
     const maskPii = isViewOnly && Boolean(piiHidden || resident?.pii_redacted);
     const [formData, setFormData] = useState<ResidentProperties>(() =>
         resident
@@ -234,6 +269,7 @@ export default function ResidentModal({
             : DEFAULT_FORM_STATE
     );
     const [phoneError, setPhoneError] = useState<string | null>(null);
+    const [ageError, setAgeError] = useState<string | null>(null);
 
     const alleyOptions = useMemo(
         () => mergeAlleyOptions(activeAlleyNames, [formData.purok]),
@@ -289,21 +325,54 @@ export default function ResidentModal({
                     }
                 }
 
-                // Automatically check Senior Citizen if birthdate makes them 60+
+                // Automatically update age-based defaults when birth_date changes
                 if (name === 'birth_date') {
                     newData.is_senior_citizen = computeIsSeniorCitizen(nextValue);
+                    const age = computeAgeYears(nextValue);
+                    if (age !== null && age >= 0 && age < 18) {
+                        newData.is_registered_voter = false;
+                        newData.civil_status = 'Single';
+                    }
+                    if (age !== null && age >= 0 && age < 15) {
+                        if (newData.employment_status === 'Employed' || newData.employment_status === 'Unemployed') {
+                            newData.employment_status = 'Not in Labor Force';
+                        }
+                        const occ = (newData.occupation || '').trim().toLowerCase();
+                        if (occ && !['n/a', 'none', 'student', 'pupil', 'minor', 'dependent'].includes(occ)) {
+                            newData.occupation = '';
+                        }
+                    }
                 }
+                setAgeError(null);
 
                 return newData;
             });
         }
     };
 
+    const residentAge = computeAgeYears(formData.birth_date);
+    const isUnder18 = residentAge !== null && residentAge >= 0 && residentAge < 18;
+    const isUnder15 = residentAge !== null && residentAge >= 0 && residentAge < 15;
+
     const handleSubmit = (e: React.FormEvent) => {
         e.preventDefault();
+        setAgeError(null);
+        const ageGuardErr = validateAgeConstrainedFields({
+            birthDate: formData.birth_date,
+            isRegisteredVoter: formData.is_registered_voter,
+            employmentStatus: formData.employment_status,
+            occupation: formData.occupation,
+            civilStatus: formData.civil_status,
+        });
+        if (ageGuardErr) {
+            setAgeError(ageGuardErr);
+            return;
+        }
         const phoneChanged = !resident || formData.contact_number !== (resident.contact_number || '');
         if (phoneChanged) {
-            const err = validateContactNumber(formData.contact_number, false);
+            const err = validateContactNumber(formData.contact_number, false, {
+                originalValue: resident?.contact_number,
+            });
             if (err) {
                 setPhoneError(err);
                 return;
@@ -387,10 +456,10 @@ export default function ResidentModal({
                     <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-2">
                             <h2 className="text-lg sm:text-xl font-bold text-gray-800">
-                                {mode === 'edit' ? 'Edit Resident Profile' : 'Resident Details'}
+                                {activeMode === 'edit' ? 'Edit Resident Profile' : 'Resident Details'}
                             </h2>
                             {displayPk && (
-                                <span className="inline-flex items-center justify-center text-center whitespace-nowrap px-2.5 py-0.5 rounded-md bg-gray-900 text-white text-xs font-bold font-mono">
+                                <span className="inline-flex items-center justify-center text-center whitespace-nowrap px-2.5 py-0.5 rounded-md bg-gray-900 text-white text-xs font-bold tabular-nums">
                                     {displayPk}
                                 </span>
                             )}
@@ -424,6 +493,18 @@ export default function ResidentModal({
                         )}
                     </div>
                     <div className="flex items-center gap-2 shrink-0">
+                        {isViewOnly && isAdmin && (
+                            <button
+                                type="button"
+                                onClick={() => {
+                                    setActiveMode('edit');
+                                    onSwitchToEdit?.();
+                                }}
+                                className="px-3 py-1 rounded-md bg-green-600 text-white hover:bg-green-700 text-xs font-bold transition-colors shadow-sm"
+                            >
+                                Edit
+                            </button>
+                        )}
                         {isViewOnly && canTogglePii && onTogglePii && (
                             <button
                                 type="button"
@@ -433,7 +514,7 @@ export default function ResidentModal({
                                 {piiHidden ? 'Unhide Sensitive Info' : 'Hide Sensitive Info'}
                             </button>
                         )}
-                        <button onClick={onClose} className="text-gray-400 hover:text-gray-600 font-bold text-xl px-2">&times;</button>
+                        <button type="button" aria-label="Close modal" onClick={onClose} className="text-gray-400 hover:text-gray-600 font-bold text-xl px-2">&times;</button>
                     </div>
                 </div>
 
@@ -562,258 +643,336 @@ export default function ResidentModal({
                     )}
 
                     <form id="resident-form" onSubmit={handleSubmit} className="space-y-4">
+                        {ageError && (
+                            <div className="bg-red-50 border border-red-200 text-red-700 rounded-lg px-3.5 py-2.5 text-xs sm:text-sm font-medium">
+                                {ageError}
+                            </div>
+                        )}
 
                         <h3 className="text-sm font-bold text-gray-800 border-b border-gray-200 pb-2 mb-4 uppercase tracking-wide">Personal Information</h3>
-                        <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
-                            <div className="md:col-span-1">
-                                <label className={labelClass}>Inhabitant Type *</label>
-                                <select name="inhabitant_type" value={formData.inhabitant_type} onChange={handleChange} required disabled={isViewOnly} className={inputClass}>
-                                    {INHABITANT_TYPE_OPTIONS.map(opt => (
-                                        <option key={opt.value} value={opt.value}>{opt.label}</option>
-                                    ))}
-                                </select>
-                            </div>
-                            <div className="md:col-span-1">
-                                <label className={labelClass}>Residing Since (Optional)</label>
-                                <input
-                                    type="date"
-                                    name="residency_start_date"
-                                    max={getLocalTodayIso()}
-                                    value={formData.residency_start_date || ''}
-                                    onChange={handleChange}
-                                    disabled={isViewOnly}
-                                    className={inputClass}
-                                />
-                                {(() => {
-                                    const yrs = computeYearsOfResidency(formData.residency_start_date);
-                                    if (yrs === null) return null;
-                                    const eligiblePromo =
-                                        formData.inhabitant_type.toUpperCase() === 'MIGRANT' &&
-                                        yrs >= migrantThresholdYears;
-                                    return (
-                                        <p className={`text-[11px] mt-1 font-medium ${eligiblePromo ? 'text-emerald-700' : 'text-gray-500'}`}>
-                                            {yrs} {yrs === 1 ? 'year' : 'years'} in barangay
-                                            {eligiblePromo && !isViewOnly ? ` · Auto-promotes to Non-Migrant (>= ${migrantThresholdYears} yrs)` : ''}
-                                        </p>
-                                    );
-                                })()}
-                            </div>
-                            <div className="md:col-span-1">
-                                <label className={labelClass}>Citizenship *</label>
-                                <input type="text" name="citizenship" value={formData.citizenship} onChange={handleChange} required disabled={isViewOnly} className={inputClass} />
-                            </div>
-                            <div className="md:col-span-1">
-                                <label className={labelClass}>Civil Status *</label>
-                                <select name="civil_status" value={formData.civil_status} onChange={handleChange} required disabled={isViewOnly} className={inputClass}>
-                                    {CIVIL_STATUS_OPTIONS.map(opt => (
-                                        <option key={opt} value={opt}>{opt}</option>
-                                    ))}
-                                </select>
-                            </div>
-                            <div className="md:col-span-1">
-                                <label className={labelClass}>Sex *</label>
-                                <select name="sex" value={formData.sex} onChange={handleChange} required disabled={isViewOnly} className={inputClass}>
-                                    {SEX_OPTIONS.map(opt => (
-                                        <option key={opt} value={opt}>{opt}</option>
-                                    ))}
-                                </select>
-                            </div>
-                            <div className="md:col-span-3 flex items-end pb-2">
-                                <label className="flex items-center gap-2 cursor-pointer">
-                                    <input type="checkbox" name="is_registered_voter" checked={formData.is_registered_voter} onChange={handleChange} disabled={isViewOnly} className="w-4 h-4 text-blue-600 rounded" />
-                                    <span className="text-sm font-medium text-gray-700">Registered Voter</span>
-                                </label>
-                            </div>
+                        {isViewOnly ? (
+                            <div className="space-y-6">
+                                <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+                                    <ReadOnlyField
+                                        label="Inhabitant Type"
+                                        value={INHABITANT_TYPE_OPTIONS.find(o => o.value === formData.inhabitant_type)?.label || formData.inhabitant_type}
+                                    />
+                                    <ReadOnlyField
+                                        label="Residing Since"
+                                        value={(() => {
+                                            const yrs = computeYearsOfResidency(formData.residency_start_date);
+                                            if (!formData.residency_start_date) return '—';
+                                            return yrs !== null
+                                                ? `${formData.residency_start_date} (${yrs} ${yrs === 1 ? 'yr' : 'yrs'})`
+                                                : formData.residency_start_date;
+                                        })()}
+                                    />
+                                    <ReadOnlyField label="Citizenship" value={formData.citizenship} />
+                                    <ReadOnlyField label="Civil Status" value={formData.civil_status} />
+                                    <ReadOnlyField label="Sex" value={formData.sex} />
+                                    <ReadOnlyField
+                                        label="Registered Voter"
+                                        className="md:col-span-3"
+                                        value={
+                                            <span className={`inline-flex px-2.5 py-0.5 rounded-full text-xs font-bold border ${
+                                                formData.is_registered_voter
+                                                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                                    : 'bg-gray-100 text-gray-600 border-gray-200'
+                                            }`}>
+                                                {formData.is_registered_voter ? 'Registered Voter' : 'Not Registered'}
+                                            </span>
+                                        }
+                                    />
+                                    <ReadOnlyField label="Last Name" value={formData.last_name} />
+                                    <ReadOnlyField label="First Name" value={formData.first_name} />
+                                    <ReadOnlyField label="Middle Name" value={formData.middle_name} />
+                                    <ReadOnlyField label="Suffix" value={formData.suffix} />
+                                    <ReadOnlyField label="Birth Place" value={formData.birth_place} masked={maskPii} className="md:col-span-2" />
+                                    <ReadOnlyField label="Birth Date" value={formData.birth_date} masked={maskPii} className="md:col-span-2" />
+                                </div>
 
-                            <div className="md:col-span-1">
-                                <label className={labelClass}>Last Name *</label>
-                                <input type="text" name="last_name" value={formData.last_name} onChange={handleChange} required disabled={isViewOnly} className={inputClass} />
-                            </div>
-                            <div className="md:col-span-1">
-                                <label className={labelClass}>First Name *</label>
-                                <input type="text" name="first_name" value={formData.first_name} onChange={handleChange} required disabled={isViewOnly} className={inputClass} />
-                            </div>
-                            <div className="md:col-span-1">
-                                <label className={labelClass}>Middle Name</label>
-                                <input type="text" name="middle_name" value={formData.middle_name} onChange={handleChange} disabled={isViewOnly} className={inputClass} />
-                            </div>
-                            <div className="md:col-span-1">
-                                <label className={labelClass}>Suffix</label>
-                                <input type="text" name="suffix" value={formData.suffix} onChange={handleChange} disabled={isViewOnly} placeholder="e.g. Jr, III" className={inputClass} />
-                            </div>
+                                <h3 className={sectionHeaderClass}>Contact &amp; Demographics</h3>
+                                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                                    <ReadOnlyField label="Contact Number" value={formData.contact_number} masked={maskPii} />
+                                    <ReadOnlyField label="Email Address" value={formData.email_address} masked={maskPii} />
+                                    <ReadOnlyField label="Employment Status" value={formData.employment_status} />
+                                    {formData.employment_status === 'Not in Labor Force' && (
+                                        <ReadOnlyField
+                                            label="Not in Labor Force Reason"
+                                            value={NOT_IN_LABOR_FORCE_REASON_OPTIONS.find(o => o.value === formData.not_in_labor_force_reason)?.label || formData.not_in_labor_force_reason}
+                                        />
+                                    )}
+                                    <ReadOnlyField label="Occupation / Profession" value={formData.occupation} />
+                                    <ReadOnlyField label="Highest Educational Attainment" value={formData.highest_education} />
+                                </div>
 
-                            <div className="md:col-span-2">
-                                <label className={labelClass}>Birth Place</label>
-                                {maskPii ? (
-                                    <MaskedPiiValue />
-                                ) : (
-                                    <input type="text" name="birth_place" value={formData.birth_place} onChange={handleChange} disabled={isViewOnly} className={inputClass} />
-                                )}
-                            </div>
-                            <div className="md:col-span-2">
-                                <label className={labelClass}>Birth Date *</label>
-                                {maskPii ? (
-                                    <MaskedPiiValue />
-                                ) : (
-                                    <input type="date" name="birth_date" value={formData.birth_date} onChange={handleChange} required disabled={isViewOnly} className={inputClass} />
-                                )}
-                            </div>
-                        </div>
+                                <h3 className={sectionHeaderClass}>Family Background</h3>
+                                <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                                    <ReadOnlyField label="Mother's First Name" value={formData.mothers_first_name} masked={maskPii} />
+                                    <ReadOnlyField label="Mother's Middle Name" value={formData.mothers_middle_name} masked={maskPii} />
+                                    <ReadOnlyField label="Mother's Last/Maiden Name" value={formData.mothers_last_name} masked={maskPii} />
+                                </div>
 
-                        <h3 className={sectionHeaderClass}>Contact &amp; Demographics</h3>
-                        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                            <div>
-                                <label className={labelClass}>Contact Number</label>
-                                {maskPii ? (
-                                    <MaskedPiiValue />
-                                ) : (
-                                    <>
+                                <h3 className={sectionHeaderClass}>Address &amp; Household</h3>
+                                <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                                    <ReadOnlyField label="Alley" value={formData.purok} />
+                                    <ReadOnlyField
+                                        label="Linked Household"
+                                        value={formData.household
+                                            ? `HH-${String(formData.household).padStart(5, '0')} — ${householdMap.get(formData.household) || 'Mapped Structure'}`
+                                            : 'No Household Linked'}
+                                    />
+                                    <ReadOnlyField
+                                        label="Relationship to Head"
+                                        value={RELATIONSHIP_OPTIONS.find(o => o.value === formData.relationship_to_head)?.label || formData.relationship_to_head}
+                                    />
+                                    <ReadOnlyField label="Resident Address / Household Notes" value={formData.household_notes} className="md:col-span-3" />
+                                </div>
+
+                                <h3 className={sectionHeaderClass}>Sector / Vulnerability Group</h3>
+                                <div className="flex flex-wrap gap-2 bg-gray-50 p-3.5 sm:p-4 rounded-lg border border-gray-200">
+                                    {(() => {
+                                        const activeSectors = WELFARE_SECTOR_OPTIONS.filter(([field]) => Boolean(formData[field as keyof ResidentProperties]));
+                                        if (activeSectors.length === 0) {
+                                            return <span className="text-sm text-gray-500">None</span>;
+                                        }
+                                        return activeSectors.map(([field, label]) => (
+                                            <span key={field} className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-100 text-emerald-800 border border-emerald-200">
+                                                {label}
+                                            </span>
+                                        ));
+                                    })()}
+                                </div>
+                            </div>
+                        ) : (
+                            <>
+                                <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+                                    <div className="md:col-span-1">
+                                        <label className={labelClass}>Inhabitant Type *</label>
+                                        <select name="inhabitant_type" value={formData.inhabitant_type} onChange={handleChange} required className={inputClass}>
+                                            {INHABITANT_TYPE_OPTIONS.map(opt => (
+                                                <option key={opt.value} value={opt.value}>{opt.label}</option>
+                                            ))}
+                                        </select>
+                                    </div>
+                                    <div className="md:col-span-1">
+                                        <label className={labelClass}>Residing Since (Optional)</label>
+                                        <input
+                                            type="date"
+                                            name="residency_start_date"
+                                            max={getLocalTodayIso()}
+                                            value={formData.residency_start_date || ''}
+                                            onChange={handleChange}
+                                            className={inputClass}
+                                        />
+                                        {(() => {
+                                            const yrs = computeYearsOfResidency(formData.residency_start_date);
+                                            if (yrs === null) return null;
+                                            const eligiblePromo =
+                                                formData.inhabitant_type.toUpperCase() === 'MIGRANT' &&
+                                                yrs >= migrantThresholdYears;
+                                            return (
+                                                <p className={`text-[11px] mt-1 font-medium ${eligiblePromo ? 'text-emerald-700' : 'text-gray-500'}`}>
+                                                    {yrs} {yrs === 1 ? 'year' : 'years'} in barangay
+                                                    {eligiblePromo ? ` · Auto-promotes to Non-Migrant (>= ${migrantThresholdYears} yrs)` : ''}
+                                                </p>
+                                            );
+                                        })()}
+                                    </div>
+                                    <div className="md:col-span-1">
+                                        <label className={labelClass}>Citizenship *</label>
+                                        <input type="text" name="citizenship" value={formData.citizenship} onChange={handleChange} required className={inputClass} />
+                                    </div>
+                                    <div className="md:col-span-1">
+                                        <label className={labelClass}>Civil Status *</label>
+                                        <select name="civil_status" value={formData.civil_status} onChange={handleChange} required className={inputClass}>
+                                            {CIVIL_STATUS_OPTIONS.map(opt => (
+                                                <option key={opt} value={opt} disabled={isUnder18 && opt !== 'Single'}>{opt}</option>
+                                            ))}
+                                        </select>
+                                        {isUnder18 && (
+                                            <p className="text-[11px] text-amber-700 mt-0.5">Under 18 must be Single.</p>
+                                        )}
+                                    </div>
+                                    <div className="md:col-span-1">
+                                        <label className={labelClass}>Sex *</label>
+                                        <select name="sex" value={formData.sex} onChange={handleChange} required className={inputClass}>
+                                            {SEX_OPTIONS.map(opt => (
+                                                <option key={opt} value={opt}>{opt}</option>
+                                            ))}
+                                        </select>
+                                    </div>
+                                    <div className="md:col-span-3 flex items-end pb-2">
+                                        <label className={`flex items-center gap-2 ${isUnder18 ? 'cursor-not-allowed opacity-70' : 'cursor-pointer'}`}>
+                                            <input type="checkbox" name="is_registered_voter" checked={formData.is_registered_voter} onChange={handleChange} disabled={isUnder18} className="w-4 h-4 text-blue-600 rounded disabled:opacity-50" />
+                                            <span className="text-sm font-medium text-gray-700">
+                                                Registered Voter
+                                                {isUnder18 && <span className="text-xs text-gray-500 ml-1.5">(Must be 18+)</span>}
+                                            </span>
+                                        </label>
+                                    </div>
+
+                                    <div className="md:col-span-1">
+                                        <label className={labelClass}>Last Name *</label>
+                                        <input type="text" name="last_name" value={formData.last_name} onChange={handleChange} required className={inputClass} />
+                                    </div>
+                                    <div className="md:col-span-1">
+                                        <label className={labelClass}>First Name *</label>
+                                        <input type="text" name="first_name" value={formData.first_name} onChange={handleChange} required className={inputClass} />
+                                    </div>
+                                    <div className="md:col-span-1">
+                                        <label className={labelClass}>Middle Name</label>
+                                        <input type="text" name="middle_name" value={formData.middle_name} onChange={handleChange} className={inputClass} />
+                                    </div>
+                                    <div className="md:col-span-1">
+                                        <label className={labelClass}>Suffix</label>
+                                        <input type="text" name="suffix" value={formData.suffix} onChange={handleChange} placeholder="e.g. Jr, III" className={inputClass} />
+                                    </div>
+
+                                    <div className="md:col-span-2">
+                                        <label className={labelClass}>Birth Place</label>
+                                        <input type="text" name="birth_place" value={formData.birth_place} onChange={handleChange} className={inputClass} />
+                                    </div>
+                                    <div className="md:col-span-2">
+                                        <label className={labelClass}>Birth Date *</label>
+                                        <input type="date" name="birth_date" max={getLocalTodayIso()} value={formData.birth_date} onChange={handleChange} required className={inputClass} />
+                                    </div>
+                                </div>
+
+                                <h3 className={sectionHeaderClass}>Contact &amp; Demographics</h3>
+                                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                                    <div>
+                                        <label className={labelClass}>Contact Number</label>
                                         <PhoneCountryInput
                                             value={formData.contact_number}
                                             onChange={(nextVal) => setFormData((prev) => ({ ...prev, contact_number: nextVal }))}
-                                            disabled={isViewOnly}
                                             inputClassName={inputClass}
                                             onClearError={() => setPhoneError(null)}
                                         />
                                         {phoneError && <p className="text-xs text-red-600 mt-1">{phoneError}</p>}
-                                    </>
-                                )}
-                            </div>
-                            <div>
-                                <label className={labelClass}>Email Address</label>
-                                {maskPii ? (
-                                    <MaskedPiiValue />
-                                ) : (
-                                    <input type="email" name="email_address" value={formData.email_address} onChange={handleChange} disabled={isViewOnly} className={inputClass} />
-                                )}
-                            </div>
-                            <div>
-                                <label className={labelClass}>Employment Status</label>
-                                <select name="employment_status" value={formData.employment_status} onChange={handleChange} disabled={isViewOnly} className={inputClass}>
-                                    {EMPLOYMENT_STATUS_OPTIONS.map(opt => (
-                                        <option key={opt} value={opt}>{opt}</option>
-                                    ))}
-                                </select>
-                            </div>
-                            {formData.employment_status === 'Not in Labor Force' && (
-                                <div>
-                                    <label className={labelClass}>Not in Labor Force Reason (Optional)</label>
-                                    <select
-                                        name="not_in_labor_force_reason"
-                                        value={formData.not_in_labor_force_reason || ''}
-                                        onChange={handleChange}
-                                        disabled={isViewOnly}
-                                        className={inputClass}
-                                    >
-                                        <option value="">-- Select Reason (Optional) --</option>
-                                        {NOT_IN_LABOR_FORCE_REASON_OPTIONS.map(opt => (
-                                            <option key={opt.value} value={opt.value}>{opt.label}</option>
-                                        ))}
-                                    </select>
+                                    </div>
+                                    <div>
+                                        <label className={labelClass}>Email Address</label>
+                                        <input type="email" name="email_address" value={formData.email_address} onChange={handleChange} className={inputClass} />
+                                    </div>
+                                    <div>
+                                        <label className={labelClass}>Employment Status</label>
+                                        <select name="employment_status" value={formData.employment_status} onChange={handleChange} className={inputClass}>
+                                            {EMPLOYMENT_STATUS_OPTIONS.map(opt => (
+                                                <option key={opt} value={opt} disabled={isUnder15 && (opt === 'Employed' || opt === 'Unemployed')}>{opt}</option>
+                                            ))}
+                                        </select>
+                                        {isUnder15 && (
+                                            <p className="text-[11px] text-amber-700 mt-0.5">Under 15 must remain Not in Labor Force.</p>
+                                        )}
+                                    </div>
+                                    {formData.employment_status === 'Not in Labor Force' && (
+                                        <div>
+                                            <label className={labelClass}>Not in Labor Force Reason (Optional)</label>
+                                            <select
+                                                name="not_in_labor_force_reason"
+                                                value={formData.not_in_labor_force_reason || ''}
+                                                onChange={handleChange}
+                                                className={inputClass}
+                                            >
+                                                <option value="">-- Select Reason (Optional) --</option>
+                                                {NOT_IN_LABOR_FORCE_REASON_OPTIONS.map(opt => (
+                                                    <option key={opt.value} value={opt.value}>{opt.label}</option>
+                                                ))}
+                                            </select>
+                                        </div>
+                                    )}
+                                    <div>
+                                        <label className={labelClass}>Occupation / Profession</label>
+                                        <input
+                                            type="text"
+                                            name="occupation"
+                                            value={formData.occupation}
+                                            onChange={handleChange}
+                                            disabled={formData.employment_status === 'Unemployed'}
+                                            placeholder={formData.employment_status === 'Unemployed' ? 'Not applicable (Unemployed)' : isUnder15 ? 'Optional (Student only under 15)' : ''}
+                                            className={`${inputClass} ${
+                                                formData.employment_status === 'Unemployed'
+                                                    ? 'bg-gray-100 text-gray-500 cursor-not-allowed border-gray-200'
+                                                    : ''
+                                            }`}
+                                        />
+                                    </div>
+                                    <div>
+                                        <label className={labelClass}>Highest Educational Attainment</label>
+                                        <input type="text" name="highest_education" value={formData.highest_education} onChange={handleChange} className={inputClass} />
+                                    </div>
                                 </div>
-                            )}
-                            <div>
-                                <label className={labelClass}>Occupation / Profession</label>
-                                <input
-                                    type="text"
-                                    name="occupation"
-                                    value={formData.occupation}
-                                    onChange={handleChange}
-                                    disabled={isViewOnly || formData.employment_status === 'Unemployed'}
-                                    placeholder={formData.employment_status === 'Unemployed' ? 'Not applicable (Unemployed)' : ''}
-                                    className={`${inputClass} ${
-                                        formData.employment_status === 'Unemployed'
-                                            ? 'bg-gray-100 text-gray-500 cursor-not-allowed border-gray-200'
-                                            : ''
-                                    }`}
-                                />
-                            </div>
-                            <div>
-                                <label className={labelClass}>Highest Educational Attainment</label>
-                                <input type="text" name="highest_education" value={formData.highest_education} onChange={handleChange} disabled={isViewOnly} className={inputClass} />
-                            </div>
-                        </div>
 
-                        <h3 className={sectionHeaderClass}>Family Background</h3>
-                        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                            <div>
-                                <label className={labelClass}>Mother&apos;s First Name</label>
-                                {maskPii ? (
-                                    <MaskedPiiValue />
-                                ) : (
-                                    <input type="text" name="mothers_first_name" value={formData.mothers_first_name} onChange={handleChange} disabled={isViewOnly} className={inputClass} />
-                                )}
-                            </div>
-                            <div>
-                                <label className={labelClass}>Mother&apos;s Middle Name</label>
-                                {maskPii ? (
-                                    <MaskedPiiValue />
-                                ) : (
-                                    <input type="text" name="mothers_middle_name" value={formData.mothers_middle_name} onChange={handleChange} disabled={isViewOnly} className={inputClass} />
-                                )}
-                            </div>
-                            <div>
-                                <label className={labelClass}>Mother&apos;s Last/Maiden Name</label>
-                                {maskPii ? (
-                                    <MaskedPiiValue />
-                                ) : (
-                                    <input type="text" name="mothers_last_name" value={formData.mothers_last_name} onChange={handleChange} disabled={isViewOnly} className={inputClass} />
-                                )}
-                            </div>
-                        </div>
+                                <h3 className={sectionHeaderClass}>Family Background</h3>
+                                <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                                    <div>
+                                        <label className={labelClass}>Mother&apos;s First Name</label>
+                                        <input type="text" name="mothers_first_name" value={formData.mothers_first_name} onChange={handleChange} className={inputClass} />
+                                    </div>
+                                    <div>
+                                        <label className={labelClass}>Mother&apos;s Middle Name</label>
+                                        <input type="text" name="mothers_middle_name" value={formData.mothers_middle_name} onChange={handleChange} className={inputClass} />
+                                    </div>
+                                    <div>
+                                        <label className={labelClass}>Mother&apos;s Last/Maiden Name</label>
+                                        <input type="text" name="mothers_last_name" value={formData.mothers_last_name} onChange={handleChange} className={inputClass} />
+                                    </div>
+                                </div>
 
-                        <h3 className={sectionHeaderClass}>Address &amp; Household</h3>
-                        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                            <div>
-                                <label className={labelClass}>Alley *</label>
-                                <select name="purok" value={formData.purok} onChange={handleChange} required disabled={isViewOnly} className={inputClass}>
-                                    <option value="">-- Select Alley --</option>
-                                    {alleyOptions.map(alley => (
-                                        <option key={alley} value={alley}>{alley}</option>
-                                    ))}
-                                </select>
-                            </div>
-                            <div>
-                                <label className={labelClass}>
-                                    Link to Household {formData.purok ? `(${formData.purok})` : '(Optional)'}
-                                </label>
-                                <select name="household" value={formData.household || ''} onChange={handleChange} disabled={isViewOnly} className={inputClass}>
-                                    <option value="">-- No Household --</option>
-                                    {sortedHouseholds.map(h => (
-                                        <option key={h.id} value={h.id}>HH-{String(h.id).padStart(5, '0')} &mdash; {h.address}</option>
-                                    ))}
-                                </select>
-                            </div>
-                            <div>
-                                <label className={labelClass}>Relationship to Head</label>
-                                <select name="relationship_to_head" value={formData.relationship_to_head} onChange={handleChange} disabled={isViewOnly} className={inputClass}>
-                                    {RELATIONSHIP_OPTIONS.map(opt => (
-                                        <option key={opt.value} value={opt.value}>{opt.label}</option>
-                                    ))}
-                                </select>
-                            </div>
-                            <div className="md:col-span-3">
-                                <label className={labelClass}>Resident Address / Household Notes</label>
-                                <input type="text" name="household_notes" value={formData.household_notes || ''} onChange={handleChange} disabled={isViewOnly} placeholder="Submitted street / house address or head of household reference" className={inputClass} />
-                            </div>
-                        </div>
+                                <h3 className={sectionHeaderClass}>Address &amp; Household</h3>
+                                <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                                    <div>
+                                        <label className={labelClass}>Alley *</label>
+                                        <select name="purok" value={formData.purok} onChange={handleChange} required className={inputClass}>
+                                            <option value="">-- Select Alley --</option>
+                                            {alleyOptions.map(alley => (
+                                                <option key={alley} value={alley}>{alley}</option>
+                                            ))}
+                                        </select>
+                                    </div>
+                                    <div>
+                                        <label className={labelClass}>
+                                            Link to Household {formData.purok ? `(${formData.purok})` : '(Optional)'}
+                                        </label>
+                                        <select name="household" value={formData.household || ''} onChange={handleChange} className={inputClass}>
+                                            <option value="">-- No Household --</option>
+                                            {sortedHouseholds.map(h => (
+                                                <option key={h.id} value={h.id}>HH-{String(h.id).padStart(5, '0')} &mdash; {h.address}</option>
+                                            ))}
+                                        </select>
+                                    </div>
+                                    <div>
+                                        <label className={labelClass}>Relationship to Head</label>
+                                        <select name="relationship_to_head" value={formData.relationship_to_head} onChange={handleChange} className={inputClass}>
+                                            {RELATIONSHIP_OPTIONS.map(opt => (
+                                                <option key={opt.value} value={opt.value}>{opt.label}</option>
+                                            ))}
+                                        </select>
+                                    </div>
+                                    <div className="md:col-span-3">
+                                        <label className={labelClass}>Resident Address / Household Notes</label>
+                                        <input type="text" name="household_notes" value={formData.household_notes || ''} onChange={handleChange} placeholder="Submitted street / house address or head of household reference" className={inputClass} />
+                                    </div>
+                                </div>
 
-                        <h3 className={sectionHeaderClass}>Sector / Vulnerability Group</h3>
-                        <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-3 sm:gap-4 bg-gray-50 p-3.5 sm:p-4 rounded-lg border border-gray-200">
-                            {WELFARE_SECTOR_OPTIONS.map(([field, label]) => (
-                                <label key={field} className="flex items-center gap-2 cursor-pointer">
-                                    <input
-                                        type="checkbox"
-                                        name={field}
-                                        checked={Boolean(formData[field as keyof ResidentProperties])}
-                                        onChange={handleChange}
-                                        disabled={isViewOnly}
-                                        className="w-4 h-4 text-green-600 rounded"
-                                    />
-                                    <span className="text-sm font-medium text-gray-700">{label}</span>
-                                </label>
-                            ))}
-                        </div>
+                                <h3 className={sectionHeaderClass}>Sector / Vulnerability Group</h3>
+                                <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-3 sm:gap-4 bg-gray-50 p-3.5 sm:p-4 rounded-lg border border-gray-200">
+                                    {WELFARE_SECTOR_OPTIONS.map(([field, label]) => (
+                                        <label key={field} className="flex items-center gap-2 cursor-pointer">
+                                            <input
+                                                type="checkbox"
+                                                name={field}
+                                                checked={Boolean(formData[field as keyof ResidentProperties])}
+                                                onChange={handleChange}
+                                                className="w-4 h-4 text-green-600 rounded"
+                                            />
+                                            <span className="text-sm font-medium text-gray-700">{label}</span>
+                                        </label>
+                                    ))}
+                                </div>
+                            </>
+                        )}
 
                     </form>
                 </div>
@@ -822,6 +981,18 @@ export default function ResidentModal({
                     <button type="button" onClick={onClose} className="px-4 py-2 text-sm font-medium text-gray-700 bg-white border border-gray-300 rounded-md hover:bg-gray-50">
                         {isViewOnly ? 'Close' : 'Cancel'}
                     </button>
+                    {isViewOnly && isAdmin && (
+                        <button
+                            type="button"
+                            onClick={() => {
+                                setActiveMode('edit');
+                                onSwitchToEdit?.();
+                            }}
+                            className="px-5 py-2 text-sm font-bold text-white bg-green-600 rounded-md hover:bg-green-700 shadow-sm"
+                        >
+                            Edit Record
+                        </button>
+                    )}
                     {!isViewOnly && (
                         <button type="submit" form="resident-form" className="px-5 py-2 text-sm font-bold text-white bg-green-600 rounded-md hover:bg-green-700 shadow-sm">
                             Save Changes

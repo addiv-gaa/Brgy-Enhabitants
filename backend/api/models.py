@@ -1,3 +1,4 @@
+import uuid
 from django.contrib.gis.db import models
 from django.contrib.auth.models import User
 from django.conf import settings
@@ -509,6 +510,7 @@ class OfficialCommitteeMembership(models.Model):
     order = models.IntegerField(default=1)
     position = models.CharField(max_length=100, blank=True, default='')
     created_at = models.DateTimeField(auto_now_add=True)
+    history = HistoricalRecords()
 
     class Meta:
         unique_together = ('official', 'tab')
@@ -544,6 +546,7 @@ class DemographicSnapshot(models.Model):
 
     purok_data = models.JSONField(default=dict)
     created_at = models.DateTimeField(auto_now_add=True)
+    history = HistoricalRecords()
 
     class Meta:
         ordering = ['-snapshot_date']
@@ -594,6 +597,7 @@ class ResidentAttachment(models.Model):
         related_name='uploaded_resident_attachments',
     )
     created_at = models.DateTimeField(auto_now_add=True)
+    history = HistoricalRecords()
 
     class Meta:
         ordering = ['id']
@@ -657,3 +661,59 @@ class Notification(models.Model):
 
     def __str__(self):
         return f"Notification #{self.id} -> {self.recipient_id} [{self.category}]"
+
+
+class PendingRegistration(models.Model):
+    """Stores unverified resident signups outside auth_user until email OTP succeeds."""
+    token = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
+    email = models.EmailField(unique=True)
+    username = models.CharField(max_length=150)
+    display_name = models.CharField(max_length=100, blank=True, default='')
+    password_hash = models.CharField(max_length=255)
+    expires_at = models.DateTimeField()
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def __str__(self):
+        return f"PendingRegistration <{self.email}> ({self.username})"
+
+
+class EmailOTPChallenge(models.Model):
+    """Purpose-scoped, opaque-token OTP challenges with CSPRNG hashes and cooldown tracking."""
+    PURPOSE_CHOICES = [
+        ('registration', 'Registration'),
+        ('password_reset', 'Password Reset'),
+        ('email_change', 'Email Change'),
+    ]
+
+    challenge_id = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
+    purpose = models.CharField(max_length=24, choices=PURPOSE_CHOICES)
+    target_email = models.EmailField(db_index=True)
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name='otp_challenges',
+    )
+    pending_registration = models.ForeignKey(
+        PendingRegistration,
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name='otp_challenges',
+    )
+    code_hash = models.CharField(max_length=128)
+    attempts = models.PositiveSmallIntegerField(default=0)
+    is_consumed = models.BooleanField(default=False)
+    is_invalidated = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+    expires_at = models.DateTimeField()
+
+    class Meta:
+        indexes = [
+            models.Index(fields=['purpose', 'target_email', '-created_at'], name='otp_purpose_email_idx'),
+        ]
+
+    def __str__(self):
+        return f"OTPChallenge [{self.purpose}] -> {self.target_email}"

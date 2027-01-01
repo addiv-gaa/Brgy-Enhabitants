@@ -32,6 +32,8 @@ const PageHeader = ({ toggleSidebar }: { toggleSidebar?: () => void }) => {
     const matchedItem = allMenuItems.find(item => item.path === currentPath);
     if (matchedItem) {
         currentTitle = matchedItem.label;
+    } else if (currentPath.startsWith('/unauthorized')) {
+        currentTitle = "Access Denied";
     } else if (currentPath.includes('/profile')) {
         currentTitle = "My Profile";
     }

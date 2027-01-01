@@ -8,10 +8,11 @@ import PasswordInput from "./PasswordInput";
 import {
     DISPLAY_NAME_MAX_LENGTH,
     DISPLAY_NAME_MIN_LENGTH,
+    PASSWORD_MIN_LENGTH,
     USERNAME_MAX_LENGTH,
     USERNAME_MIN_LENGTH,
     validateDisplayNameInput,
-    validatePasswordNotUsername,
+    validatePasswordStrength,
     validateUsernameInput,
 } from "../utils/identityValidation";
 
@@ -33,19 +34,22 @@ function Form({ route, method }: FormProps) {
     const [displayName, setDisplayName] = useState("");
     const [email, setEmail] = useState("");
     const [password, setPassword] = useState("");
+    const [confirmPassword, setConfirmPassword] = useState("");
 
     // OTP State for Registration Flow
     const [step, setStep] = useState<'form' | 'verify' | 'forgot_email' | 'forgot_verify'>('form');
-    const [userId, setUserId] = useState<number | null>(null);
+    const [challengeToken, setChallengeToken] = useState<string | null>(null);
+    const [maskedEmail, setMaskedEmail] = useState("");
     const [otp, setOtp] = useState("");
     const [otpMessage, setOtpMessage] = useState("");
-    
+
     // Modal Overlay State
     const [dialogModal, setDialogModal] = useState<DialogModalState | null>(null);
 
     // Resend Timer State
     const [countdown, setCountdown] = useState(60);
     const [canResend, setCanResend] = useState(false);
+    const [resending, setResending] = useState(false);
 
     const [loading, setLoading] = useState(false);
     const navigate = useNavigate();
@@ -53,46 +57,47 @@ function Form({ route, method }: FormProps) {
 
     const name = method === "login" ? "Login" : "Register";
 
-    // NEW: Check Session Storage on mount to prevent state loss on refresh
     useEffect(() => {
         if (method === "register") {
-            const savedUserId = sessionStorage.getItem("registrationUserId");
-            if (savedUserId) {
-                setUserId(Number(savedUserId));
+            const savedToken = sessionStorage.getItem("registrationChallengeToken");
+            const savedMaskedEmail = sessionStorage.getItem("registrationMaskedEmail") || "";
+            if (savedToken) {
+                setChallengeToken(savedToken);
+                setMaskedEmail(savedMaskedEmail);
                 setStep("verify");
-                setOtpMessage("Session restored. Please enter your code.");
+                setOtpMessage("Session restored. Please enter the 6-digit verification code sent to your email.");
             }
         }
     }, [method]);
 
-    // Handle the countdown timer
     useEffect(() => {
-        let timer: any;
-        if (step === 'verify' && countdown > 0) {
-            timer = setTimeout(() => setCountdown(countdown - 1), 1000);
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        if ((step === 'verify' || step === 'forgot_verify') && countdown > 0) {
+            timer = setTimeout(() => setCountdown((prev) => prev - 1), 1000);
         } else if (countdown === 0) {
             setCanResend(true);
         }
-        return () => clearTimeout(timer);
+        return () => {
+            if (timer) clearTimeout(timer);
+        };
     }, [countdown, step]);
 
-
     const [newPassword, setNewPassword] = useState("");
+    const [confirmNewPassword, setConfirmNewPassword] = useState("");
 
     const handleForgotEmailSubmit = async (e: React.FormEvent) => {
         e.preventDefault();
         setLoading(true);
         try {
-            const res = await api.post('/api/auth/forgot-password/', { email });
-            if (res.data?.user_id) setUserId(res.data.user_id);
+            const res = await api.post('/api/auth/forgot-password/', { email: email.trim() });
             setStep("forgot_verify");
             setOtpMessage(res.data.message);
-            setCountdown(60);
+            setCountdown(res.data?.resend_after ?? 60);
             setCanResend(false);
         } catch (error: any) {
             setDialogModal({
                 title: "Unable to Send OTP",
-                message: error.response?.data?.error || "Error sending recovery OTP. Please try again.",
+                message: extractApiError(error, "Error sending recovery OTP. Please try again."),
                 type: "error"
             });
         } finally {
@@ -100,11 +105,53 @@ function Form({ route, method }: FormProps) {
         }
     };
 
+    const handleResendForgotOtp = async () => {
+        if (!canResend || resending || loading) return;
+        setResending(true);
+        try {
+            const res = await api.post('/api/auth/forgot-password/', { email: email.trim() });
+            setOtpMessage(res.data?.message || "If an account exists with this email, a new OTP has been sent.");
+            setCountdown(res.data?.resend_after ?? 60);
+            setCanResend(false);
+        } catch (error: any) {
+            setDialogModal({
+                title: "Resend Failed",
+                message: extractApiError(error, "Please wait before requesting another reset code."),
+                type: "warning",
+            });
+        } finally {
+            setResending(false);
+        }
+    };
+
     const handleForgotVerifySubmit = async (e: React.FormEvent) => {
         e.preventDefault();
+        const pwdErr = validatePasswordStrength(newPassword);
+        if (pwdErr) {
+            setDialogModal({
+                title: "Weak Password",
+                message: pwdErr,
+                type: "warning",
+                confirmText: "OK",
+            });
+            return;
+        }
+        if (newPassword !== confirmNewPassword) {
+            setDialogModal({
+                title: "Passwords Do Not Match",
+                message: "Please make sure your new password and confirmation match.",
+                type: "warning",
+                confirmText: "OK",
+            });
+            return;
+        }
         setLoading(true);
         try {
-            const res = await api.post('/api/auth/reset-password/', { email, user_id: userId, otp, new_password: newPassword });
+            const res = await api.post('/api/auth/reset-password/', {
+                email: email.trim(),
+                otp: otp.trim(),
+                new_password: newPassword,
+            });
             const recoveredUsername = res.data?.username || "";
             setDialogModal({
                 title: "Password Changed Successfully",
@@ -116,6 +163,7 @@ function Form({ route, method }: FormProps) {
                     setPassword("");
                     setOtp("");
                     setNewPassword("");
+                    setConfirmNewPassword("");
                     setOtpMessage("");
                     if (recoveredUsername) {
                         setUsername(recoveredUsername);
@@ -125,7 +173,7 @@ function Form({ route, method }: FormProps) {
         } catch (error: any) {
             setDialogModal({
                 title: "Reset Failed",
-                message: error.response?.data?.error || "Invalid OTP code or password reset failed.",
+                message: extractApiError(error, "Invalid OTP code or password reset failed."),
                 type: "error"
             });
         } finally {
@@ -157,20 +205,20 @@ function Form({ route, method }: FormProps) {
                 });
                 return;
             }
-            if (password.length < 6) {
+            const pwdErr = validatePasswordStrength(password, usernameCheck.value);
+            if (pwdErr) {
                 setDialogModal({
                     title: "Weak Password",
-                    message: "Password must be at least 6 characters long.",
+                    message: pwdErr,
                     type: "warning",
                     confirmText: "OK",
                 });
                 return;
             }
-            const pwdErr = validatePasswordNotUsername(usernameCheck.value, password);
-            if (pwdErr) {
+            if (password !== confirmPassword) {
                 setDialogModal({
-                    title: "Weak Password",
-                    message: pwdErr,
+                    title: "Passwords Do Not Match",
+                    message: "Password and Confirm Password must match.",
                     type: "warning",
                     confirmText: "OK",
                 });
@@ -206,10 +254,10 @@ function Form({ route, method }: FormProps) {
                     throw new Error("Unable to reach the registration API properly. Please verify the Django server is running.");
                 }
 
-                const newUserId = res.data.user_id || res.data.id;
+                const token = res.data.challenge_token;
 
-                if (newUserId === undefined) {
-                    // Existing verified email returns an anti-enumeration 200 message without user_id
+                if (!token) {
+                    // Existing verified email returns an anti-enumeration 200 message without challenge_token
                     setDialogModal({
                         title: "Account Notice",
                         message: `${res.data.message || "If this email is not yet registered, a verification code has been sent."} If you already verified this email address previously, please sign in instead.`,
@@ -220,16 +268,19 @@ function Form({ route, method }: FormProps) {
                     return;
                 }
 
-                setUserId(newUserId);
-                sessionStorage.setItem("registrationUserId", String(newUserId));
+                const respMasked = res.data.masked_email || email.trim();
+                setChallengeToken(token);
+                setMaskedEmail(respMasked);
+                sessionStorage.setItem("registrationChallengeToken", String(token));
+                sessionStorage.setItem("registrationMaskedEmail", respMasked);
 
+                setOtp("");
                 setStep('verify');
                 setOtpMessage("Verification code sent! Please check your email inbox (and Spam/Junk folder).");
-                setCountdown(60);
+                setCountdown(res.data?.resend_after ?? 60);
                 setCanResend(false);
             }
         } catch (error: any) {
-            // Explicitly handle 401 as 'Invalid Credentials' and 429 as lockout with custom center modal
             if (error.response?.status === 401) {
                 setDialogModal({
                     title: "Invalid Credentials",
@@ -239,8 +290,8 @@ function Form({ route, method }: FormProps) {
                 });
             } else if (error.response?.status === 429) {
                 setDialogModal({
-                    title: "Account Temporarily Locked",
-                    message: error.response?.data?.detail || "Account locked: 5 consecutive failed login attempts. Please try again after 15 minutes.",
+                    title: "Please Wait",
+                    message: extractApiError(error, "Too many attempts. Please wait and try again."),
                     type: "warning",
                     confirmText: "I Understand"
                 });
@@ -257,16 +308,34 @@ function Form({ route, method }: FormProps) {
         }
     };
 
+    const handleBackToRegisterForm = () => {
+        sessionStorage.removeItem("registrationChallengeToken");
+        sessionStorage.removeItem("registrationMaskedEmail");
+        setChallengeToken(null);
+        setMaskedEmail("");
+        setOtp("");
+        setOtpMessage("");
+        setStep("form");
+    };
+
     const handleVerifyOtp = async (e: React.FormEvent) => {
         e.preventDefault();
+        if (!challengeToken) {
+            handleBackToRegisterForm();
+            return;
+        }
         setLoading(true);
 
         try {
-            const res = await api.post('/api/auth/verify-otp/', { user_id: userId, otp });
+            const res = await api.post('/api/auth/verify-otp/', {
+                challenge_token: challengeToken,
+                otp: otp.trim(),
+            });
             if (res.status === 200) {
-                // NEW: Clear the sessionStorage upon successful verification
-                sessionStorage.removeItem("registrationUserId");
-                
+                sessionStorage.removeItem("registrationChallengeToken");
+                sessionStorage.removeItem("registrationMaskedEmail");
+                setChallengeToken(null);
+
                 setDialogModal({
                     title: "Account Verified!",
                     message: "Your account has been verified successfully. Please sign in to proceed.",
@@ -278,35 +347,57 @@ function Form({ route, method }: FormProps) {
                 });
             }
         } catch (error: any) {
-            setDialogModal({
-                title: "Verification Failed",
-                message: error.response?.data?.error || "Invalid OTP code. Please check and try again.",
-                type: "error"
-            });
+            const statusCode = error.response?.status;
+            if (statusCode === 404) {
+                setDialogModal({
+                    title: "Session Expired",
+                    message: extractApiError(error, "This verification session expired. Please register again."),
+                    type: "warning",
+                    confirmText: "Back to Registration",
+                    onConfirm: handleBackToRegisterForm,
+                });
+            } else {
+                setDialogModal({
+                    title: "Verification Failed",
+                    message: extractApiError(error, "Invalid OTP code. Please check and try again."),
+                    type: "error"
+                });
+            }
         } finally {
             setLoading(false);
         }
     };
 
     const handleResendOtp = async () => {
-        if (!canResend) return;
-        
+        if (!canResend || resending || loading || !challengeToken) return;
+
+        setResending(true);
         try {
             setOtpMessage("Sending new code...");
-            const res = await api.post('/api/auth/resend-otp/', { user_id: userId });
+            const res = await api.post('/api/auth/resend-otp/', { challenge_token: challengeToken });
             if (res.status === 200) {
-                setOtpMessage("A new verification code has been sent!");
-                setCountdown(60); 
+                if (res.data?.challenge_token) {
+                    setChallengeToken(res.data.challenge_token);
+                    sessionStorage.setItem("registrationChallengeToken", String(res.data.challenge_token));
+                }
+                if (res.data?.masked_email) {
+                    setMaskedEmail(res.data.masked_email);
+                    sessionStorage.setItem("registrationMaskedEmail", res.data.masked_email);
+                }
+                setOtpMessage("A new verification code has been sent! Older codes from the previous email remain valid briefly if still in transit.");
+                setCountdown(res.data?.resend_after ?? 60);
                 setCanResend(false);
             }
         } catch (error: any) {
             setDialogModal({
                 title: "Resend Failed",
-                message: error.response?.data?.error || "Failed to resend OTP. Please try again.",
+                message: extractApiError(error, "Failed to resend OTP. Please try again."),
                 type: "error",
                 confirmText: "OK",
             });
             setOtpMessage("Failed to send new code.");
+        } finally {
+            setResending(false);
         }
     };
 
@@ -342,21 +433,58 @@ function Form({ route, method }: FormProps) {
                     </form>
                 ) : step === 'forgot_verify' ? (
                     <form onSubmit={handleForgotVerifySubmit} className="space-y-6">
-                        {otpMessage && <div className="p-3 text-sm text-blue-800 bg-blue-50 rounded-lg">{otpMessage}</div>}
+                        {otpMessage && (
+                            <div className="p-3 text-sm text-blue-800 bg-blue-50 rounded-lg space-y-1">
+                                <p>{otpMessage}</p>
+                                <p className="text-xs text-blue-700/90">
+                                    If no code arrives within 2–3 minutes, check Spam/Junk or verify that you entered the exact email registered with your account.
+                                </p>
+                            </div>
+                        )}
                         <div>
-                            <label className="block text-sm/6 font-medium text-black">Enter 6-digit OTP</label>
+                            <label htmlFor="forgot-otp" className="block text-sm/6 font-medium text-black">Enter 6-digit OTP</label>
                             <div className="mt-2">
-                                <input type="text" required value={otp} onChange={(e) => setOtp(e.target.value)} maxLength={6} className="block w-full rounded-md bg-white px-3 py-1.5 text-base text-black outline-1 -outline-offset-1 outline-gray-300 focus:outline-2 focus:-outline-offset-2 focus:outline-green-600 sm:text-sm/6 text-center tracking-widest font-mono" />
+                                <input
+                                    id="forgot-otp"
+                                    type="text"
+                                    inputMode="numeric"
+                                    pattern="[0-9]{6}"
+                                    autoComplete="one-time-code"
+                                    required
+                                    value={otp}
+                                    onChange={(e) => setOtp(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                                    maxLength={6}
+                                    placeholder="123456"
+                                    className="block w-full rounded-md bg-white px-3 py-1.5 text-base text-black outline-1 -outline-offset-1 outline-gray-300 focus:outline-2 focus:-outline-offset-2 focus:outline-green-600 sm:text-sm/6 text-center tracking-widest tabular-nums font-semibold"
+                                />
                             </div>
                         </div>
                         <div>
-                            <label className="block text-sm/6 font-medium text-black">New Password</label>
+                            <label htmlFor="forgot-new-password" className="block text-sm/6 font-medium text-black">New Password</label>
                             <div className="mt-2">
                                 <PasswordInput
+                                    id="forgot-new-password"
                                     key="forgot-new-password"
                                     required
+                                    minLength={PASSWORD_MIN_LENGTH}
                                     value={newPassword}
                                     onChange={(e) => setNewPassword(e.target.value)}
+                                    autoComplete="new-password"
+                                    className="block w-full rounded-md bg-white px-3 py-1.5 text-base text-black outline-1 -outline-offset-1 outline-gray-300 focus:outline-2 focus:-outline-offset-2 focus:outline-green-600 sm:text-sm/6"
+                                />
+                            </div>
+                            <p className="mt-1 text-xs text-gray-500">Min. 8 chars with uppercase, lowercase, number, and symbol.</p>
+                        </div>
+                        <div>
+                            <label htmlFor="forgot-confirm-password" className="block text-sm/6 font-medium text-black">Confirm New Password</label>
+                            <div className="mt-2">
+                                <PasswordInput
+                                    id="forgot-confirm-password"
+                                    key="forgot-confirm-password"
+                                    required
+                                    minLength={PASSWORD_MIN_LENGTH}
+                                    value={confirmNewPassword}
+                                    onChange={(e) => setConfirmNewPassword(e.target.value)}
                                     autoComplete="new-password"
                                     className="block w-full rounded-md bg-white px-3 py-1.5 text-base text-black outline-1 -outline-offset-1 outline-gray-300 focus:outline-2 focus:-outline-offset-2 focus:outline-green-600 sm:text-sm/6"
                                 />
@@ -367,7 +495,21 @@ function Form({ route, method }: FormProps) {
                                 {loading ? "Resetting..." : "Reset Password"}
                             </button>
                         </div>
-                        <p className="text-center text-sm text-gray-500 mt-4"><span onClick={() => { setStep('form'); setOtpMessage(''); }} className="font-semibold text-green-500 hover:text-green-400 cursor-pointer">Cancel</span></p>
+                        <div className="text-center text-sm text-gray-600">
+                            {canResend ? (
+                                <button
+                                    type="button"
+                                    disabled={resending || loading}
+                                    onClick={handleResendForgotOtp}
+                                    className="font-semibold text-green-600 hover:text-green-500 disabled:opacity-50 cursor-pointer"
+                                >
+                                    {resending ? "Sending..." : "Resend Reset Code"}
+                                </button>
+                            ) : (
+                                <span className="text-gray-400">Resend available in {countdown}s</span>
+                            )}
+                        </div>
+                        <p className="text-center text-sm text-gray-500 mt-4"><span onClick={() => { setStep('form'); setOtp(''); setNewPassword(''); setConfirmNewPassword(''); setOtpMessage(''); }} className="font-semibold text-green-500 hover:text-green-400 cursor-pointer">Cancel</span></p>
                     </form>
                 ) : step === 'form' ? (
                     <form onSubmit={handleSubmit} className="space-y-6">
@@ -438,13 +580,35 @@ function Form({ route, method }: FormProps) {
                                     id="password"
                                     name="password"
                                     required
+                                    minLength={method === "register" ? PASSWORD_MIN_LENGTH : undefined}
                                     autoComplete={method === "login" ? "current-password" : "new-password"}
                                     value={password}
                                     onChange={(e) => setPassword(e.target.value)}
                                     className="block w-full rounded-md bg-white px-3 py-1.5 text-base text-black outline-1 -outline-offset-1 outline-gray-300 focus:outline-2 focus:-outline-offset-2 focus:outline-green-600 sm:text-sm/6"
                                 />
                             </div>
+                            {method === "register" && (
+                                <p className="mt-1 text-xs text-gray-500">Min. 8 chars with uppercase, lowercase, number, and symbol.</p>
+                            )}
                         </div>
+
+                        {method === "register" && (
+                            <div>
+                                <label htmlFor="confirm_password" className="block text-sm/6 font-medium text-black">Confirm Password</label>
+                                <div className="mt-2">
+                                    <PasswordInput
+                                        id="confirm_password"
+                                        name="confirm_password"
+                                        required
+                                        minLength={PASSWORD_MIN_LENGTH}
+                                        autoComplete="new-password"
+                                        value={confirmPassword}
+                                        onChange={(e) => setConfirmPassword(e.target.value)}
+                                        className="block w-full rounded-md bg-white px-3 py-1.5 text-base text-black outline-1 -outline-offset-1 outline-gray-300 focus:outline-2 focus:-outline-offset-2 focus:outline-green-600 sm:text-sm/6"
+                                    />
+                                </div>
+                            </div>
+                        )}
 
                         {/* SUBMIT BUTTON */}
                         <div>
@@ -472,30 +636,61 @@ function Form({ route, method }: FormProps) {
                     </form>
                 ) : (
                     /* OTP VERIFICATION STEP */
-                    <form onSubmit={handleVerifyOtp} className="space-y-6">
+                    <form onSubmit={handleVerifyOtp} className="space-y-5">
+                        {maskedEmail && (
+                            <div className="rounded-lg bg-emerald-50 border border-emerald-200 px-3.5 py-2.5 text-xs text-emerald-900 text-center">
+                                Verification code sent to <span className="font-semibold">{maskedEmail}</span>
+                            </div>
+                        )}
                         <div>
-                            <label className="block text-sm/6 font-medium text-black mb-1">Enter 6-Digit OTP Code</label>
-                            <input type="text" maxLength={6} required value={otp} onChange={(e) => setOtp(e.target.value)} placeholder="123456" className="block w-full rounded-md bg-white px-3 py-2 text-center tracking-widest text-lg font-bold text-black outline-1 outline-gray-300 focus:outline-2 focus:outline-green-600" />
+                            <label htmlFor="register-otp" className="block text-sm/6 font-medium text-black mb-1">Enter 6-Digit OTP Code</label>
+                            <input
+                                id="register-otp"
+                                type="text"
+                                inputMode="numeric"
+                                pattern="[0-9]{6}"
+                                autoComplete="one-time-code"
+                                maxLength={6}
+                                required
+                                value={otp}
+                                onChange={(e) => setOtp(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                                placeholder="123456"
+                                className="block w-full rounded-md bg-white px-3 py-2 text-center tracking-widest tabular-nums text-lg font-bold text-black outline-1 outline-gray-300 focus:outline-2 focus:outline-green-600"
+                            />
                         </div>
                         <div>
-                            <button type="submit" disabled={loading} className="flex w-full justify-center rounded-md bg-green-600 px-3 py-1.5 text-sm/6 font-semibold text-white hover:bg-green-500 disabled:opacity-50">
+                            <button type="submit" disabled={loading || otp.length < 6} className="flex w-full justify-center rounded-md bg-green-600 px-3 py-2 text-sm/6 font-semibold text-white hover:bg-green-500 disabled:opacity-50 cursor-pointer">
                                 {loading ? "Verifying..." : "Verify OTP Code"}
                             </button>
                         </div>
-                        
+
                         {/* RESEND OTP BUTTON */}
-                        <div className="text-center mt-4">
+                        <div className="text-center space-y-2 pt-1">
                             <p className="text-sm text-gray-600">
                                 Didn't receive the code?{" "}
                                 {canResend ? (
-                                    <span onClick={handleResendOtp} className="font-semibold text-green-600 hover:text-green-500 cursor-pointer">
-                                        Resend OTP
-                                    </span>
+                                    <button
+                                        type="button"
+                                        disabled={resending || loading}
+                                        onClick={handleResendOtp}
+                                        className="font-semibold text-green-600 hover:text-green-500 disabled:opacity-50 cursor-pointer"
+                                    >
+                                        {resending ? "Sending..." : "Resend OTP"}
+                                    </button>
                                 ) : (
                                     <span className="text-gray-400 cursor-not-allowed">
                                         Resend in {countdown}s
                                     </span>
                                 )}
+                            </p>
+                            <p>
+                                <button
+                                    type="button"
+                                    onClick={handleBackToRegisterForm}
+                                    className="text-xs font-semibold text-gray-500 hover:text-gray-800 underline underline-offset-2 cursor-pointer"
+                                >
+                                    Back / Change Email
+                                </button>
                             </p>
                         </div>
                     </form>

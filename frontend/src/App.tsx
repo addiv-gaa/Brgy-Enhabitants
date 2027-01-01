@@ -1,5 +1,5 @@
-import { useContext, useEffect } from "react"
-import { BrowserRouter, Routes, Route, Navigate, useLocation, useNavigate } from "react-router-dom"
+import { useContext, useEffect, useRef } from "react"
+import { BrowserRouter, Routes, Route, useLocation, useNavigate } from "react-router-dom"
 import DashboardLayout from "./components/DashboardLayout"
 import Login from "./pages/Login"
 import Register from "./pages/Register"
@@ -47,20 +47,60 @@ function Logout() {
 
 function RegisterAndLogout() {
   const auth = useContext(AuthContext);
-  
+  const didRunRef = useRef(false);
+
   useEffect(() => {
-    const doLogout = async () => {
-      if (auth) {
+    if (didRunRef.current) return;
+    didRunRef.current = true;
+    const clearActiveSession = async () => {
+      if (auth?.user) {
         await auth.logout();
       }
       localStorage.removeItem('access_token');
       localStorage.removeItem('refresh_token');
-      sessionStorage.clear();
+      sessionStorage.removeItem('access_token');
+      sessionStorage.removeItem('refresh_token');
     };
-    doLogout();
+    clearActiveSession();
   }, [auth]);
 
   return <Register />;
+}
+
+function UnauthorizedPage() {
+  const navigate = useNavigate();
+
+  return (
+    <div className="min-h-[75dvh] flex items-center justify-center p-6">
+      <div className="max-w-md w-full bg-white border border-red-200 rounded-2xl shadow-sm p-8 text-center space-y-4">
+        <div className="w-12 h-12 rounded-full bg-red-50 text-red-600 flex items-center justify-center mx-auto font-bold text-lg border border-red-100">
+          403
+        </div>
+        <div className="space-y-1.5">
+          <h2 className="text-xl font-bold text-gray-900">Access Denied</h2>
+          <p className="text-sm text-gray-600">
+            You do not have permission to view this page with your current role.
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
+          <button
+            type="button"
+            onClick={() => navigate('/')}
+            className="px-4 py-2 rounded-lg bg-green-600 text-white text-sm font-semibold hover:bg-green-700 transition-colors cursor-pointer"
+          >
+            Back to Home
+          </button>
+          <button
+            type="button"
+            onClick={() => navigate('/profile')}
+            className="px-4 py-2 rounded-lg bg-gray-100 text-gray-700 text-sm font-semibold hover:bg-gray-200 transition-colors cursor-pointer"
+          >
+            My Profile
+          </button>
+        </div>
+      </div>
+    </div>
+  );
 }
 
 // Global Maintenance Mode Guard Wrapper
@@ -137,7 +177,7 @@ function App() {
             <Route path="/resident/schedule" element={<ResidentSchedulePage />} /> {/* Barangay Calendar */}
 
             {/* Catch-all for 404 Not Found / Unauthorized */}
-            <Route path="/unauthorized" element={<div className="h-screen flex items-center justify-center text-red-500 font-bold text-2xl">403 - Unauthorized Access</div>} />
+            <Route path="/unauthorized" element={<UnauthorizedPage />} />
             <Route path="*" element={<NotFound />} />
 
 

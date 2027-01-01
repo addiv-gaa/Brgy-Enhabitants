@@ -1,6 +1,6 @@
 import React, { useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { Check, Copy, UserCheck } from 'lucide-react';
+import { Check, Copy, Lock, Mail, UserCheck } from 'lucide-react';
 import api from '../api';
 import { AuthContext } from '../components/AuthContext';
 import DialogModal, { type DialogModalProps } from '../components/DialogModal';
@@ -8,6 +8,7 @@ import HouseholdMemberModal, {
     type HouseholdMemberSubmission,
     type MemberModalActionKind,
 } from '../components/HouseholdMemberModal';
+import PasswordInput from '../components/PasswordInput';
 import PhoneCountryInput from '../components/PhoneCountryInput';
 import { ProtectedAttachmentGallery } from '../components/ProtectedImage';
 import ResidentAttachmentsUploader from '../components/ResidentAttachmentsUploader';
@@ -19,7 +20,13 @@ import {
     normalizeFormPurok,
 } from '../utils/alleyHelpers';
 import { extractApiError } from '../utils/errorHelpers';
-import { DISPLAY_NAME_MAX_LENGTH, DISPLAY_NAME_MIN_LENGTH, validateDisplayNameInput } from '../utils/identityValidation';
+import {
+    DISPLAY_NAME_MAX_LENGTH,
+    DISPLAY_NAME_MIN_LENGTH,
+    PASSWORD_MIN_LENGTH,
+    validateDisplayNameInput,
+    validatePasswordStrength,
+} from '../utils/identityValidation';
 import { extractPrimaryRole, isStaffOrAdminRole } from '../utils/menuConfig';
 import { validateContactNumber } from '../utils/phoneHelpers';
 import {
@@ -36,6 +43,8 @@ import {
     getLocalTodayIso,
     hasIdentityFieldsChanged,
     mergePendingUpdatesIntoFields,
+    validateAgeConstrainedFields,
+    validatePortalAdultBirthDate,
     type ResidentAttachmentItem,
 } from '../utils/residentOptions';
 import { sortByLabelNaturally } from '../utils/sortHelpers';
@@ -292,6 +301,19 @@ export default function Profile() {
     );
     const [savingAccountName, setSavingAccountName] = useState(false);
 
+    // Account Security: Change Password & Change Login Email
+    const [showSecurityPanel, setShowSecurityPanel] = useState(false);
+    const [pwdForm, setPwdForm] = useState({ currentPassword: '', newPassword: '', confirmPassword: '' });
+    const [savingPassword, setSavingPassword] = useState(false);
+
+    const [emailCurrentPassword, setEmailCurrentPassword] = useState('');
+    const [newLoginEmail, setNewLoginEmail] = useState('');
+    const [emailChallengeToken, setEmailChallengeToken] = useState<string | null>(null);
+    const [maskedTargetEmail, setMaskedTargetEmail] = useState('');
+    const [emailOtp, setEmailOtp] = useState('');
+    const [emailOtpCooldown, setEmailOtpCooldown] = useState(0);
+    const [savingEmail, setSavingEmail] = useState(false);
+
     const [profile, setProfile] = useState<UserProfileResponse | null>(null);
     const [loading, setLoading] = useState(true);
     const [submitting, setSubmitting] = useState(false);
@@ -387,6 +409,155 @@ export default function Profile() {
     useEffect(() => {
         setAccountDisplayName(auth?.user?.custom_display_name ?? auth?.user?.display_name ?? '');
     }, [auth?.user?.custom_display_name, auth?.user?.display_name]);
+
+    useEffect(() => {
+        if (emailOtpCooldown <= 0) return;
+        const timer = window.setTimeout(() => setEmailOtpCooldown((prev) => Math.max(0, prev - 1)), 1000);
+        return () => window.clearTimeout(timer);
+    }, [emailOtpCooldown]);
+
+    const handleChangePassword = async (e: React.FormEvent) => {
+        e.preventDefault();
+        if (!pwdForm.currentPassword) {
+            setDialog({ isOpen: true, variant: 'warning', title: 'Current Password Required', message: 'Please enter your current password.' });
+            return;
+        }
+        const pwdErr = validatePasswordStrength(pwdForm.newPassword, auth?.user?.username);
+        if (pwdErr) {
+            setDialog({ isOpen: true, variant: 'warning', title: 'Weak New Password', message: pwdErr });
+            return;
+        }
+        if (pwdForm.newPassword !== pwdForm.confirmPassword) {
+            setDialog({ isOpen: true, variant: 'warning', title: 'Passwords Do Not Match', message: 'New password and confirmation must match.' });
+            return;
+        }
+        setSavingPassword(true);
+        try {
+            await api.post('/api/auth/change-password/', {
+                current_password: pwdForm.currentPassword,
+                new_password: pwdForm.newPassword,
+                confirm_password: pwdForm.confirmPassword,
+            });
+            setPwdForm({ currentPassword: '', newPassword: '', confirmPassword: '' });
+            setDialog({
+                isOpen: true,
+                variant: 'success',
+                title: 'Password Updated',
+                message: 'Your account password has been changed successfully.',
+            });
+        } catch (err: unknown) {
+            setDialog({
+                isOpen: true,
+                variant: 'error',
+                title: 'Password Change Failed',
+                message: extractApiError(err, 'Unable to change your password. Please verify your current password.'),
+            });
+        } finally {
+            setSavingPassword(false);
+        }
+    };
+
+    const handleRequestEmailChange = async (e: React.FormEvent) => {
+        e.preventDefault();
+        if (!emailCurrentPassword || !newLoginEmail.trim()) {
+            setDialog({
+                isOpen: true,
+                variant: 'warning',
+                title: 'Missing Information',
+                message: 'Please enter your current password and new email address.',
+            });
+            return;
+        }
+        setSavingEmail(true);
+        try {
+            const res = await api.post('/api/auth/change-email/request/', {
+                current_password: emailCurrentPassword,
+                new_email: newLoginEmail.trim(),
+            });
+            setEmailChallengeToken(res.data.challenge_token);
+            setMaskedTargetEmail(res.data.masked_email || newLoginEmail.trim());
+            setEmailOtp('');
+            setEmailOtpCooldown(res.data?.resend_after ?? 60);
+            setDialog({
+                isOpen: true,
+                variant: 'success',
+                title: 'Verification Code Sent',
+                message: `We sent a 6-digit verification code to ${res.data.masked_email || newLoginEmail.trim()}. Enter it below to complete your login email update.`,
+            });
+        } catch (err: unknown) {
+            setDialog({
+                isOpen: true,
+                variant: 'error',
+                title: 'Email Change Request Failed',
+                message: extractApiError(err, 'Unable to start login email verification.'),
+            });
+        } finally {
+            setSavingEmail(false);
+        }
+    };
+
+    const handleResendEmailChangeOtp = async () => {
+        if (!emailChallengeToken || emailOtpCooldown > 0 || savingEmail) return;
+        setSavingEmail(true);
+        try {
+            const res = await api.post('/api/auth/resend-otp/', { challenge_token: emailChallengeToken });
+            if (res.data?.challenge_token) {
+                setEmailChallengeToken(res.data.challenge_token);
+            }
+            setEmailOtpCooldown(res.data?.resend_after ?? 60);
+        } catch (err: unknown) {
+            setDialog({
+                isOpen: true,
+                variant: 'error',
+                title: 'Resend Failed',
+                message: extractApiError(err, 'Unable to resend verification code right now.'),
+            });
+        } finally {
+            setSavingEmail(false);
+        }
+    };
+
+    const handleConfirmEmailChange = async (e: React.FormEvent) => {
+        e.preventDefault();
+        if (!emailChallengeToken || emailOtp.trim().length < 6) {
+            setDialog({
+                isOpen: true,
+                variant: 'warning',
+                title: 'Invalid Code',
+                message: 'Please enter the 6-digit verification code sent to your new email.',
+            });
+            return;
+        }
+        setSavingEmail(true);
+        try {
+            await api.post('/api/auth/change-email/confirm/', {
+                challenge_token: emailChallengeToken,
+                otp: emailOtp.trim(),
+            });
+            await auth?.refreshUser();
+            setEmailChallengeToken(null);
+            setMaskedTargetEmail('');
+            setEmailOtp('');
+            setEmailCurrentPassword('');
+            setNewLoginEmail('');
+            setEmailOtpCooldown(0);
+            setDialog({
+                isOpen: true,
+                variant: 'success',
+                title: 'Login Email Updated',
+                message: 'Your login email address has been updated successfully.',
+            });
+        } catch (err: unknown) {
+            setDialog({
+                isOpen: true,
+                variant: 'error',
+                title: 'Email Verification Failed',
+                message: extractApiError(err, 'Invalid or expired verification code.'),
+            });
+        } finally {
+            setSavingEmail(false);
+        }
+    };
 
     const handleSaveDisplayName = async (e: React.FormEvent) => {
         e.preventDefault();
@@ -651,7 +822,35 @@ export default function Profile() {
 
     const handleSubmitRegistration = (e: React.FormEvent) => {
         e.preventDefault();
-        const phoneError = validateContactNumber(formData.contact_number, true);
+        const adultDobErr = validatePortalAdultBirthDate(formData.birth_date);
+        if (adultDobErr) {
+            setDialog({
+                isOpen: true,
+                variant: 'warning',
+                title: 'Age Requirement (18+)',
+                message: adultDobErr,
+            });
+            return;
+        }
+        const ageGuardErr = validateAgeConstrainedFields({
+            birthDate: formData.birth_date,
+            isRegisteredVoter: formData.is_registered_voter,
+            employmentStatus: formData.employment_status,
+            occupation: formData.occupation,
+            civilStatus: formData.civil_status,
+        });
+        if (ageGuardErr) {
+            setDialog({
+                isOpen: true,
+                variant: 'warning',
+                title: 'Invalid Profile Details',
+                message: ageGuardErr,
+            });
+            return;
+        }
+        const phoneError = validateContactNumber(formData.contact_number, true, {
+            originalValue: profile?.contact_number,
+        });
         if (phoneError) {
             setDialog({
                 isOpen: true,
@@ -728,16 +927,35 @@ export default function Profile() {
             });
             return;
         }
-        if (formData.birth_date > getLocalTodayIso()) {
+        const adultDobErr = validatePortalAdultBirthDate(formData.birth_date);
+        if (adultDobErr) {
             setDialog({
                 isOpen: true,
                 variant: 'warning',
                 title: 'Invalid Birth Date',
-                message: 'Birth Date cannot be in the future.',
+                message: adultDobErr,
             });
             return;
         }
-        const phoneError = validateContactNumber(formData.contact_number, true);
+        const ageGuardErr = validateAgeConstrainedFields({
+            birthDate: formData.birth_date,
+            isRegisteredVoter: formData.is_registered_voter,
+            employmentStatus: formData.employment_status,
+            occupation: formData.occupation,
+            civilStatus: formData.civil_status,
+        });
+        if (ageGuardErr) {
+            setDialog({
+                isOpen: true,
+                variant: 'warning',
+                title: 'Invalid Profile Details',
+                message: ageGuardErr,
+            });
+            return;
+        }
+        const phoneError = validateContactNumber(formData.contact_number, true, {
+            originalValue: profile?.contact_number,
+        });
         if (phoneError) {
             setDialog({
                 isOpen: true,
@@ -948,7 +1166,7 @@ export default function Profile() {
                         Verification Workflow Progress ({profile.approval_type && profile.approval_type !== 'NONE' ? profile.approval_type : 'VERIFIED'})
                     </span>
                     {profile.formatted_id && (
-                        <span className="inline-flex items-center px-2.5 py-0.5 rounded-md text-xs font-bold bg-gray-900 text-white font-mono w-fit">
+                        <span className="inline-flex items-center px-2.5 py-0.5 rounded-md text-xs font-bold bg-gray-900 text-white tabular-nums w-fit">
                             Resident ID: {profile.formatted_id}
                         </span>
                     )}
@@ -1011,7 +1229,7 @@ export default function Profile() {
             {!isUpdateMode && (
                 <div className="bg-blue-50 border border-blue-200 rounded-lg p-4 text-xs sm:text-sm text-blue-900 leading-relaxed">
                     <strong className="block mb-1">Automatic Census Matching (Zero Duplicate Records)</strong>
-                    If your Full Name and Birthdate already match an existing Barangay San Gabriel census record, your submission will automatically link as an <strong>Account Claim</strong> to your existing Resident ID (<span className="font-mono font-bold">RES-00000</span>) after Admin validation and Punong Barangay approval.
+                    If your Full Name and Birthdate already match an existing Barangay San Gabriel census record, your submission will automatically link as an <strong>Account Claim</strong> to your existing Resident ID (<span className="tabular-nums font-bold">RES-00000</span>) after Admin validation and Punong Barangay approval.
                 </div>
             )}
 
@@ -1101,8 +1319,9 @@ export default function Profile() {
                         <input type="text" name="birth_place" value={formData.birth_place} onChange={handleFieldChange} className={inputClass} />
                     </div>
                     <div className="md:col-span-2">
-                        <label className={labelClass}>Birth Date *</label>
+                        <label className={labelClass}>Birth Date * (Must be 18+)</label>
                         <input type="date" name="birth_date" max={getLocalTodayIso()} value={formData.birth_date} onChange={handleFieldChange} required className={inputClass} />
+                        <p className="mt-1 text-[11px] text-gray-500">Portal account holders must be 18 years old or older.</p>
                     </div>
                 </div>
             </div>
@@ -1247,7 +1466,7 @@ export default function Profile() {
                                 <div className="mb-2 flex items-center justify-between gap-3 px-3 py-2 rounded-lg bg-emerald-50 border border-emerald-200 text-sm">
                                     <div className="min-w-0">
                                         <div className="flex flex-wrap items-center gap-1.5">
-                                            <span className="font-mono font-bold text-xs px-1.5 py-0.5 rounded bg-emerald-700 text-white">
+                                            <span className="tabular-nums font-bold text-xs px-1.5 py-0.5 rounded bg-emerald-700 text-white">
                                                 {selectedHouseholdObj.formatted_id}
                                             </span>
                                             {selectedHouseholdObj.alley_summary && (
@@ -1334,7 +1553,7 @@ export default function Profile() {
                                                     >
                                                         <div className="min-w-0">
                                                             <div className="flex flex-wrap items-center gap-1.5">
-                                                                <span className="font-mono font-bold text-xs text-emerald-700">
+                                                                <span className="tabular-nums font-bold text-xs text-emerald-700">
                                                                     {hh.formatted_id}
                                                                 </span>
                                                                 {hh.alley_summary && (
@@ -1488,63 +1707,244 @@ export default function Profile() {
                                             {isInternalAccount ? 'Account Settings & Identity' : 'My Profile & Household'}
                                         </h1>
                                         {profile?.formatted_id && (
-                                            <span className={`${pillBaseClass} shrink-0 px-2.5 py-0.5 rounded-md bg-gray-900 text-white text-xs font-bold font-mono`}>
+                                            <span className={`${pillBaseClass} shrink-0 px-2.5 py-0.5 rounded-md bg-gray-900 text-white text-xs font-bold tabular-nums`}>
                                                 {profile.formatted_id}
                                             </span>
                                         )}
                                     </div>
                                     <p className="text-gray-500 text-sm">
                                         {isInternalAccount
-                                            ? 'Manage how your portal display name appears across records, logs, and announcements.'
-                                            : 'Manage your portal display name, official Barangay San Gabriel RBI registry record, and household link.'}
+                                            ? 'Manage your portal display name, login email, and account password.'
+                                            : 'Manage your portal display name, account security, official Barangay San Gabriel RBI registry record, and household link.'}
                                     </p>
                                 </div>
                                 {(!isInternalAccount || appStatus !== 'UNLINKED') && statusBadge()}
                             </div>
 
                             {auth?.user && (
-                                <form
-                                    onSubmit={handleSaveDisplayName}
-                                    className="mb-6 bg-gray-50 border border-gray-200 rounded-xl p-4 sm:p-5 space-y-3"
-                                >
-                                    <div className="flex flex-wrap items-center justify-between gap-2">
-                                        <div className="min-w-0 flex-1">
-                                            <h2 className="text-sm font-bold text-gray-900 uppercase tracking-wide">
-                                                Account Identity
-                                            </h2>
-                                            <p className="text-xs text-gray-500 mt-0.5">
-                                                Your login handle (<span className="font-mono font-semibold text-gray-700">@{auth.user.username}</span>) is permanent; your Display Name updates how your name appears in the portal.
-                                            </p>
+                                <div className="mb-6 space-y-4">
+                                    <form
+                                        onSubmit={handleSaveDisplayName}
+                                        className="bg-gray-50 border border-gray-200 rounded-xl p-4 sm:p-5 space-y-3"
+                                    >
+                                        <div className="flex flex-wrap items-center justify-between gap-2">
+                                            <div className="min-w-0 flex-1">
+                                                <h2 className="text-sm font-bold text-gray-900 uppercase tracking-wide">
+                                                    Account Identity
+                                                </h2>
+                                                <p className="text-xs text-gray-500 mt-0.5">
+                                                    Your login handle (<span className="tabular-nums font-semibold text-gray-700">@{auth.user.username}</span>) is permanent; your Display Name updates how your name appears in the portal.
+                                                </p>
+                                            </div>
+                                            <span className={`${pillBaseClass} shrink-0 px-2.5 py-1 rounded-full text-[11px] font-bold leading-none bg-green-100 text-green-800 border border-green-200`}>
+                                                {accountRoleLabel}
+                                            </span>
                                         </div>
-                                        <span className={`${pillBaseClass} shrink-0 px-2.5 py-1 rounded-full text-[11px] font-bold leading-none bg-green-100 text-green-800 border border-green-200`}>
-                                            {accountRoleLabel}
-                                        </span>
-                                    </div>
-                                    <div>
-                                        <label htmlFor="portal-display-name" className={labelClass}>Portal Display Name (Optional)</label>
-                                        <div className="grid grid-cols-1 sm:grid-cols-[minmax(0,1fr)_auto] gap-x-3 gap-y-1.5 items-center">
-                                            <input
-                                                id="portal-display-name"
-                                                type="text"
-                                                maxLength={DISPLAY_NAME_MAX_LENGTH}
-                                                placeholder={auth.user.username || 'Enter display name'}
-                                                value={accountDisplayName}
-                                                onChange={(e) => setAccountDisplayName(e.target.value)}
-                                                className={`${inputClass} sm:col-start-1 sm:row-start-1`}
-                                            />
-                                            <p className="text-[11px] text-gray-500 sm:col-start-1 sm:row-start-2">
-                                                {DISPLAY_NAME_MIN_LENGTH}–{DISPLAY_NAME_MAX_LENGTH} characters
-                                            </p>
+                                        <div>
+                                            <label htmlFor="portal-display-name" className={labelClass}>Portal Display Name (Optional)</label>
+                                            <div className="grid grid-cols-1 sm:grid-cols-[minmax(0,1fr)_auto] gap-x-3 gap-y-1.5 items-center">
+                                                <input
+                                                    id="portal-display-name"
+                                                    type="text"
+                                                    maxLength={DISPLAY_NAME_MAX_LENGTH}
+                                                    placeholder={auth.user.username || 'Enter display name'}
+                                                    value={accountDisplayName}
+                                                    onChange={(e) => setAccountDisplayName(e.target.value)}
+                                                    className={`${inputClass} sm:col-start-1 sm:row-start-1`}
+                                                />
+                                                <p className="text-[11px] text-gray-500 sm:col-start-1 sm:row-start-2">
+                                                    {DISPLAY_NAME_MIN_LENGTH}–{DISPLAY_NAME_MAX_LENGTH} characters
+                                                </p>
+                                                <button
+                                                    type="submit"
+                                                    disabled={savingAccountName}
+                                                    className="mt-1 sm:mt-0 sm:col-start-2 sm:row-start-1 px-4 py-2 border border-transparent bg-green-600 hover:bg-green-700 text-white text-sm font-semibold rounded-md shadow-sm transition-colors disabled:opacity-50 shrink-0 inline-flex items-center justify-center whitespace-nowrap"
+                                                >
+                                                    {savingAccountName ? 'Saving...' : 'Save Display Name'}
+                                                </button>
+                                            </div>
+                                        </div>
+                                    </form>
+
+                                    <div className="bg-gray-50 border border-gray-200 rounded-xl p-4 sm:p-5">
+                                        <div className="flex flex-wrap items-center justify-between gap-2">
+                                            <div>
+                                                <h2 className="text-sm font-bold text-gray-900 uppercase tracking-wide flex items-center gap-1.5">
+                                                    <Lock className="w-4 h-4 text-green-700" aria-hidden="true" />
+                                                    <span>Account Security</span>
+                                                </h2>
+                                                <p className="text-xs text-gray-500 mt-0.5">
+                                                    Login Email:{' '}
+                                                    <span className="font-semibold text-gray-800">{auth.user.email || 'Not set'}</span>
+                                                </p>
+                                            </div>
                                             <button
-                                                type="submit"
-                                                disabled={savingAccountName}
-                                                className="mt-1 sm:mt-0 sm:col-start-2 sm:row-start-1 px-4 py-2 border border-transparent bg-green-600 hover:bg-green-700 text-white text-sm font-semibold rounded-md shadow-sm transition-colors disabled:opacity-50 shrink-0 inline-flex items-center justify-center whitespace-nowrap"
+                                                type="button"
+                                                onClick={() => setShowSecurityPanel((prev) => !prev)}
+                                                className="px-3 py-1.5 rounded-lg border border-gray-300 bg-white text-xs font-semibold text-gray-700 hover:bg-gray-100 transition-colors cursor-pointer"
                                             >
-                                                {savingAccountName ? 'Saving...' : 'Save Display Name'}
+                                                {showSecurityPanel ? 'Hide Security Settings' : 'Manage Password & Email'}
                                             </button>
                                         </div>
+
+                                        {showSecurityPanel && (
+                                            <div className="mt-4 pt-4 border-t border-gray-200 grid grid-cols-1 lg:grid-cols-2 gap-5">
+                                                {/* Change Password */}
+                                                <form onSubmit={handleChangePassword} className="bg-white border border-gray-200 rounded-xl p-4 space-y-3">
+                                                    <h3 className="text-xs font-bold text-gray-900 uppercase tracking-wider flex items-center gap-1.5">
+                                                        <Lock className="w-3.5 h-3.5 text-emerald-600" aria-hidden="true" />
+                                                        <span>Change Password</span>
+                                                    </h3>
+                                                    <div>
+                                                        <label htmlFor="sec-current-pwd" className={labelClass}>Current Password *</label>
+                                                        <PasswordInput
+                                                            id="sec-current-pwd"
+                                                            required
+                                                            autoComplete="current-password"
+                                                            value={pwdForm.currentPassword}
+                                                            onChange={(e) => setPwdForm((p) => ({ ...p, currentPassword: e.target.value }))}
+                                                            className={inputClass}
+                                                        />
+                                                    </div>
+                                                    <div>
+                                                        <label htmlFor="sec-new-pwd" className={labelClass}>New Password *</label>
+                                                        <PasswordInput
+                                                            id="sec-new-pwd"
+                                                            required
+                                                            minLength={PASSWORD_MIN_LENGTH}
+                                                            autoComplete="new-password"
+                                                            value={pwdForm.newPassword}
+                                                            onChange={(e) => setPwdForm((p) => ({ ...p, newPassword: e.target.value }))}
+                                                            placeholder="Min. 8 chars (upper, lower, number, symbol)"
+                                                            className={inputClass}
+                                                        />
+                                                    </div>
+                                                    <div>
+                                                        <label htmlFor="sec-confirm-pwd" className={labelClass}>Confirm New Password *</label>
+                                                        <PasswordInput
+                                                            id="sec-confirm-pwd"
+                                                            required
+                                                            minLength={PASSWORD_MIN_LENGTH}
+                                                            autoComplete="new-password"
+                                                            value={pwdForm.confirmPassword}
+                                                            onChange={(e) => setPwdForm((p) => ({ ...p, confirmPassword: e.target.value }))}
+                                                            className={inputClass}
+                                                        />
+                                                    </div>
+                                                    <button
+                                                        type="submit"
+                                                        disabled={savingPassword}
+                                                        className="w-full py-2 px-4 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition-colors disabled:opacity-50 cursor-pointer"
+                                                    >
+                                                        {savingPassword ? 'Updating Password...' : 'Update Password'}
+                                                    </button>
+                                                </form>
+
+                                                {/* Change Login Email */}
+                                                {!emailChallengeToken ? (
+                                                    <form onSubmit={handleRequestEmailChange} className="bg-white border border-gray-200 rounded-xl p-4 space-y-3">
+                                                        <h3 className="text-xs font-bold text-gray-900 uppercase tracking-wider flex items-center gap-1.5">
+                                                            <Mail className="w-3.5 h-3.5 text-blue-600" aria-hidden="true" />
+                                                            <span>Change Login Email</span>
+                                                        </h3>
+                                                        <p className="text-[11px] text-gray-500">
+                                                            Verify your current password and confirm the 6-digit code sent to your new login email.
+                                                        </p>
+                                                        <div>
+                                                            <label htmlFor="sec-email-pwd" className={labelClass}>Current Password *</label>
+                                                            <PasswordInput
+                                                                id="sec-email-pwd"
+                                                                required
+                                                                autoComplete="current-password"
+                                                                value={emailCurrentPassword}
+                                                                onChange={(e) => setEmailCurrentPassword(e.target.value)}
+                                                                className={inputClass}
+                                                            />
+                                                        </div>
+                                                        <div>
+                                                            <label htmlFor="sec-new-email" className={labelClass}>New Login Email *</label>
+                                                            <input
+                                                                id="sec-new-email"
+                                                                type="email"
+                                                                required
+                                                                value={newLoginEmail}
+                                                                onChange={(e) => setNewLoginEmail(e.target.value)}
+                                                                placeholder="new.email@example.com"
+                                                                className={inputClass}
+                                                            />
+                                                        </div>
+                                                        <button
+                                                            type="submit"
+                                                            disabled={savingEmail}
+                                                            className="w-full py-2 px-4 rounded-md bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold transition-colors disabled:opacity-50 cursor-pointer"
+                                                        >
+                                                            {savingEmail ? 'Sending Code...' : 'Send Verification Code'}
+                                                        </button>
+                                                    </form>
+                                                ) : (
+                                                    <form onSubmit={handleConfirmEmailChange} className="bg-white border border-blue-200 rounded-xl p-4 space-y-3">
+                                                        <h3 className="text-xs font-bold text-gray-900 uppercase tracking-wider flex items-center gap-1.5">
+                                                            <Mail className="w-3.5 h-3.5 text-blue-600" aria-hidden="true" />
+                                                            <span>Confirm New Login Email</span>
+                                                        </h3>
+                                                        <div className="rounded-md bg-blue-50 border border-blue-100 px-3 py-2 text-xs text-blue-900">
+                                                            Code sent to <strong>{maskedTargetEmail}</strong>
+                                                        </div>
+                                                        <div>
+                                                            <label htmlFor="sec-email-otp" className={labelClass}>6-Digit OTP Code *</label>
+                                                            <input
+                                                                id="sec-email-otp"
+                                                                type="text"
+                                                                inputMode="numeric"
+                                                                pattern="[0-9]{6}"
+                                                                autoComplete="one-time-code"
+                                                                maxLength={6}
+                                                                required
+                                                                value={emailOtp}
+                                                                onChange={(e) => setEmailOtp(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                                                                placeholder="123456"
+                                                                className={`${inputClass} text-center tracking-widest tabular-nums font-bold`}
+                                                            />
+                                                        </div>
+                                                        <div className="flex gap-2">
+                                                            <button
+                                                                type="submit"
+                                                                disabled={savingEmail || emailOtp.length < 6}
+                                                                className="flex-1 py-2 px-3 rounded-md bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold transition-colors disabled:opacity-50 cursor-pointer"
+                                                            >
+                                                                {savingEmail ? 'Confirming...' : 'Confirm Email'}
+                                                            </button>
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => {
+                                                                    setEmailChallengeToken(null);
+                                                                    setEmailOtp('');
+                                                                }}
+                                                                className="px-3 py-2 rounded-md border border-gray-300 bg-white text-xs font-semibold text-gray-700 hover:bg-gray-50 cursor-pointer"
+                                                            >
+                                                                Cancel
+                                                            </button>
+                                                        </div>
+                                                        <div className="text-center text-xs text-gray-500">
+                                                            {emailOtpCooldown > 0 ? (
+                                                                <span>Resend available in {emailOtpCooldown}s</span>
+                                                            ) : (
+                                                                <button
+                                                                    type="button"
+                                                                    disabled={savingEmail}
+                                                                    onClick={handleResendEmailChangeOtp}
+                                                                    className="font-semibold text-blue-600 hover:text-blue-700 cursor-pointer"
+                                                                >
+                                                                    Resend Verification Code
+                                                                </button>
+                                                            )}
+                                                        </div>
+                                                    </form>
+                                                )}
+                                            </div>
+                                        )}
                                     </div>
-                                </form>
+                                </div>
                             )}
 
                         {loading ? (
@@ -1741,7 +2141,7 @@ export default function Profile() {
                                                     <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-4 text-sm">
                                                         <div>
                                                             <label className="block text-xs font-bold text-gray-500 uppercase">Resident ID</label>
-                                                            <p className="mt-0.5 font-bold font-mono text-gray-900">{profile.formatted_id}</p>
+                                                            <p className="mt-0.5 font-bold tabular-nums text-gray-900">{profile.formatted_id}</p>
                                                         </div>
                                                         <div>
                                                             <label className="block text-xs font-bold text-gray-500 uppercase">Full Name</label>
@@ -1925,7 +2325,7 @@ export default function Profile() {
                                                                                     <span className="text-sm font-bold text-gray-900">
                                                                                         {adult.first_name} {adult.middle_name ? `${adult.middle_name} ` : ''}{adult.last_name}{adult.suffix ? ` ${adult.suffix}` : ''}
                                                                                     </span>
-                                                                                    <span className="ml-2 text-[11px] font-mono font-semibold text-gray-500">
+                                                                                    <span className="ml-2 text-[11px] tabular-nums font-semibold text-gray-500">
                                                                                         {adult.formatted_id} · {adult.relationship_to_head}
                                                                                     </span>
                                                                                 </div>
@@ -1947,7 +2347,7 @@ export default function Profile() {
                                                         <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-5">
                                                             <div className="flex flex-wrap justify-between items-start gap-3 mb-4">
                                                                 <div className="min-w-0 flex-1">
-                                                                    <span className={`${pillBaseClass} px-2.5 py-0.5 rounded bg-emerald-700 text-white text-xs font-bold font-mono mb-1.5`}>
+                                                                    <span className={`${pillBaseClass} px-2.5 py-0.5 rounded bg-emerald-700 text-white text-xs font-bold tabular-nums mb-1.5`}>
                                                                         {profile.household_details.formatted_id}
                                                                     </span>
                                                                     <h3 className="text-lg font-bold text-emerald-950">
@@ -2006,7 +2406,7 @@ export default function Profile() {
 
                                                                             return (
                                                                                 <tr key={member.id} className={isSelfRow ? 'bg-green-50/70' : ''}>
-                                                                                    <td className="px-4 py-3 font-mono font-bold text-xs text-gray-800 whitespace-nowrap">
+                                                                                    <td className="px-4 py-3 tabular-nums font-bold text-xs text-gray-800 whitespace-nowrap">
                                                                                         {member.formatted_id}
                                                                                     </td>
                                                                                     <td className="px-4 py-3 font-semibold text-gray-900 whitespace-nowrap">
@@ -2165,7 +2565,7 @@ export default function Profile() {
                                                                                     <div className="space-y-0.5">
                                                                                         <p className="font-bold text-gray-900">
                                                                                             {m.first_name} {m.last_name}{' '}
-                                                                                            <span className="font-mono text-gray-600">({m.formatted_id})</span>
+                                                                                            <span className="tabular-nums text-gray-600">({m.formatted_id})</span>
                                                                                         </p>
                                                                                         {m.request_status === 'REJECTED' && m.rejection_reason && (
                                                                                             <p className="text-red-800 font-medium">
@@ -2264,7 +2664,7 @@ export default function Profile() {
                                                                         >
                                                                             <div className="space-y-1 min-w-0 flex-1">
                                                                                 <div className="flex flex-wrap items-center gap-2">
-                                                                                    <span className={`${pillBaseClass} shrink-0 px-2 py-0.5 rounded bg-gray-900 text-white text-[11px] font-bold font-mono`}>
+                                                                                    <span className={`${pillBaseClass} shrink-0 px-2 py-0.5 rounded bg-gray-900 text-white text-[11px] font-bold tabular-nums`}>
                                                                                         {sub.formatted_id || `RES-${sub.id}`}
                                                                                     </span>
                                                                                     <span className="font-bold text-sm text-gray-900">

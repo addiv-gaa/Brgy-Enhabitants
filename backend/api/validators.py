@@ -1,4 +1,5 @@
 import datetime
+import os
 import re
 import unicodedata
 from django.db import transaction
@@ -191,6 +192,7 @@ def validate_single_household_head(household, relationship_to_head, exclude_pk=N
 
 E164_PHONE_REGEX = re.compile(r'^\+[1-9]\d{6,14}$')
 PH_E164_REGEX = re.compile(r'^\+639\d{9}$')
+MOBILE_11_REGEX = re.compile(r'^\d{11}$')
 
 
 def natural_sort_key(value):
@@ -207,37 +209,39 @@ def natural_sort_key(value):
 
 def validate_contact_number(value, *, required=False, field_name='contact_number'):
     """
-    Validates international E.164 phone numbers with an explicit country code
-    (e.g., +639171234567 for Philippines or +14155552671 for international).
-    Returns the normalized E.164 string (or '' when optional and blank).
+    Validates either an 11-digit numeric mobile number (e.g., 09171234567) OR
+    an international E.164 phone number starting with '+' (e.g., +639171234567 or +14155552671).
+    Returns the normalized string (or '' when optional and blank).
     """
     cleaned = re.sub(r'[\s\-()]+', '', normalize_whitespace(value))
     if not cleaned:
         if required:
             raise serializers.ValidationError({
-                field_name: 'Please enter a country code and contact number (e.g., +639171234567).'
+                field_name: 'Please enter an 11-digit contact number or international number starting with "+".'
             })
         return ''
 
-    if not cleaned.startswith('+'):
-        raise serializers.ValidationError({
-            field_name: "Contact number must include a country code starting with '+' (e.g., +639171234567)."
-        })
+    if cleaned.startswith('+'):
+        if cleaned.startswith('+63'):
+            if cleaned.startswith('+630'):
+                raise serializers.ValidationError({
+                    field_name: 'For +63 (Philippines), enter the 10-digit mobile number starting with 9 without the leading 0 (e.g., +639171234567).'
+                })
+            if not PH_E164_REGEX.fullmatch(cleaned):
+                raise serializers.ValidationError({
+                    field_name: 'Philippine numbers with +63 must be followed by a 10-digit mobile number starting with 9 (e.g., +639171234567).'
+                })
+            return cleaned
 
-    if cleaned.startswith('+63'):
-        if cleaned.startswith('+630'):
+        if not E164_PHONE_REGEX.fullmatch(cleaned):
             raise serializers.ValidationError({
-                field_name: 'For +63 (Philippines), enter the 10-digit mobile number starting with 9 without the leading 0 (e.g., +639171234567).'
-            })
-        if not PH_E164_REGEX.fullmatch(cleaned):
-            raise serializers.ValidationError({
-                field_name: 'Philippine numbers with +63 must be followed by a 10-digit mobile number starting with 9 (e.g., +639171234567).'
+                field_name: 'International contact numbers must start with + followed by 7 to 15 digits (e.g., +14155552671).'
             })
         return cleaned
 
-    if not E164_PHONE_REGEX.fullmatch(cleaned):
+    if not MOBILE_11_REGEX.fullmatch(cleaned):
         raise serializers.ValidationError({
-            field_name: 'Contact number must be a valid international E.164 number starting with + and 7 to 15 digits (e.g., +639171234567).'
+            field_name: 'Mobile number must contain numbers only and be exactly 11 digits (or enable International format starting with "+").'
         })
     return cleaned
 
@@ -647,6 +651,18 @@ def validate_display_name(raw_display_name, *, role='RESIDENT', field_name='disp
     return cleaned
 
 
+PASSWORD_MIN_LENGTH = 8
+MIN_PORTAL_ACCOUNT_AGE_YEARS = 18
+MIN_VOTER_AGE_YEARS = 18
+MIN_LABOR_FORCE_AGE_YEARS = 15
+
+ALLOWED_ANNOUNCEMENT_IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.webp', '.gif'}
+ALLOWED_ANNOUNCEMENT_VIDEO_EXTENSIONS = {'.mp4', '.webm'}
+ALLOWED_ANNOUNCEMENT_EXTENSIONS = ALLOWED_ANNOUNCEMENT_IMAGE_EXTENSIONS | ALLOWED_ANNOUNCEMENT_VIDEO_EXTENSIONS
+MAX_ANNOUNCEMENT_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB
+MAX_ANNOUNCEMENT_VIDEO_BYTES = 25 * 1024 * 1024  # 25 MB
+
+
 def validate_password_not_username(username, password, *, field_name='password'):
     """NIST SP 800-63B baseline check: disallow passwords containing the account username."""
     uname = (username or '').strip().lower()
@@ -655,6 +671,223 @@ def validate_password_not_username(username, password, *, field_name='password')
         raise serializers.ValidationError({
             field_name: 'Password cannot contain your username.'
         })
+
+
+def validate_password_strength(password, *, username=None, field_name='password'):
+    """
+    Enforces >= 8 characters including uppercase, lowercase, number, and special character,
+    plus NIST username-containment check when username is provided.
+    """
+    pwd = '' if password is None else str(password)
+    if len(pwd) < PASSWORD_MIN_LENGTH:
+        raise serializers.ValidationError({
+            field_name: f'Password must be at least {PASSWORD_MIN_LENGTH} characters long.'
+        })
+    if not any(ch.isupper() for ch in pwd):
+        raise serializers.ValidationError({
+            field_name: 'Password must include at least one uppercase letter.'
+        })
+    if not any(ch.islower() for ch in pwd):
+        raise serializers.ValidationError({
+            field_name: 'Password must include at least one lowercase letter.'
+        })
+    if not any(ch.isdigit() for ch in pwd):
+        raise serializers.ValidationError({
+            field_name: 'Password must include at least one number.'
+        })
+    if not any((not ch.isalnum()) and (not ch.isspace()) for ch in pwd):
+        raise serializers.ValidationError({
+            field_name: 'Password must include at least one special character (e.g., !@#$%&*).'
+        })
+    if username:
+        validate_password_not_username(username, pwd, field_name=field_name)
+
+
+def sub_years(ref_date: datetime.date, years: int) -> datetime.date:
+    try:
+        return ref_date.replace(year=ref_date.year - years)
+    except ValueError:
+        return ref_date.replace(year=ref_date.year - years, day=28)
+
+
+def compute_age_years_on_date(birth_date, ref_date=None):
+    bdate = _coerce_date(birth_date)
+    if not bdate:
+        return None
+    today = ref_date or timezone.localdate()
+    return today.year - bdate.year - ((today.month, today.day) < (bdate.month, bdate.day))
+
+
+def validate_non_future_birth_date(birth_date, *, field_name='birth_date'):
+    bdate = _coerce_date(birth_date)
+    if not bdate:
+        return None
+    if bdate > timezone.localdate():
+        raise serializers.ValidationError({field_name: 'Birth date cannot be in the future.'})
+    return bdate
+
+
+def validate_portal_adult_birth_date(birth_date, *, field_name='birth_date'):
+    bdate = validate_non_future_birth_date(birth_date, field_name=field_name)
+    if not bdate:
+        return None
+    age = compute_age_years_on_date(bdate)
+    if age is not None and age < MIN_PORTAL_ACCOUNT_AGE_YEARS:
+        raise serializers.ValidationError({
+            field_name: (
+                f'Portal account holders must be at least {MIN_PORTAL_ACCOUNT_AGE_YEARS} years old. '
+                'Minors must be registered by their verified Household Head under My Household.'
+            )
+        })
+    return bdate
+
+
+_UNDER15_ALLOWED_OCCUPATIONS = frozenset({'', 'none', 'n/a', 'na', 'student', 'minor', 'dependent', 'minor/dependent'})
+
+
+def validate_age_constrained_resident_fields(
+    *,
+    birth_date,
+    is_registered_voter=False,
+    employment_status=None,
+    occupation=None,
+    civil_status=None,
+    contact_number=None,
+    require_adult_phone=False,
+    enforce_phone_if_present=True,
+):
+    """
+    Applies consistent age-based guards on resident census & household member payloads:
+    - Under 18: cannot be registered voter; civil_status must be Single (if provided); contact_number optional.
+    - Under 15: cannot be Employed or Unemployed; occupation must be blank or Student/Minor.
+    - 18+: requires contact_number when require_adult_phone=True.
+    """
+    bdate = validate_non_future_birth_date(birth_date)
+    age = compute_age_years_on_date(bdate) if bdate else None
+
+    if age is not None:
+        if age < MIN_VOTER_AGE_YEARS:
+            if bool(is_registered_voter):
+                raise serializers.ValidationError({
+                    'is_registered_voter': f'Residents under {MIN_VOTER_AGE_YEARS} years old cannot be registered voters.'
+                })
+            clean_civil = normalize_whitespace(civil_status or '').lower()
+            if clean_civil and clean_civil != 'single':
+                raise serializers.ValidationError({
+                    'civil_status': f'Residents under {MIN_VOTER_AGE_YEARS} years old must have Civil Status set to Single.'
+                })
+
+        if age < MIN_LABOR_FORCE_AGE_YEARS:
+            clean_emp = normalize_whitespace(employment_status or '')
+            if clean_emp in ('Employed', 'Unemployed'):
+                raise serializers.ValidationError({
+                    'employment_status': f'Residents under {MIN_LABOR_FORCE_AGE_YEARS} years old cannot be marked as Employed or Unemployed.'
+                })
+            clean_occ = normalize_whitespace(occupation or '').lower()
+            if clean_occ not in _UNDER15_ALLOWED_OCCUPATIONS:
+                raise serializers.ValidationError({
+                    'occupation': f'Residents under {MIN_LABOR_FORCE_AGE_YEARS} years old may only list Student or leave Occupation blank.'
+                })
+
+    if enforce_phone_if_present:
+        must_require_phone = bool(require_adult_phone and (age is None or age >= MIN_VOTER_AGE_YEARS))
+        cleaned_phone = normalize_whitespace(contact_number or '')
+        if must_require_phone or cleaned_phone:
+            return validate_contact_number(
+                contact_number,
+                required=must_require_phone,
+                field_name='contact_number',
+            )
+    return normalize_whitespace(contact_number or '')
+
+
+def build_vulnerable_resident_q(ref_date=None):
+    """
+    Unified Vulnerable definition shared across Dashboard, RBI Form C, and Demographics AI:
+    Minors (< 18) OR Seniors (60+ / is_senior_citizen) OR any of the 7 Barangay welfare flags.
+    """
+    today = ref_date or timezone.localdate()
+    cutoff_18 = sub_years(today, 18)
+    cutoff_60 = sub_years(today, 60)
+    return (
+        Q(birth_date__gt=cutoff_18)
+        | Q(birth_date__lte=cutoff_60)
+        | Q(is_senior_citizen=True)
+        | Q(is_pwd=True)
+        | Q(is_4ps_beneficiary=True)
+        | Q(is_solo_parent=True)
+        | Q(is_indigenous=True)
+        | Q(is_ofw=True)
+        | Q(occupation__icontains='ofw')
+        | Q(occupation__icontains='overseas')
+        | Q(is_out_of_school=True)
+    )
+
+
+def is_resident_vulnerable_dict(row, ref_date=None):
+    """Python-level parity check for unified Vulnerable membership on pre-fetched Resident dicts."""
+    years = compute_age_years_on_date(row.get('birth_date'), ref_date=ref_date)
+    occ = str(row.get('occupation') or '').strip().lower()
+    is_ofw_eff = bool(row.get('is_ofw')) or ('ofw' in occ) or ('overseas' in occ)
+    return bool(
+        (years is not None and (years < 18 or years >= 60))
+        or row.get('is_senior_citizen')
+        or row.get('is_pwd')
+        or row.get('is_4ps_beneficiary')
+        or row.get('is_solo_parent')
+        or row.get('is_indigenous')
+        or is_ofw_eff
+        or row.get('is_out_of_school')
+    )
+
+
+def validate_announcement_attachment(uploaded_file, *, field_name='attachment'):
+    """
+    Restricts announcement attachments to approved image/video types with strict size caps
+    and magic-byte file signature checks.
+    """
+    if not uploaded_file:
+        return None
+    ext = os.path.splitext(uploaded_file.name or '')[1].lower()
+    if ext not in ALLOWED_ANNOUNCEMENT_EXTENSIONS:
+        raise serializers.ValidationError({
+            field_name: (
+                'Unsupported media format. Only JPG, JPEG, PNG, WEBP, GIF images (max 10 MB) '
+                'and MP4 or WEBM videos (max 25 MB) are allowed.'
+            )
+        })
+
+    is_video = ext in ALLOWED_ANNOUNCEMENT_VIDEO_EXTENSIONS
+    max_bytes = MAX_ANNOUNCEMENT_VIDEO_BYTES if is_video else MAX_ANNOUNCEMENT_IMAGE_BYTES
+    max_mb_label = '25 MB' if is_video else '10 MB'
+    if (uploaded_file.size or 0) <= 0:
+        raise serializers.ValidationError({field_name: 'Uploaded media file is empty.'})
+    if uploaded_file.size > max_bytes:
+        raise serializers.ValidationError({
+            field_name: f'Attachment exceeds the {max_mb_label} maximum file size limit.'
+        })
+
+    try:
+        uploaded_file.seek(0)
+        head = uploaded_file.read(64)
+        uploaded_file.seek(0)
+    except Exception:
+        raise serializers.ValidationError({field_name: 'Unable to read the uploaded media file.'})
+
+    if ext in ('.jpg', '.jpeg') and not head.startswith(b'\xff\xd8\xff'):
+        raise serializers.ValidationError({field_name: 'Invalid JPEG image file signature.'})
+    if ext == '.png' and not head.startswith(b'\x89PNG\r\n\x1a\n'):
+        raise serializers.ValidationError({field_name: 'Invalid PNG image file signature.'})
+    if ext == '.gif' and not (head.startswith(b'GIF87a') or head.startswith(b'GIF89a')):
+        raise serializers.ValidationError({field_name: 'Invalid GIF image file signature.'})
+    if ext == '.webp' and not (len(head) >= 12 and head[:4] == b'RIFF' and head[8:12] == b'WEBP'):
+        raise serializers.ValidationError({field_name: 'Invalid WEBP image file signature.'})
+    if ext == '.mp4' and not (len(head) >= 8 and head[4:8] == b'ftyp'):
+        raise serializers.ValidationError({field_name: 'Invalid MP4 video file signature.'})
+    if ext == '.webm' and not head.startswith(b'\x1a\x45\xdf\xa3'):
+        raise serializers.ValidationError({field_name: 'Invalid WEBM video file signature.'})
+
+    return uploaded_file
 
 
 # --- Announcement Auto-Archive Lifecycle Helpers ---

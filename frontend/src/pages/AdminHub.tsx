@@ -3,14 +3,17 @@ import { useState, useEffect, useContext } from "react";
 import { AuthContext } from "../components/AuthContext";
 import { useSettings } from "../components/SettingsContext";
 import PasswordInput from "../components/PasswordInput";
+import PhoneCountryInput from "../components/PhoneCountryInput";
 import { extractApiError } from "../utils/errorHelpers";
+import { validateContactNumber } from "../utils/phoneHelpers";
 import {
     DISPLAY_NAME_MAX_LENGTH,
     DISPLAY_NAME_MIN_LENGTH,
+    PASSWORD_MIN_LENGTH,
     USERNAME_MAX_LENGTH,
     USERNAME_MIN_LENGTH,
     validateDisplayNameInput,
-    validatePasswordNotUsername,
+    validatePasswordStrength,
     validateUsernameInput,
 } from "../utils/identityValidation";
 import { type AlleyItem, normalizeFormPurok } from "../utils/alleyHelpers";
@@ -108,6 +111,7 @@ export default function AdminHub() {
     const [logUserFilter, setLogUserFilter] = useState('');
     const [staffList, setStaffList] = useState<StaffMember[]>([]);
     const [isLoading, setIsLoading] = useState<boolean>(true);
+    const [isLogsLoading, setIsLogsLoading] = useState<boolean>(false);
 
     // Form States
     const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
@@ -228,6 +232,7 @@ export default function AdminHub() {
 
 
     const fetchLogs = async () => {
+        setIsLogsLoading(true);
         try {
             const queryParams = new URLSearchParams({
                 page: logPage.toString(),
@@ -244,6 +249,8 @@ export default function AdminHub() {
             }
         } catch (error) {
             console.error(error);
+        } finally {
+            setIsLogsLoading(false);
         }
     };
 
@@ -496,11 +503,7 @@ export default function AdminHub() {
             setActionFeedback({ title: "Invalid Display Name", message: dnCheck.error, type: "warning" });
             return;
         }
-        if (staffForm.password.length < 6) {
-            setActionFeedback({ title: "Weak Password", message: "Password must be at least 6 characters long.", type: "warning" });
-            return;
-        }
-        const pwdErr = validatePasswordNotUsername(unameCheck.value, staffForm.password);
+        const pwdErr = validatePasswordStrength(staffForm.password, unameCheck.value);
         if (pwdErr) {
             setActionFeedback({ title: "Weak Password", message: pwdErr, type: "warning" });
             return;
@@ -573,10 +576,9 @@ export default function AdminHub() {
             let payload: any = { user_id: userId, action_type: type };
             if (type === 'reset_password') {
                 if (!resetPasswordInput) return setActionFeedback({ title: "Warning", message: "Password is required", type: "warning" });
-                if (resetPasswordInput.length < 6) return setActionFeedback({ title: "Warning", message: "Password must be at least 6 characters long.", type: "warning" });
+                const pwdErr = validatePasswordStrength(resetPasswordInput, staffActionModal.username || '');
+                if (pwdErr) return setActionFeedback({ title: "Weak Password", message: pwdErr, type: "warning" });
                 if (resetPasswordInput !== resetPasswordConfirmInput) return setActionFeedback({ title: "Warning", message: "Passwords do not match", type: "warning" });
-                const pwdErr = validatePasswordNotUsername(staffActionModal.username || '', resetPasswordInput);
-                if (pwdErr) return setActionFeedback({ title: "Warning", message: pwdErr, type: "warning" });
                 payload.new_password = resetPasswordInput;
             }
             if (type === 'change_role') {
@@ -614,6 +616,11 @@ export default function AdminHub() {
 
     const handleSettingsSubmit = (e: React.FormEvent) => {
         e.preventDefault();
+        const phoneErr = validateContactNumber(settingsForm.official_contact_number, true);
+        if (phoneErr) {
+            setActionFeedback({ title: "Invalid Official Contact Number", message: phoneErr, type: "warning" });
+            return;
+        }
         setConfirmSettingsModal(true);
     };
 
@@ -784,14 +791,17 @@ export default function AdminHub() {
                                                         Auto-Generate
                                                     </button>
                                                 </div>
-                                                <input 
-                                                    type="text" 
-                                                    required 
-                                                    value={staffForm.password} 
-                                                    onChange={(e) => setStaffForm({...staffForm, password: e.target.value})} 
-                                                    className={inputClass} 
-                                                    placeholder="Enter or generate temporary password" 
+                                                <PasswordInput
+                                                    required
+                                                    minLength={PASSWORD_MIN_LENGTH}
+                                                    value={staffForm.password}
+                                                    onChange={(e) => setStaffForm({ ...staffForm, password: e.target.value })}
+                                                    className={inputClass}
+                                                    placeholder="Min. 8 chars (upper, lower, number, symbol)"
                                                 />
+                                                <p className="mt-1 text-[11px] text-gray-400">
+                                                    8+ characters with uppercase, lowercase, number, and special symbol.
+                                                </p>
                                             </div>
                                             <button type="submit" disabled={isSubmitting} className="w-full mt-2 px-4 py-2.5 bg-blue-600 text-white text-sm font-semibold rounded-lg hover:bg-blue-700 disabled:opacity-50 transition-all shadow-sm">
                                                 {isSubmitting ? "Processing..." : "Create Account"}
@@ -816,13 +826,26 @@ export default function AdminHub() {
                                                 </tr>
                                             </thead>
                                             <tbody className="divide-y divide-gray-50">
-                                                {staffList.map((staff) => (
+                                                {isLoading ? (
+                                                    <tr>
+                                                        <td colSpan={4} className="px-6 py-12 text-center text-gray-500 font-medium">
+                                                            <div className="flex flex-col items-center gap-2">
+                                                                <div className="w-6 h-6 border-2 border-gray-200 border-t-blue-600 rounded-full animate-spin" />
+                                                                <span>Loading personnel directory...</span>
+                                                            </div>
+                                                        </td>
+                                                    </tr>
+                                                ) : staffList.length === 0 ? (
+                                                    <tr>
+                                                        <td colSpan={4} className="px-6 py-12 text-center text-gray-500">No personnel accounts found.</td>
+                                                    </tr>
+                                                ) : staffList.map((staff) => (
                                                     <tr key={staff.id} className="hover:bg-gray-50/50 transition-colors">
                                                         <td className="px-6 py-4">
                                                              <div className="font-semibold text-gray-900">
                                                                 {staff.display_name || staff.username}
                                                                 {staff.display_name && staff.display_name !== staff.username && (
-                                                                    <span className="ml-2 text-xs font-mono font-normal text-gray-500">@{staff.username}</span>
+                                                                    <span className="ml-2 text-xs tabular-nums font-normal text-gray-500">@{staff.username}</span>
                                                                 )}
                                                             </div>
                                                              <div className="text-xs text-gray-500 mt-0.5">{staff.email}</div>
@@ -882,6 +905,7 @@ export default function AdminHub() {
                                             <option value="Created">Created</option>
                                             <option value="Updated">Updated</option>
                                             <option value="Deleted">Deleted</option>
+                                            <option value="Session Event">Session Event</option>
                                         </select>
                                     </div>
                                     <div className="flex items-center gap-2">
@@ -889,18 +913,22 @@ export default function AdminHub() {
                                         <select value={logModelFilter} onChange={e => {setLogModelFilter(e.target.value); setLogPage(1);}} className="text-sm border-gray-200 rounded-md py-1.5 px-3 bg-white">
                                             <option value="">All Modules</option>
                                             <option value="Resident">Residents</option>
+                                            <option value="ResidentAttachment">Resident Attachments</option>
                                             <option value="UserProfile">User Profiles</option>
                                             <option value="BarangayOfficial">Barangay Council</option>
+                                            <option value="OfficialCommitteeMembership">Committee Memberships</option>
                                             <option value="OfficialTab">Council Tabs</option>
-                                            <option value="BarangayFAQ">AI Knowledge & FAQs</option>
+                                            <option value="BarangayFAQ">AI Knowledge &amp; FAQs</option>
                                             <option value="EmergencyContact">Emergency Contacts</option>
                                             <option value="BarangaySettings">System Settings</option>
                                             <option value="Announcement">Announcements</option>
                                             <option value="Event">Calendar Events</option>
-                                            <option value="OfficialDocument">Documents & Records</option>
-                                            <option value="Household">Geomapping & Households</option>
+                                            <option value="OfficialDocument">Documents &amp; Records</option>
+                                            <option value="Household">Geomapping &amp; Households</option>
                                             <option value="Alley">Alleys / Puroks</option>
-                                            <option value="SessionLog">Login Sessions</option>
+                                            <option value="DemographicSnapshot">Demographic Snapshots</option>
+                                            <option value="AiQueryStatistic">AI Queries</option>
+                                            <option value="SessionLog">Login Sessions &amp; Exports</option>
                                         </select>
                                     </div>
                                     <div className="flex items-center gap-2 flex-1">
@@ -919,8 +947,21 @@ export default function AdminHub() {
                                             </tr>
                                         </thead>
                                         <tbody className="divide-y divide-gray-50">
-                                            {logs.map((log, i) => (
-                                                <tr key={i} className="hover:bg-gray-50/50 transition-colors">
+                                            {isLogsLoading ? (
+                                                <tr>
+                                                    <td colSpan={5} className="px-6 py-12 text-center text-gray-500 font-medium">
+                                                        <div className="flex flex-col items-center gap-2">
+                                                            <div className="w-6 h-6 border-2 border-gray-200 border-t-blue-600 rounded-full animate-spin" />
+                                                            <span>Loading audit logs...</span>
+                                                        </div>
+                                                    </td>
+                                                </tr>
+                                            ) : logs.length === 0 ? (
+                                                <tr>
+                                                    <td colSpan={5} className="px-6 py-12 text-center text-gray-500">No audit log entries match the selected filters.</td>
+                                                </tr>
+                                            ) : logs.map((log, i) => (
+                                                <tr key={log.id ?? i} className="hover:bg-gray-50/50 transition-colors">
                                                     <td className="px-6 py-4 text-gray-500 text-xs whitespace-nowrap">{new Date(log.date).toLocaleString(undefined, {dateStyle: 'medium', timeStyle: 'short'})}</td>
                                                     <td className="px-6 py-4 font-semibold text-gray-900">{log.user}</td>
                                                     <td className="px-6 py-4">
@@ -929,7 +970,7 @@ export default function AdminHub() {
                                                         </span>
                                                     </td>
                                                     <td className="px-6 py-4 text-gray-700 font-medium"><div className="font-semibold text-gray-900">{log.target}</div><div className="text-gray-400 text-xs font-normal">{log.model}</div></td>
-                                                    <td className="px-6 py-4 text-xs font-mono text-gray-500 max-w-sm truncate hover:whitespace-normal hover:break-words cursor-help" title={log.details}>
+                                                    <td className="px-6 py-4 text-xs text-gray-600 max-w-sm truncate hover:whitespace-normal hover:break-words cursor-help" title={log.details}>
                                                         {log.details}
                                                     </td>
                                                 </tr>
@@ -988,7 +1029,13 @@ export default function AdminHub() {
                                                 </div>
                                                 <div>
                                                     <label className="block text-xs font-semibold text-gray-500 uppercase tracking-wider mb-2">Official Phone Number</label>
-                                                    <input type="text" required value={settingsForm.official_contact_number} onChange={(e) => setSettingsForm({...settingsForm, official_contact_number: e.target.value})} className={inputClass} placeholder="09123456789" />
+                                                    <PhoneCountryInput
+                                                        name="official_contact_number"
+                                                        value={settingsForm.official_contact_number || ""}
+                                                        onChange={(val) => setSettingsForm({ ...settingsForm, official_contact_number: val })}
+                                                        required
+                                                        inputClassName={inputClass}
+                                                    />
                                                 </div>
                                             </div>
                                         </div>
@@ -1069,7 +1116,7 @@ export default function AdminHub() {
                                                         rows={3}
                                                         value={settingsForm.operating_hours || ""} 
                                                         onChange={(e) => setSettingsForm({...settingsForm, operating_hours: e.target.value})} 
-                                                        className={`${inputClass} font-mono text-xs`} 
+                                                        className={`${inputClass} text-xs`}
                                                         placeholder="e.g. Monday – Friday: 8:00 AM – 5:00 PM&#10;Saturday: 8:00 AM – 12:00 PM (Emergency Desk)&#10;Sunday: Closed" 
                                                     />
                                                     <p className="text-[11px] text-gray-400 mt-1">Displayed in the resident portal About section and fed directly into the Gemini AI Assistant.</p>
@@ -1499,7 +1546,12 @@ export default function AdminHub() {
 
                                 {/* FAQs Table / Card List */}
                                 <div className="p-4 sm:p-6">
-                                    {filteredFaqs.length === 0 ? (
+                                    {isLoading ? (
+                                        <div className="text-center py-12 text-gray-500 font-medium flex flex-col items-center gap-2">
+                                            <div className="w-6 h-6 border-2 border-gray-200 border-t-emerald-600 rounded-full animate-spin" />
+                                            <span>Loading knowledge articles...</span>
+                                        </div>
+                                    ) : filteredFaqs.length === 0 ? (
                                         <div className="text-center py-12 bg-gray-50/50 rounded-2xl border border-dashed border-gray-200">
                                             <HelpCircle className="w-12 h-12 text-gray-300 mx-auto mb-3" />
                                             <h4 className="text-base font-bold text-gray-700">No Knowledge Articles Found</h4>
@@ -1542,7 +1594,7 @@ export default function AdminHub() {
                                                                     <span className={`px-2 py-0.5 text-[11px] font-bold rounded-md border ${catBadgeColor}`}>
                                                                         {faq.category_display || faq.category}
                                                                     </span>
-                                                                    <span className="text-[11px] font-mono text-gray-400 bg-gray-100 px-1.5 py-0.5 rounded">
+                                                                    <span className="text-[11px] tabular-nums text-gray-400 bg-gray-100 px-1.5 py-0.5 rounded">
                                                                         Priority #{faq.order}
                                                                     </span>
                                                                     {!faq.is_active && (
@@ -1724,11 +1776,11 @@ export default function AdminHub() {
                             </div>
                             <div className="flex justify-between items-center text-xs">
                                 <span className="text-gray-500 font-semibold uppercase">Username:</span>
-                                <span className="font-mono font-bold text-gray-900">{createdCredentials.username}</span>
+                                <span className="tabular-nums font-bold text-gray-900">{createdCredentials.username}</span>
                             </div>
                             <div className="flex justify-between items-center text-xs">
                                 <span className="text-gray-500 font-semibold uppercase">Temporary Password:</span>
-                                <span className="font-mono font-bold text-blue-600 bg-blue-50 px-2 py-0.5 rounded border border-blue-100">{createdCredentials.password}</span>
+                                <span className="tabular-nums font-bold text-blue-600 bg-blue-50 px-2 py-0.5 rounded border border-blue-100">{createdCredentials.password}</span>
                             </div>
                         </div>
 

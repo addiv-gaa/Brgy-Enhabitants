@@ -11,6 +11,7 @@ import openpyxl
 from django.contrib.auth.models import User
 from django.contrib.gis.geos import Point
 from django.core import mail
+from django.core.cache import cache
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import override_settings
 from rest_framework import status
@@ -40,6 +41,8 @@ class ResidentLifecycleAndDeduplicationTests(APITestCase):
         shutil.rmtree(TEST_MEDIA_ROOT, ignore_errors=True)
 
     def setUp(self):
+        cache.clear()
+        self.addCleanup(cache.clear)
         self.admin_user = User.objects.create_user(username='admin_user', email='admin@test.local', password='Password123!')
         UserProfile.objects.create(user=self.admin_user, role='ADMIN')
 
@@ -457,7 +460,9 @@ class ResidentLifecycleAndDeduplicationTests(APITestCase):
         self.assertEqual(census_res.request_status, 'NONE')
 
     def test_auth_registration_duplicate_username_and_active_email_handling(self):
-        # 1. Fresh account registration returns user_id
+        from .models import EmailOTPChallenge, PendingRegistration
+
+        # 1. Fresh account registration returns opaque challenge_token + masked_email (staged in PendingRegistration)
         self.client.force_authenticate(user=None)
         reg_resp = self.client.post(
             '/api/auth/register/',
@@ -465,11 +470,27 @@ class ResidentLifecycleAndDeduplicationTests(APITestCase):
             format='json',
         )
         self.assertEqual(reg_resp.status_code, status.HTTP_200_OK)
-        self.assertIn('user_id', reg_resp.data)
+        self.assertIn('challenge_token', reg_resp.data)
+        self.assertNotIn('user_id', reg_resp.data)
+        self.assertIn('masked_email', reg_resp.data)
+        self.assertTrue(PendingRegistration.objects.filter(username='fresh_resident').exists())
+        self.assertFalse(User.objects.filter(username='fresh_resident').exists())
 
-        # 2. Resend OTP works cleanly at /api/auth/resend-otp/
-        resend_resp = self.client.post('/api/auth/resend-otp/', {'user_id': reg_resp.data['user_id']}, format='json')
+        # 2. Resend OTP enforces 60s cooldown (429), then succeeds cleanly at /api/auth/resend-otp/ after cooldown
+        cooldown_resp = self.client.post(
+            '/api/auth/resend-otp/', {'challenge_token': reg_resp.data['challenge_token']}, format='json'
+        )
+        self.assertEqual(cooldown_resp.status_code, status.HTTP_429_TOO_MANY_REQUESTS)
+
+        from django.utils import timezone
+        EmailOTPChallenge.objects.filter(target_email='fresh@test.local').update(
+            created_at=timezone.now() - timedelta(seconds=65)
+        )
+        resend_resp = self.client.post(
+            '/api/auth/resend-otp/', {'challenge_token': reg_resp.data['challenge_token']}, format='json'
+        )
         self.assertEqual(resend_resp.status_code, status.HTTP_200_OK)
+        self.assertIn('challenge_token', resend_resp.data)
 
         # 3. Duplicate username returns clean 400 (never 500 IntegrityError)
         dup_username_resp = self.client.post(
@@ -490,6 +511,9 @@ class ResidentLifecycleAndDeduplicationTests(APITestCase):
         self.assertIn('message', active_email_resp.data)
 
     def test_otp_emails_sent_and_verified_plus_smtp_failure_rollback(self):
+        from django.utils import timezone
+        from .models import EmailOTPChallenge, PendingRegistration
+
         mail.outbox.clear()
         self.client.force_authenticate(user=None)
 
@@ -505,8 +529,13 @@ class ResidentLifecycleAndDeduplicationTests(APITestCase):
         self.assertEqual(sent_msg.to, ['mailtester@test.local'])
         self.assertEqual(len(sent_msg.alternatives), 1)
 
-        # 2. Resend sends a newer OTP email
-        resend_resp = self.client.post('/api/auth/resend-otp/', {'user_id': reg_resp.data['user_id']}, format='json')
+        # 2. Resend after cooldown sends a newer OTP email
+        EmailOTPChallenge.objects.filter(target_email='mailtester@test.local').update(
+            created_at=timezone.now() - timedelta(seconds=65)
+        )
+        resend_resp = self.client.post(
+            '/api/auth/resend-otp/', {'challenge_token': reg_resp.data['challenge_token']}, format='json'
+        )
         self.assertEqual(resend_resp.status_code, status.HTTP_200_OK)
         self.assertEqual(len(mail.outbox), 2)
 
@@ -514,20 +543,22 @@ class ResidentLifecycleAndDeduplicationTests(APITestCase):
         self.assertIsNotNone(otp_match)
         otp_code = otp_match.group(1)
 
-        # 3. Verify succeeds with emailed OTP
+        # 3. Verify succeeds with emailed OTP and materializes the real User
         verify_resp = self.client.post(
             '/api/auth/verify-otp/',
-            {'user_id': reg_resp.data['user_id'], 'otp': otp_code},
+            {'challenge_token': resend_resp.data['challenge_token'], 'otp': otp_code},
             format='json',
         )
         self.assertEqual(verify_resp.status_code, status.HTTP_200_OK)
+        self.assertTrue(User.objects.filter(username='mail_tester').exists())
+        self.assertFalse(PendingRegistration.objects.filter(email='mailtester@test.local').exists())
 
         # 4. Forgot Password sends OTP email for active user
         forgot_resp = self.client.post('/api/auth/forgot-password/', {'email': 'mailtester@test.local'}, format='json')
         self.assertEqual(forgot_resp.status_code, status.HTTP_200_OK)
         self.assertEqual(len(mail.outbox), 3)
 
-        # 5. Simulated SMTP failure on new registration rolls back user creation and returns 503
+        # 5. Simulated SMTP failure on new registration cleans up PendingRegistration & challenge and returns 503
         with patch('api.email_utils.EmailMultiAlternatives.send', side_effect=OSError('SMTP connection refused')):
             fail_resp = self.client.post(
                 '/api/auth/register/',
@@ -536,12 +567,14 @@ class ResidentLifecycleAndDeduplicationTests(APITestCase):
             )
             self.assertEqual(fail_resp.status_code, status.HTTP_503_SERVICE_UNAVAILABLE)
             self.assertFalse(User.objects.filter(username='smtp_fail_user').exists())
+            self.assertFalse(PendingRegistration.objects.filter(username='smtp_fail_user').exists())
 
     def test_international_e164_phone_validation_and_legacy_tolerance(self):
-        # 1. Profile registration rejects missing country code, +63 with leading 0, malformed, or blank phone
+        # 1. Profile registration accepts 11-digit domestic and E.164 numbers, and rejects malformed or blank phones
         self.client.force_authenticate(user=self.resident_user)
         for bad_phone in (
-            '09171234567',
+            '0917123456',
+            '091712345678',
             '9206896304',
             '+6309171234567',
             '+639171234',
@@ -558,7 +591,7 @@ class ResidentLifecycleAndDeduplicationTests(APITestCase):
             )
             self.assertEqual(bad_resp.status_code, status.HTTP_400_BAD_REQUEST, msg=f"Expected 400 for {bad_phone!r}")
 
-        # 2. Direct contact PATCH on verified resident enforces country code and accepts PH & international E.164
+        # 2. Direct contact PATCH on verified resident accepts 11-digit domestic & international E.164, rejects malformed
         verified = Resident.objects.create(
             user=self.resident_user,
             first_name='Pedro',
@@ -570,8 +603,10 @@ class ResidentLifecycleAndDeduplicationTests(APITestCase):
             is_validated=True,
             request_status='NONE',
         )
-        no_cc_patch = self.client.patch('/api/user/profile/', {'contact_number': '09181234567'}, format='json')
-        self.assertEqual(no_cc_patch.status_code, status.HTTP_400_BAD_REQUEST)
+        bad_len_patch = self.client.patch('/api/user/profile/', {'contact_number': '9181234567'}, format='json')
+        self.assertEqual(bad_len_patch.status_code, status.HTTP_400_BAD_REQUEST)
+        good_local_patch = self.client.patch('/api/user/profile/', {'contact_number': '09181234567'}, format='json')
+        self.assertEqual(good_local_patch.status_code, status.HTTP_200_OK)
         good_ph_patch = self.client.patch('/api/user/profile/', {'contact_number': '+639181234567'}, format='json')
         self.assertEqual(good_ph_patch.status_code, status.HTTP_200_OK)
         verified.refresh_from_db()
@@ -582,7 +617,7 @@ class ResidentLifecycleAndDeduplicationTests(APITestCase):
         verified.refresh_from_db()
         self.assertEqual(verified.contact_number, '+14155552671')
 
-        # 3. Staff ResidentSerializer rejects edited bad phones, tolerates untouched legacy strings
+        # 3. Staff ResidentSerializer rejects edited bad phones, accepts 11-digit / E.164, tolerates untouched legacy strings
         legacy_res = Resident.objects.create(
             first_name='Lola',
             last_name='Basyang',
@@ -600,13 +635,19 @@ class ResidentLifecycleAndDeduplicationTests(APITestCase):
             format='json',
         )
         self.assertEqual(ok_legacy.status_code, status.HTTP_200_OK)
-        # Changing contact_number to another invalid phone without country code fails with 400
+        # Changing contact_number to malformed phone fails with 400
         bad_staff_edit = self.client.patch(
+            f'/api/residents/{legacy_res.id}/',
+            {'contact_number': '9179998888'},
+            format='json',
+        )
+        self.assertEqual(bad_staff_edit.status_code, status.HTTP_400_BAD_REQUEST)
+        good_local_staff_edit = self.client.patch(
             f'/api/residents/{legacy_res.id}/',
             {'contact_number': '09179998888'},
             format='json',
         )
-        self.assertEqual(bad_staff_edit.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(good_local_staff_edit.status_code, status.HTTP_200_OK)
         good_staff_edit = self.client.patch(
             f'/api/residents/{legacy_res.id}/',
             {'contact_number': '+639179998888'},
@@ -614,14 +655,20 @@ class ResidentLifecycleAndDeduplicationTests(APITestCase):
         )
         self.assertEqual(good_staff_edit.status_code, status.HTTP_200_OK)
 
-        # 4. Barangay Officials: empty allowed (optional), missing + rejected, E.164 accepted, untouched legacy tolerated
+        # 4. Barangay Officials: empty allowed (optional), 11-digit & E.164 accepted, malformed rejected, untouched legacy tolerated
         council_tab = OfficialTab.objects.create(name='Barangay Council', order=1)
         bad_off = self.client.post(
             '/api/barangay-officials/',
-            {'tab': council_tab.id, 'name': 'Kagawad Test', 'position': 'Kagawad', 'contact_number': '09171234567'},
+            {'tab': council_tab.id, 'name': 'Kagawad Test', 'position': 'Kagawad', 'contact_number': '0917123'},
             format='multipart',
         )
         self.assertEqual(bad_off.status_code, status.HTTP_400_BAD_REQUEST)
+        good_local_off = self.client.post(
+            '/api/barangay-officials/',
+            {'tab': council_tab.id, 'name': 'Kagawad Local', 'position': 'Kagawad', 'contact_number': '09171234567'},
+            format='multipart',
+        )
+        self.assertEqual(good_local_off.status_code, status.HTTP_201_CREATED)
         blank_off = self.client.post(
             '/api/barangay-officials/',
             {'tab': council_tab.id, 'name': 'Kagawad Blank', 'position': 'Kagawad', 'contact_number': ''},
@@ -633,12 +680,12 @@ class ResidentLifecycleAndDeduplicationTests(APITestCase):
             tab=council_tab,
             name='Hon. Legacy Official',
             position='Kagawad',
-            contact_number='09171234567',
+            contact_number='920-689-6304',
             order=2,
         )
         ok_off_patch = self.client.patch(
             f'/api/barangay-officials/{legacy_off.id}/',
-            {'position': 'Barangay Kagawad', 'contact_number': '09171234567'},
+            {'position': 'Barangay Kagawad', 'contact_number': '920-689-6304'},
             format='multipart',
         )
         self.assertEqual(ok_off_patch.status_code, status.HTTP_200_OK)
@@ -895,7 +942,7 @@ class ResidentLifecycleAndDeduplicationTests(APITestCase):
         self.assertEqual(by_id[hh_ten.id]['alleys'], ['Alley 10'])
         self.assertEqual(by_id[hh_ten.id]['alley_summary'], 'Alley 10')
         self.assertEqual(by_id[hh_two.id]['alleys'], ['Alley 2'])
-        self.assertEqual(by_id[hh_two.id]['member_count'], 1)
+        self.assertNotIn('member_count', by_id[hh_two.id])
         # Privacy check: neighbor names must never appear in available_households
         serialized = str(households)
         self.assertNotIn('NeighborTen', serialized)
@@ -1095,13 +1142,13 @@ class ResidentLifecycleAndDeduplicationTests(APITestCase):
             {'first_name': 'Child', 'last_name': 'Head', 'birth_date': '2018-02-02', 'relationship_to_head': 'Cousin'},
             {'first_name': 'Child', 'last_name': 'Head', 'birth_date': future_date, 'relationship_to_head': 'Child'},
             {'first_name': 'Child', 'last_name': 'Head', 'birth_date': '2018-02-02', 'sex': 'Unknown', 'relationship_to_head': 'Child'},
-            {'first_name': 'Child', 'last_name': 'Head', 'birth_date': '2018-02-02', 'relationship_to_head': 'Child', 'contact_number': '09171234567'},
+            {'first_name': 'Child', 'last_name': 'Head', 'birth_date': '2018-02-02', 'relationship_to_head': 'Child', 'contact_number': '12345'},
         ):
             bad_resp = self.client.post('/api/user/profile/household-members/', bad_payload, format='multipart')
             self.assertEqual(bad_resp.status_code, status.HTTP_400_BAD_REQUEST, msg=f"Expected 400 for {bad_payload!r}")
 
-        # 3. Valid dependent added without phone/ID, Unemployed clears occupation, inherits Head household + resolved Alley
-        ok_resp = self.client.post(
+        # 3. Valid dependent (< 15) added without phone/ID, blocks underage Unemployed, inherits Head household + resolved Alley
+        under15_unemp = self.client.post(
             '/api/user/profile/household-members/',
             {
                 'first_name': 'Ana',
@@ -1110,7 +1157,23 @@ class ResidentLifecycleAndDeduplicationTests(APITestCase):
                 'sex': 'female',
                 'relationship_to_head': 'child',
                 'employment_status': 'Unemployed',
-                'occupation': 'ShouldClear',
+                'contact_number': '',
+            },
+            format='multipart',
+        )
+        self.assertEqual(under15_unemp.status_code, status.HTTP_400_BAD_REQUEST)
+
+        ok_resp = self.client.post(
+            '/api/user/profile/household-members/',
+            {
+                'first_name': 'Ana',
+                'last_name': 'Head',
+                'birth_date': '2018-05-12',
+                'sex': 'female',
+                'relationship_to_head': 'child',
+                'employment_status': 'Not in Labor Force',
+                'not_in_labor_force_reason': 'Student',
+                'occupation': 'Student',
                 'contact_number': '',
             },
             format='multipart',
@@ -1126,7 +1189,9 @@ class ResidentLifecycleAndDeduplicationTests(APITestCase):
         self.assertEqual(ana_obj.purok, 'Alley 2')
         self.assertEqual(ana_obj.relationship_to_head, 'Child')
         self.assertEqual(ana_obj.sex, 'Female')
-        self.assertEqual(ana_obj.occupation, '')
+        self.assertEqual(ana_obj.employment_status, 'Not in Labor Force')
+        self.assertEqual(ana_obj.not_in_labor_force_reason, 'Student')
+        self.assertEqual(ana_obj.occupation, 'Student')
         self.assertEqual(ana_obj.email_address, '')
         self.assertEqual(ana_obj.request_status, 'PENDING_VALIDATION')
         self.assertEqual(ana_obj.approval_type, 'NEW')
@@ -1134,7 +1199,13 @@ class ResidentLifecycleAndDeduplicationTests(APITestCase):
         # Duplicate against approved member in household & pending member in household fail with RES-XXXXX
         dup_app = self.client.post(
             '/api/user/profile/household-members/',
-            {'first_name': 'Maria', 'last_name': 'Spouse', 'birth_date': '1987-06-15', 'relationship_to_head': 'Spouse'},
+            {
+                'first_name': 'Maria',
+                'last_name': 'Spouse',
+                'birth_date': '1987-06-15',
+                'relationship_to_head': 'Spouse',
+                'contact_number': '09171234567',
+            },
             format='multipart',
         )
         self.assertEqual(dup_app.status_code, status.HTTP_400_BAD_REQUEST)
@@ -1292,6 +1363,7 @@ class ResidentLifecycleAndDeduplicationTests(APITestCase):
                 'birth_date': '2004-07-04',
                 'sex': 'Male',
                 'relationship_to_head': 'Child',
+                'contact_number': '09171234567',
                 'id_picture': make_test_image('miguel_v1.png'),
             },
             format='multipart',
@@ -1346,7 +1418,13 @@ class ResidentLifecycleAndDeduplicationTests(APITestCase):
         self.client.force_authenticate(user=self.resident_user)
         rej_dup = self.client.post(
             '/api/user/profile/household-members/',
-            {'first_name': 'Miguel', 'last_name': 'HeadA', 'birth_date': '2004-07-04', 'relationship_to_head': 'Child'},
+            {
+                'first_name': 'Miguel',
+                'last_name': 'HeadA',
+                'birth_date': '2004-07-04',
+                'relationship_to_head': 'Child',
+                'contact_number': '09171234567',
+            },
             format='multipart',
         )
         self.assertEqual(rej_dup.status_code, status.HTTP_400_BAD_REQUEST)
@@ -1377,6 +1455,7 @@ class ResidentLifecycleAndDeduplicationTests(APITestCase):
                 'birth_date': '2004-07-05',
                 'sex': 'Male',
                 'relationship_to_head': 'Child',
+                'contact_number': '09171234567',
                 'clear_id_picture': 'true',
             },
             format='multipart',
@@ -1449,6 +1528,9 @@ class ResidentLifecycleAndDeduplicationTests(APITestCase):
 class FeatureImprovementsAndSecurityTests(APITestCase):
     def setUp(self):
         from .models import BarangaySettings, Household
+
+        cache.clear()
+        self.addCleanup(cache.clear)
 
         self.admin_user = User.objects.create_user(username='fi_admin', email='fi_admin@test.local', password='Password123!')
         UserProfile.objects.create(user=self.admin_user, role='ADMIN', display_name='Chief Admin')
@@ -1759,20 +1841,30 @@ class FeatureImprovementsAndSecurityTests(APITestCase):
 
     def test_display_names_across_register_profile_staff_and_audit_logs(self):
         from unittest.mock import patch
+        from .models import EmailOTPChallenge, PendingRegistration
 
-        # 1. Register stores display_name cleanly
-        with patch('api.email_utils.send_otp_email', return_value=True):
-            reg_resp = self.client.post(
-                '/api/auth/register/',
-                {
-                    'username': 'new_res_dn',
-                    'email': 'new_res_dn@test.local',
-                    'password': 'Password123!',
-                    'display_name': 'Juan Dela Cruz',
-                },
-                format='json',
-            )
+        mail.outbox.clear()
+        # 1. Register stages display_name in PendingRegistration, then materializes UserProfile on verify
+        reg_resp = self.client.post(
+            '/api/auth/register/',
+            {
+                'username': 'new_res_dn',
+                'email': 'new_res_dn@test.local',
+                'password': 'Password123!',
+                'display_name': 'Juan Dela Cruz',
+            },
+            format='json',
+        )
         self.assertEqual(reg_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(PendingRegistration.objects.get(username='new_res_dn').display_name, 'Juan Dela Cruz')
+        otp_match = re.search(r'Verification Code:\s*(\d{6})', mail.outbox[-1].body)
+        self.assertIsNotNone(otp_match)
+        ver_resp = self.client.post(
+            '/api/auth/verify-otp/',
+            {'challenge_token': reg_resp.data['challenge_token'], 'otp': otp_match.group(1)},
+            format='json',
+        )
+        self.assertEqual(ver_resp.status_code, status.HTTP_200_OK)
         reg_user = User.objects.get(username='new_res_dn')
         self.assertEqual(reg_user.otp_profile.display_name, 'Juan Dela Cruz')
 
@@ -2315,15 +2407,16 @@ class FeatureImprovementsAndSecurityTests(APITestCase):
             self.assertEqual(anti_enum.status_code, status.HTTP_200_OK)
             self.assertIn('message', anti_enum.data)
 
-        # Legacy /api/register/ (UserSerializer) enforces the same username & NIST password rules
+        # Legacy /api/register/ endpoint is disabled (410 Gone); UserSerializer still enforces username & password rules
         self.assertEqual(
             self.client.post('/api/register/', {'username': 'bad user', 'password': 'Password123!'}, format='json').status_code,
-            status.HTTP_400_BAD_REQUEST,
+            status.HTTP_410_GONE,
         )
-        self.assertEqual(
-            self.client.post('/api/register/', {'username': 'legacy_ok1', 'password': 'MyLegacy_OK1!'}, format='json').status_code,
-            status.HTTP_400_BAD_REQUEST,
-        )
+        from .serializers import UserSerializer
+        bad_u_ser = UserSerializer(data={'username': 'bad user', 'password': 'Password123!'})
+        self.assertFalse(bad_u_ser.is_valid())
+        bad_p_ser = UserSerializer(data={'username': 'legacy_ok1', 'password': 'MyLegacy_OK1!'})
+        self.assertFalse(bad_p_ser.is_valid())
 
         # 2. Admin Hub staff creation enforces username rules, iexact uniqueness, and NIST password check
         self.client.force_authenticate(user=self.admin_user)
@@ -2358,12 +2451,15 @@ class FeatureImprovementsAndSecurityTests(APITestCase):
             ).status_code,
             status.HTTP_400_BAD_REQUEST,
         )
-        res_profile = res_user.otp_profile
-        res_profile.email_otp = make_password('123456')
-        res_profile.otp_created_at = self.staff_user.date_joined
         from django.utils import timezone
-        res_profile.otp_created_at = timezone.now()
-        res_profile.save()
+        from .models import EmailOTPChallenge
+        EmailOTPChallenge.objects.create(
+            purpose='password_reset',
+            target_email=res_user.email,
+            user=res_user,
+            code_hash=make_password('123456'),
+            expires_at=timezone.now() + timedelta(minutes=10),
+        )
         self.client.force_authenticate(user=None)
         self.assertEqual(
             self.client.post(
@@ -2859,14 +2955,20 @@ class NotificationSystemAndSSETests(APITestCase):
 
         # 2. Public ACTIVITY event notifies residents; internal AGENDA notifies officials only
         self.client.force_authenticate(user=self.staff_user)
+        now = timezone.now().replace(microsecond=0)
+        act_start = now + timedelta(days=2)
+        act_end = act_start + timedelta(hours=4)
+        agenda_start = now + timedelta(days=3)
+        agenda_end = agenda_start + timedelta(hours=2)
+
         act_resp = self.client.post(
             '/api/events/',
             {
                 'title': 'Medical Mission',
                 'event_type': 'ACTIVITY',
                 'description': 'Free checkups at Barangay Hall',
-                'start_time': '2026-12-01T08:00:00Z',
-                'end_time': '2026-12-01T12:00:00Z',
+                'start_time': act_start.isoformat(),
+                'end_time': act_end.isoformat(),
             },
             format='json',
         )
@@ -2881,8 +2983,8 @@ class NotificationSystemAndSSETests(APITestCase):
                 'title': 'Closed Session Budget Review',
                 'event_type': 'AGENDA',
                 'description': 'Officials only meeting',
-                'start_time': '2026-12-02T09:00:00Z',
-                'end_time': '2026-12-02T11:00:00Z',
+                'start_time': agenda_start.isoformat(),
+                'end_time': agenda_end.isoformat(),
             },
             format='json',
         )
@@ -4118,6 +4220,8 @@ class AiAssistantAnnouncementGroundingTests(APITestCase):
 
 class FullProfileAndHouseholdMemberUpdateTests(APITestCase):
     def setUp(self):
+        cache.clear()
+        self.addCleanup(cache.clear)
         self.temp_media = tempfile.mkdtemp(prefix='test_full_upd_media_')
         self.media_override = override_settings(MEDIA_ROOT=self.temp_media)
         self.media_override.enable()
@@ -4533,3 +4637,561 @@ class FullProfileAndHouseholdMemberUpdateTests(APITestCase):
 
 
 
+
+
+@override_settings(MEDIA_ROOT=TEST_MEDIA_ROOT)
+class RemediationPlanVerificationTests(APITestCase):
+    def setUp(self):
+        cache.clear()
+        self.addCleanup(cache.clear)
+        mail.outbox.clear()
+
+        self.admin_user = User.objects.create_user(
+            username='rem_admin', email='rem_admin@test.local', password='Password123!'
+        )
+        UserProfile.objects.create(user=self.admin_user, role='ADMIN', display_name='Rem Admin')
+
+        self.staff_user = User.objects.create_user(
+            username='rem_staff', email='rem_staff@test.local', password='Password123!'
+        )
+        UserProfile.objects.create(user=self.staff_user, role='STAFF', display_name='Rem Staff', must_change_password=True)
+
+        self.captain_user = User.objects.create_user(
+            username='rem_captain', email='rem_captain@test.local', password='Password123!'
+        )
+        UserProfile.objects.create(user=self.captain_user, role='CAPTAIN', display_name='Rem Captain')
+
+        self.resident_user = User.objects.create_user(
+            username='rem_res', email='rem_res@test.local', password='Password123!'
+        )
+        UserProfile.objects.create(user=self.resident_user, role='RESIDENT', display_name='Rem Resident')
+
+    def test_eight_char_password_policy_across_all_endpoints(self):
+        # 1. Public registration enforces >= 8 chars + complexity
+        self.client.force_authenticate(user=None)
+        too_short = self.client.post(
+            '/api/auth/register/',
+            {'username': 'pw_short1', 'email': 'pwshort1@test.local', 'password': 'Aa1!xyz'},
+            format='json',
+        )
+        self.assertEqual(too_short.status_code, status.HTTP_400_BAD_REQUEST)
+
+        exact_eight = self.client.post(
+            '/api/auth/register/',
+            {'username': 'user_acct8', 'email': 'pwvalid8@test.local', 'password': 'C0mpl3x!'},
+            format='json',
+        )
+        self.assertEqual(exact_eight.status_code, status.HTTP_200_OK)
+
+        # 2. Admin staff creation & password reset enforce 8-char complexity
+        self.client.force_authenticate(user=self.admin_user)
+        staff_short = self.client.post(
+            '/api/admin/staff-management/',
+            {'username': 'stf_short', 'email': 'stfshort@test.local', 'password': 'Aa1!xyz', 'role': 'STAFF'},
+            format='json',
+        )
+        self.assertEqual(staff_short.status_code, status.HTTP_400_BAD_REQUEST)
+
+        staff_reset_short = self.client.patch(
+            '/api/admin/staff-management/',
+            {'user_id': self.staff_user.id, 'action_type': 'reset_password', 'new_password': 'Aa1!xyz'},
+            format='json',
+        )
+        self.assertEqual(staff_reset_short.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # 3. Change temporary password & ChangePasswordView enforce 8-char complexity
+        self.client.force_authenticate(user=self.staff_user)
+        temp_short = self.client.post(
+            '/api/auth/change-temporary-password/',
+            {'new_password': 'Aa1!xyz', 'confirm_password': 'Aa1!xyz'},
+            format='json',
+        )
+        self.assertEqual(temp_short.status_code, status.HTTP_400_BAD_REQUEST)
+
+        temp_ok = self.client.post(
+            '/api/auth/change-temporary-password/',
+            {'new_password': 'Valid8!a', 'confirm_password': 'Valid8!a'},
+            format='json',
+        )
+        self.assertEqual(temp_ok.status_code, status.HTTP_200_OK)
+
+        chg_short = self.client.post(
+            '/api/auth/change-password/',
+            {'current_password': 'Valid8!a', 'new_password': 'Aa1!xyz', 'confirm_password': 'Aa1!xyz'},
+            format='json',
+        )
+        self.assertEqual(chg_short.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_scoped_otp_resend_overlap_cooldown_and_attempt_lockout(self):
+        from django.utils import timezone
+        from .models import EmailOTPChallenge, PendingRegistration
+
+        self.client.force_authenticate(user=None)
+        reg = self.client.post(
+            '/api/auth/register/',
+            {'username': 'otp_flow1', 'email': 'otpflow1@test.local', 'password': 'Password123!'},
+            format='json',
+        )
+        self.assertEqual(reg.status_code, status.HTTP_200_OK)
+        token_1 = reg.data['challenge_token']
+        code_1 = re.search(r'Verification Code:\s*(\d{6})', mail.outbox[0].body).group(1)
+
+        # Cooldown blocks immediate resend
+        too_soon = self.client.post('/api/auth/resend-otp/', {'challenge_token': token_1}, format='json')
+        self.assertEqual(too_soon.status_code, status.HTTP_429_TOO_MANY_REQUESTS)
+
+        # Backdate -> resend #2 (now 2 overlapping valid codes exist)
+        EmailOTPChallenge.objects.filter(target_email='otpflow1@test.local').update(
+            created_at=timezone.now() - timedelta(seconds=65)
+        )
+        resend_2 = self.client.post('/api/auth/resend-otp/', {'challenge_token': token_1}, format='json')
+        self.assertEqual(resend_2.status_code, status.HTTP_200_OK)
+        code_2 = re.search(r'Verification Code:\s*(\d{6})', mail.outbox[1].body).group(1)
+
+        # Backdate -> resend #3 (keeps latest 2: code_2 + code_3; invalidates code_1!)
+        EmailOTPChallenge.objects.filter(target_email='otpflow1@test.local').update(
+            created_at=timezone.now() - timedelta(seconds=65)
+        )
+        resend_3 = self.client.post(
+            '/api/auth/resend-otp/', {'challenge_token': resend_2.data['challenge_token']}, format='json'
+        )
+        self.assertEqual(resend_3.status_code, status.HTTP_200_OK)
+        token_3 = resend_3.data['challenge_token']
+
+        # Invalidated oldest code_1 fails, whereas earlier overlapping code_2 succeeds (late Gmail delivery tolerance!)
+        fail_old = self.client.post(
+            '/api/auth/verify-otp/',
+            {'challenge_token': token_3, 'otp': code_1},
+            format='json',
+        )
+        self.assertEqual(fail_old.status_code, status.HTTP_400_BAD_REQUEST)
+
+        ok_overlap = self.client.post(
+            '/api/auth/verify-otp/',
+            {'challenge_token': token_3, 'otp': code_2},
+            format='json',
+        )
+        self.assertEqual(ok_overlap.status_code, status.HTTP_200_OK)
+        self.assertTrue(User.objects.filter(username='otp_flow1').exists())
+        self.assertFalse(PendingRegistration.objects.filter(email='otpflow1@test.local').exists())
+
+        # Attempt lockout: 5 wrong OTP attempts invalidate batch and return 429 on Forgot Password reset
+        forgot = self.client.post('/api/auth/forgot-password/', {'email': 'otpflow1@test.local'}, format='json')
+        self.assertEqual(forgot.status_code, status.HTTP_200_OK)
+        # Anti-enumeration check on non-existent email returns identical 200
+        forgot_missing = self.client.post('/api/auth/forgot-password/', {'email': 'nobody_here@test.local'}, format='json')
+        self.assertEqual(forgot_missing.status_code, status.HTTP_200_OK)
+        self.assertEqual(forgot.data['message'], forgot_missing.data['message'])
+
+        for _ in range(4):
+            bad_try = self.client.post(
+                '/api/auth/reset-password/',
+                {'email': 'otpflow1@test.local', 'otp': '000000', 'new_password': 'NewValid123!'},
+                format='json',
+            )
+            self.assertEqual(bad_try.status_code, status.HTTP_400_BAD_REQUEST)
+
+        fifth_try = self.client.post(
+            '/api/auth/reset-password/',
+            {'email': 'otpflow1@test.local', 'otp': '000000', 'new_password': 'NewValid123!'},
+            format='json',
+        )
+        self.assertEqual(fifth_try.status_code, status.HTTP_429_TOO_MANY_REQUESTS)
+
+    def test_authenticated_change_password_and_change_email_with_otp(self):
+        from .models import SessionLog
+
+        self.client.force_authenticate(user=self.resident_user)
+
+        # Wrong current password & mismatched confirm rejected
+        self.assertEqual(
+            self.client.post(
+                '/api/auth/change-password/',
+                {'current_password': 'WrongPass1!', 'new_password': 'UpdatedPass1!', 'confirm_password': 'UpdatedPass1!'},
+                format='json',
+            ).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        self.assertEqual(
+            self.client.post(
+                '/api/auth/change-password/',
+                {'current_password': 'Password123!', 'new_password': 'UpdatedPass1!', 'confirm_password': 'DifferentPass1!'},
+                format='json',
+            ).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        # Valid change password succeeds + old password fails login + new password logs in
+        ok_pwd = self.client.post(
+            '/api/auth/change-password/',
+            {'current_password': 'Password123!', 'new_password': 'UpdatedPass1!', 'confirm_password': 'UpdatedPass1!'},
+            format='json',
+        )
+        self.assertEqual(ok_pwd.status_code, status.HTTP_200_OK)
+        self.assertTrue(SessionLog.objects.filter(user=self.resident_user, action='Changed Account Password').exists())
+
+        self.client.force_authenticate(user=None)
+        self.assertEqual(
+            self.client.post('/api/token/', {'username': 'rem_res', 'password': 'Password123!'}, format='json').status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+        self.assertEqual(
+            self.client.post('/api/token/', {'username': 'rem_res', 'password': 'UpdatedPass1!'}, format='json').status_code,
+            status.HTTP_200_OK,
+        )
+
+        # Authenticated change login email OTP workflow
+        self.client.force_authenticate(user=self.resident_user)
+        # Duplicate email blocked
+        dup_email_req = self.client.post(
+            '/api/auth/change-email/request/',
+            {'current_password': 'UpdatedPass1!', 'new_email': 'rem_admin@test.local'},
+            format='json',
+        )
+        self.assertEqual(dup_email_req.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Valid request dispatches OTP without changing email prematurely
+        mail.outbox.clear()
+        email_req = self.client.post(
+            '/api/auth/change-email/request/',
+            {'current_password': 'UpdatedPass1!', 'new_email': 'rem_res_new@test.local'},
+            format='json',
+        )
+        self.assertEqual(email_req.status_code, status.HTTP_200_OK)
+        self.resident_user.refresh_from_db()
+        self.assertEqual(self.resident_user.email, 'rem_res@test.local')
+        otp_code = re.search(r'Verification Code:\s*(\d{6})', mail.outbox[0].body).group(1)
+
+        confirm_resp = self.client.post(
+            '/api/auth/change-email/confirm/',
+            {'challenge_token': email_req.data['challenge_token'], 'otp': otp_code},
+            format='json',
+        )
+        self.assertEqual(confirm_resp.status_code, status.HTTP_200_OK)
+        self.resident_user.refresh_from_db()
+        self.assertEqual(self.resident_user.email, 'rem_res_new@test.local')
+        self.assertTrue(SessionLog.objects.filter(user=self.resident_user, action='Updated Login Email').exists())
+
+        me_resp = self.client.get('/api/auth/me/')
+        self.assertEqual(me_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(me_resp.data['email'], 'rem_res_new@test.local')
+
+    def test_portal_adult_enforcement_and_census_minor_age_guards(self):
+        from .models import Household, SessionLog
+
+        minor_bdate = (date.today() - timedelta(days=365 * 10)).strftime('%Y-%m-%d')
+        teen_16_bdate = (date.today() - timedelta(days=365 * 16)).strftime('%Y-%m-%d')
+        adult_bdate = (date.today() - timedelta(days=365 * 25)).strftime('%Y-%m-%d')
+        hh = Household.objects.create(address='Test Street 1, Alley 1', purok='Alley 1', location=Point(120.88, 14.38))
+
+        # 1. Self-registering portal account holder (< 18) is strictly blocked
+        self.client.force_authenticate(user=self.resident_user)
+        under18_portal = self.client.post(
+            '/api/user/profile/',
+            {
+                'first_name': 'Young',
+                'last_name': 'Portal',
+                'birth_date': teen_16_bdate,
+                'sex': 'Male',
+                'civil_status': 'Single',
+                'citizenship': 'Filipino',
+                'purok': 'Alley 1',
+                'contact_number': '09171234567',
+                'relationship_to_head': 'Head',
+                'household': str(hh.id),
+                'employment_status': 'Not in Labor Force',
+                'not_in_labor_force_reason': 'Student',
+            },
+            format='multipart',
+        )
+        self.assertEqual(under18_portal.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # 2. Admin census (ResidentSerializer & PATCH /api/residents/<id>/): minor (<18/<15) guards + adult required phone
+        self.client.force_authenticate(user=self.admin_user)
+        teen_res = Resident.objects.create(
+            first_name='Teen',
+            last_name='Minor',
+            birth_date=date.today() - timedelta(days=365 * 16),
+            sex='Male',
+            civil_status='Single',
+            citizenship='Filipino',
+            purok='Alley 1',
+            household=hh,
+            relationship_to_head='Child',
+            is_approved=True,
+            is_validated=True,
+        )
+        child_res = Resident.objects.create(
+            first_name='Bata',
+            last_name='Child',
+            birth_date=date.today() - timedelta(days=365 * 10),
+            sex='Female',
+            civil_status='Single',
+            citizenship='Filipino',
+            purok='Alley 1',
+            household=hh,
+            relationship_to_head='Child',
+            is_approved=True,
+            is_validated=True,
+        )
+        adult_res = Resident.objects.create(
+            first_name='Adult',
+            last_name='Head',
+            birth_date=date.today() - timedelta(days=365 * 25),
+            sex='Female',
+            civil_status='Single',
+            citizenship='Filipino',
+            purok='Alley 1',
+            household=hh,
+            relationship_to_head='Head',
+            contact_number='09171234567',
+            is_approved=True,
+            is_validated=True,
+        )
+
+        self.assertEqual(
+            self.client.patch(f'/api/residents/{teen_res.id}/', {'is_registered_voter': True}, format='json').status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        self.assertEqual(
+            self.client.patch(f'/api/residents/{teen_res.id}/', {'civil_status': 'Married'}, format='json').status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        self.assertEqual(
+            self.client.patch(
+                f'/api/residents/{child_res.id}/',
+                {'employment_status': 'Employed', 'occupation': 'Helper'},
+                format='json',
+            ).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        self.assertEqual(
+            self.client.patch(f'/api/residents/{adult_res.id}/', {'contact_number': '12345'}, format='json').status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        # Household member submission requires contact_number for 18+ adults
+        head_user = User.objects.create_user(username='hh_adult_chk', email='hhachk@test.local', password='Password123!')
+        UserProfile.objects.create(user=head_user, role='RESIDENT')
+        Resident.objects.create(
+            user=head_user,
+            first_name='Head',
+            last_name='Checker',
+            birth_date=date.today() - timedelta(days=365 * 30),
+            purok='Alley 1',
+            contact_number='09171234567',
+            household=hh,
+            relationship_to_head='Head',
+            is_approved=True,
+            is_validated=True,
+        )
+        self.client.force_authenticate(user=head_user)
+        hh_adult_no_phone = self.client.post(
+            '/api/user/profile/household-members/',
+            {
+                'first_name': 'Adult',
+                'last_name': 'MemberNoPhone',
+                'birth_date': adult_bdate,
+                'sex': 'Female',
+                'relationship_to_head': 'Spouse',
+                'contact_number': '',
+            },
+            format='multipart',
+        )
+        self.assertEqual(hh_adult_no_phone.status_code, status.HTTP_400_BAD_REQUEST)
+        self.client.force_authenticate(user=self.admin_user)
+
+        # Valid minor (< 15) update without phone succeeds
+        minor_ok = self.client.patch(
+            f'/api/residents/{child_res.id}/',
+            {
+                'employment_status': 'Not in Labor Force',
+                'not_in_labor_force_reason': 'Student',
+                'occupation': 'Student',
+                'contact_number': '',
+            },
+            format='json',
+        )
+        self.assertEqual(minor_ok.status_code, status.HTTP_200_OK)
+
+        # bulk_update_welfare blocks marking a minor as registered voter
+        bulk_voter_minor = self.client.post(
+            '/api/residents/bulk_update_welfare/',
+            {'ids': [child_res.id], 'flags': {'is_registered_voter': True}},
+            format='json',
+        )
+        self.assertEqual(bulk_voter_minor.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # import_excel enforces age rules + writes SessionLog
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = 'DATA'
+        ws.append([
+            'INHABITANT TYPE', 'LAST NAME', 'FIRST NAME', 'MIDDLE NAME', 'SUFFIX',
+            'BIRTH PLACE', 'BIRTHDATE (YYYY-MM-DD)', 'SEX', 'CIVIL STATUS', 'CITIZENSHIP',
+            'PROFESSION/ OCCUPATION', 'CONTACT NUMBER', 'EMAIL ADDRESS',
+            'HIGHEST EDUCATIONAL ATTAINMENT', "MOTHER'S FIRST NAME", "MOTHER'S MIDDLE NAME", "MOTHER'S LAST NAME"
+        ])
+        # Invalid row: minor < 15 with Baker occupation
+        ws.append(['NON-MIGRANT', 'BadChild', 'Kid', '', '', 'Cavite', minor_bdate, 'Male', 'Single', 'Filipino', 'Baker', '', '', '', '', '', ''])
+        # Valid row: minor < 15 student
+        ws.append(['NON-MIGRANT', 'GoodChild', 'Nene', '', '', 'Cavite', minor_bdate, 'Female', 'Single', 'Filipino', 'Student', '', '', '', '', '', ''])
+        buf = io.BytesIO()
+        wb.save(buf)
+        buf.seek(0)
+        xlsx = SimpleUploadedFile('c.xlsx', buf.read(), content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+        imp_resp = self.client.post('/api/residents/import-excel/', {'file': xlsx}, format='multipart')
+        self.assertEqual(imp_resp.status_code, status.HTTP_200_OK)
+        self.assertTrue(Resident.objects.filter(last_name='GoodChild').exists())
+        self.assertFalse(Resident.objects.filter(last_name='BadChild').exists())
+        self.assertTrue(SessionLog.objects.filter(user=self.admin_user, action__icontains='Excel').exists())
+
+    def test_announcement_media_whitelist_and_magic_bytes(self):
+        self.client.force_authenticate(user=self.admin_user)
+
+        # Rejects non-media extension (.pcap) & spoofed magic bytes (.png with PCAP header)
+        pcap = SimpleUploadedFile('capture.pcap', b'\xd4\xc3\xb2\xa1\x02\x00\x04\x00', content_type='application/octet-stream')
+        bad_ext = self.client.post(
+            '/api/announcements/',
+            {'title': 'Bad', 'content': 'Desc', 'categories': json.dumps(['Announcement']), 'attachment': pcap},
+            format='multipart',
+        )
+        self.assertEqual(bad_ext.status_code, status.HTTP_400_BAD_REQUEST)
+
+        spoofed_png = SimpleUploadedFile('fake.png', b'\xd4\xc3\xb2\xa1notapng', content_type='image/png')
+        bad_magic = self.client.post(
+            '/api/announcements/',
+            {'title': 'Spoofed', 'content': 'Desc', 'categories': json.dumps(['Announcement']), 'attachment': spoofed_png},
+            format='multipart',
+        )
+        self.assertEqual(bad_magic.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Accepts valid PNG & valid MP4 header
+        ok_png = self.client.post(
+            '/api/announcements/',
+            {'title': 'Valid Img', 'content': 'Desc', 'categories': json.dumps(['Announcement']), 'attachment': make_test_image('ok.png')},
+            format='multipart',
+        )
+        self.assertEqual(ok_png.status_code, status.HTTP_201_CREATED)
+
+        mp4 = SimpleUploadedFile('clip.mp4', b'\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom', content_type='video/mp4')
+        ok_mp4 = self.client.post(
+            '/api/announcements/',
+            {'title': 'Valid Vid', 'content': 'Desc', 'categories': json.dumps(['Announcement']), 'attachment': mp4},
+            format='multipart',
+        )
+        self.assertEqual(ok_mp4.status_code, status.HTTP_201_CREATED)
+
+    def test_dashboard_form_c_ai_vulnerable_parity_and_staff_minor_filter(self):
+        from .demographics_analytics import get_cached_demographics_analytics
+        from .reports import get_rbi_form_c_data
+
+        minor_bdate = date.today() - timedelta(days=365 * 10)
+        senior_bdate = date.today() - timedelta(days=365 * 65)
+        adult1_bdate = date.today() - timedelta(days=365 * 30)
+        adult2_bdate = date.today() - timedelta(days=365 * 35)
+
+        # Overlap: minor ALSO has PWD -> must count once across all 3 aggregates (total vulnerable = 3)
+        minor_pwd = Resident.objects.create(
+            first_name='Minor', last_name='Pwd', birth_date=minor_bdate, sex='Male', purok='Alley 1',
+            is_pwd=True, is_approved=True, is_validated=True,
+        )
+        senior_res = Resident.objects.create(
+            first_name='Lola', last_name='Senior', birth_date=senior_bdate, sex='Female', purok='Alley 1',
+            is_senior_citizen=True, is_approved=True, is_validated=True,
+        )
+        adult_pwd = Resident.objects.create(
+            first_name='Adult', last_name='Pwd', birth_date=adult1_bdate, sex='Male', purok='Alley 1',
+            is_pwd=True, is_approved=True, is_validated=True,
+        )
+        non_vuln = Resident.objects.create(
+            first_name='Plain', last_name='Voter', birth_date=adult2_bdate, sex='Female', purok='Alley 1',
+            is_registered_voter=True, is_approved=True, is_validated=True,
+        )
+
+        self.client.force_authenticate(user=self.staff_user)
+        stats_resp = self.client.get('/api/dashboard-stats/')
+        self.assertEqual(stats_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(stats_resp.data['total_residents'], 4)
+        self.assertEqual(stats_resp.data['welfare_beneficiaries'], 3)
+        self.assertEqual(stats_resp.data['registered_voters'], 1)
+
+        minors_chart = next(row for row in stats_resp.data['charts']['welfare'] if row['name'] == 'Minors (<18)')
+        self.assertEqual(minors_chart['value'], 1)
+
+        form_c = get_rbi_form_c_data()
+        analytics = get_cached_demographics_analytics()
+        self.assertEqual(form_c['sectors']['vulnerable']['total'], 3)
+        self.assertEqual(analytics['briefing']['summary_meta']['vulnerable_total'], 3)
+
+        # Staff can filter by is_minor=true and is_vulnerable=true, while birth_date stays redacted (None)!
+        minor_filter = self.client.get('/api/residents/?is_minor=true')
+        self.assertEqual(minor_filter.status_code, status.HTTP_200_OK)
+        minor_results = minor_filter.data.get('results', minor_filter.data)
+        self.assertEqual([r['id'] for r in minor_results], [minor_pwd.id])
+        self.assertIsNone(minor_results[0]['birth_date'])
+
+        vuln_filter = self.client.get('/api/residents/?is_vulnerable=true')
+        vuln_ids = {r['id'] for r in vuln_filter.data.get('results', vuln_filter.data)}
+        self.assertEqual(vuln_ids, {minor_pwd.id, senior_res.id, adult_pwd.id})
+
+        # Admin bulk_update_welfare updates history + invalidates dashboard cache
+        self.client.force_authenticate(user=self.admin_user)
+        upd_resp = self.client.post(
+            '/api/residents/bulk_update_welfare/',
+            {'ids': [non_vuln.id], 'flags': {'is_4ps_beneficiary': True}},
+            format='json',
+        )
+        self.assertEqual(upd_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(non_vuln.history.count(), 2)
+        stats_after = self.client.get('/api/dashboard-stats/')
+        self.assertEqual(stats_after.data['welfare_beneficiaries'], 4)
+
+    def test_audit_logs_coverage_filters_and_media_download_only_logging(self):
+        from urllib.parse import urlparse
+        from .models import BarangayOfficial, OfficialCommitteeMembership, OfficialTab, SessionLog
+
+        self.client.force_authenticate(user=self.admin_user)
+        ann = self.client.post(
+            '/api/announcements/',
+            {'title': 'Media Audit', 'content': 'Desc', 'categories': json.dumps(['Announcement']), 'attachment': make_test_image('audit_pic.png')},
+            format='multipart',
+        )
+        self.assertEqual(ann.status_code, status.HTTP_201_CREATED)
+        att_path = urlparse(ann.data['attachment']).path
+
+        # Inline GET does NOT record Downloaded file log
+        SessionLog.objects.filter(action__startswith='Downloaded file:').delete()
+        inline_resp = self.client.get(att_path)
+        self.assertEqual(inline_resp.status_code, status.HTTP_200_OK)
+        b''.join(inline_resp.streaming_content)
+        if getattr(inline_resp, 'file_to_stream', None):
+            inline_resp.file_to_stream.close()
+        self.assertFalse(SessionLog.objects.filter(action__startswith='Downloaded file:').exists())
+
+        # Explicit ?download=1 DOES record Downloaded file log
+        dl_resp = self.client.get(f'{att_path}?download=1')
+        self.assertEqual(dl_resp.status_code, status.HTTP_200_OK)
+        b''.join(dl_resp.streaming_content)
+        if getattr(dl_resp, 'file_to_stream', None):
+            dl_resp.file_to_stream.close()
+        self.assertTrue(SessionLog.objects.filter(user=self.admin_user, action__startswith='Downloaded file:').exists())
+
+        # Failed login writes anonymous SessionLog with 'Anonymous / Unknown' actor & filters cleanly via Session Event
+        self.client.force_authenticate(user=None)
+        self.client.post('/api/token/', {'username': 'unknown_ghost', 'password': 'WrongPassword1!'}, format='json')
+
+        self.client.force_authenticate(user=self.admin_user)
+        sess_logs = self.client.get('/api/admin/audit-logs/?action=Session+Event')
+        self.assertEqual(sess_logs.status_code, status.HTTP_200_OK)
+        sess_results = sess_logs.data.get('results', [])
+        self.assertTrue(any(r['action'] == 'Session Event' for r in sess_results))
+        self.assertTrue(all(r['action'] == 'Session Event' for r in sess_results))
+        self.assertTrue(any(r['user'] == 'Anonymous / Unknown' for r in sess_results))
+
+        # Newly audited model (OfficialCommitteeMembership) appears under its model filter
+        tab = OfficialTab.objects.create(name='Council Audit', order=1)
+        off = BarangayOfficial.objects.create(tab=tab, name='Hon. Audit', position='Kagawad', order=1)
+        OfficialCommitteeMembership.objects.create(official=off, tab=tab, position='Chairman')
+        comm_logs = self.client.get('/api/admin/audit-logs/?model=OfficialCommitteeMembership')
+        self.assertEqual(comm_logs.status_code, status.HTTP_200_OK)
+        self.assertGreaterEqual(len(comm_logs.data.get('results', [])), 1)

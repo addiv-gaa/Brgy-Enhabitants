@@ -244,7 +244,7 @@ export default function Home() {
                                         {residentStatus.is_verified_resident && (
                                             <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-sm">
                                                 <div className="flex items-start sm:items-center gap-3 min-w-0 flex-1">
-                                                    <span className="inline-flex items-center justify-center text-center whitespace-nowrap shrink-0 px-2.5 py-1 rounded-md text-xs font-bold bg-emerald-700 text-white font-mono">
+                                                    <span className="inline-flex items-center justify-center text-center whitespace-nowrap shrink-0 px-2.5 py-1 rounded-md text-xs font-bold bg-emerald-700 text-white tabular-nums">
                                                         {residentStatus.formatted_id}
                                                     </span>
                                                     <div className="min-w-0 flex-1">

@@ -167,23 +167,94 @@ export const ID_FILE_ACCEPT = '.jpg,.jpeg,.png,.webp,.pdf,image/jpeg,image/png,i
 export const MAX_ID_FILE_BYTES = 10 * 1024 * 1024;
 export const MAX_ID_ATTACHMENTS = 5;
 
-/** Computes whether a YYYY-MM-DD birthdate is 60+ using local calendar date components (avoids UTC drift). */
-export function computeIsSeniorCitizen(birthDateStr: string | null | undefined): boolean {
-    if (!birthDateStr) return false;
+/** Computes completed age in full years on local calendar, or null if invalid/future. */
+export function computeAgeYears(birthDateStr: string | null | undefined): number | null {
+    if (!birthDateStr) return null;
     const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(birthDateStr.trim().slice(0, 10));
-    if (!match) return false;
+    if (!match) return null;
     const year = Number(match[1]);
     const month = Number(match[2]);
     const day = Number(match[3]);
-    if (!year || month < 1 || month > 12 || day < 1 || day > 31) return false;
+    if (!year || month < 1 || month > 12 || day < 1 || day > 31) return null;
+
+    const parsed = new Date(year, month - 1, day);
+    if (parsed.getFullYear() !== year || parsed.getMonth() !== month - 1 || parsed.getDate() !== day) {
+        return null;
+    }
 
     const today = new Date();
+    const todayMidnight = new Date(today.getFullYear(), today.getMonth(), today.getDate());
+    if (parsed > todayMidnight) {
+        return -1;
+    }
+
     let age = today.getFullYear() - year;
     const monthDiff = (today.getMonth() + 1) - month;
     if (monthDiff < 0 || (monthDiff === 0 && today.getDate() < day)) {
         age--;
     }
-    return age >= 60;
+    return age;
+}
+
+/** Validates DOB for self-registering portal account holders (must not be future and must be >= 18). */
+export function validatePortalAdultBirthDate(birthDateStr: string | null | undefined): string | null {
+    if (!birthDateStr || !birthDateStr.trim()) {
+        return 'Birth date is required.';
+    }
+    const age = computeAgeYears(birthDateStr);
+    if (age === null) {
+        return 'Please enter a valid birth date.';
+    }
+    if (age < 0) {
+        return 'Birth date cannot be in the future.';
+    }
+    if (age < 18) {
+        return 'Portal account holders must be at least 18 years old. Minors must be registered by their verified Household Head under My Household.';
+    }
+    return null;
+}
+
+const UNDER15_ALLOWED_OCCUPATIONS = new Set(['', 'n/a', 'none', 'student', 'pupil', 'minor', 'dependent']);
+
+/** Validates age-dependent rules for census & household members (<18 voter/civil status; <15 employment/occupation). */
+export function validateAgeConstrainedFields(params: {
+    birthDate?: string | null;
+    isRegisteredVoter?: boolean;
+    employmentStatus?: string | null;
+    occupation?: string | null;
+    civilStatus?: string | null;
+}): string | null {
+    const age = computeAgeYears(params.birthDate);
+    if (age === null) return null;
+    if (age < 0) {
+        return 'Birth date cannot be in the future.';
+    }
+    if (age < 18) {
+        if (params.isRegisteredVoter) {
+            return 'Residents under 18 years old cannot be marked as registered voters.';
+        }
+        const civil = (params.civilStatus || '').trim().toLowerCase();
+        if (civil && civil !== 'single') {
+            return 'Residents under 18 years old must have Civil Status set to Single.';
+        }
+    }
+    if (age < 15) {
+        const emp = (params.employmentStatus || '').trim();
+        if (emp === 'Employed' || emp === 'Unemployed') {
+            return 'Residents under 15 years old cannot be marked as Employed or Unemployed.';
+        }
+        const occ = (params.occupation || '').trim().toLowerCase();
+        if (!UNDER15_ALLOWED_OCCUPATIONS.has(occ)) {
+            return 'Residents under 15 years old may only list Student or leave Occupation blank.';
+        }
+    }
+    return null;
+}
+
+/** Computes whether a YYYY-MM-DD birthdate is 60+ using local calendar date components (avoids UTC drift). */
+export function computeIsSeniorCitizen(birthDateStr: string | null | undefined): boolean {
+    const age = computeAgeYears(birthDateStr);
+    return age !== null && age >= 60;
 }
 
 /** Validates an uploaded ID / supporting document extension and size (<= 10 MB). */
